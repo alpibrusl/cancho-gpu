@@ -7,7 +7,8 @@
 # Checked: the routes the front answers itself; a request forwarded to the runner of the model it names, as it came; the refusals in
 # each API's form (no such model, no JSON object, no such route, a wrong method, a missing or wrong key); a swap of runners; a stream
 # passed on as it comes, not at its end; a runner that ends without an answer (502), started again by the next request; requests that
-# wait their turn; the front's end ending its runner; and its authority report, the one committed in front/authority.txt.
+# wait their turn; the front's end ending its runner; a runner that ends before it listens, answered at once (503 when it found the
+# GPU's lock held, 502 otherwise); and its authority report, the one committed in front/authority.txt.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FRONT=$ROOT/build/cancho-gpu-front
@@ -16,6 +17,11 @@ PORT=${PORT:-18710}
 W=$(mktemp -d "${TMPDIR:-/tmp}/front_check.XXXXXX")
 mkdir -p "$W/runners"
 cp "$ROOT/build/fake-runner" "$W/runners/"
+# two runners that end before they listen: one finds the GPU's lock held (exit 75, as front/runners/qwen3.8 and scripts/kolibri-serve
+# do), one fails another way
+printf '#!/bin/sh\necho "busy: another GPU job is running (pid 1): one at a time" >&2\nexit 75\n' > "$W/runners/busy"
+printf '#!/bin/sh\necho "broken: no such store" >&2\nexit 1\n' > "$W/runners/broken"
+chmod +x "$W/runners/busy" "$W/runners/broken"
 failed=0
 n=0
 check() { n=$((n + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: [$2] where [$3]"; failed=1; fi; }
@@ -72,6 +78,22 @@ check "the front's end ends its runner" "$(pgrep -f "fake-runner --port $((PORT 
 # shellcheck disable=SC2086
 start $models
 check "with no key the models are open" "$(q localhost:$PORT/api/tags | tail -c 4)" ' 200'
+kill -TERM $pid
+wait $pid 2>/dev/null
+
+# a runner that ends before it listens is answered at once, not after the 900 s the front dials a runner that is starting
+# (docs/one-server-media.md section 7, slice 0): the GPU held elsewhere is a 503 to try again, anything else a 502
+# shellcheck disable=SC2086
+start $models --model busy busy $((PORT + 3)) --model broken broken $((PORT + 4))
+t0=$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+check "a runner that finds the GPU held: 503" "$(q localhost:$PORT/v1/chat/completions -d '{"model":"busy"}')" '{"error":{"message":"another process holds the GPU: try again later","type":"invalid_request_error","param":null,"code":null}} 503'
+t1=$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+check "answered at once" "$([ $((t1 - t0)) -lt 3000 ] && echo yes || echo "no: $((t1 - t0)) ms")" yes
+check "with Retry-After" "$(curl -s -m 20 -D - -o /dev/null localhost:$PORT/api/generate -d '{"model":"busy"}' | tr -d '\r' | grep -i '^retry-after:')" 'Retry-After: 5'
+check "in /api/generate's form" "$(q localhost:$PORT/api/generate -d '{"model":"busy"}')" '{"error":"another process holds the GPU: try again later"} 503'
+check "a runner that fails another way before it listens: 502" "$(q localhost:$PORT/v1/chat/completions -d '{"model":"broken"}')" '{"error":{"message":"the runner of that model ended before it listened","type":"invalid_request_error","param":null,"code":null}} 502'
+check "the front goes on: a runner that starts is answered" "$(q localhost:$PORT/v1/chat/completions -d '{"model":"alpha","messages":[]}')" '{"runner":"alpha","got":31} 200'
+check "the runner's own line reaches the front's log" "$(grep -c 'busy: another GPU job is running' "$W/front.log")" 3
 kill -TERM $pid
 wait $pid 2>/dev/null
 

@@ -8,7 +8,7 @@
 # settings (temperature 1, the 128 largest, top-p 0.99) unless `--temperature T` (a number above 0) or `--greedy`: these are the session's, set here, and a request's are not read.
 # A conversation is at most 16,384 positions (past them the model's indexer chooses from a pool, which is not written). It listens on every address of the host (`--api-key` on a network), or with `--loopback` on 127.0.0.1 only.
 # The model is $KOLIBRI_GGUF (~/.cache/cancho-media/kolibri-1.1-gguf/Kolibri-1.1-Q4_0.gguf); its weights as the device reads them are $KOLIBRI_WEIGHTS (~/.cache/cancho-media/kolibri-w),
-# written on the first run: 41 GB. One GPU job at a time, by the lock scripts/media takes.
+# written on the first run: 41 GB. One GPU job at a time, by the lock scripts/media takes: held by another live process, exit 75 (`EX_TEMPFAIL`; the front answers 503).
 # `--cache FILE` keeps what a long prompt left in the model in FILE (180 KB a token: 2 GB for a prompt of 11,000) and takes it at the next start, so that a prefix sent
 # again after a restart is not read again (docs/kolibri.md section 28).
 HERE=$(cd "$(dirname "$0")/.." && pwd -P) || exit 1
@@ -60,7 +60,7 @@ ptw=$6
 mkdir -p "$CACHE"
 if [ -e "$LOCK" ]; then
   pid=$(cat "$LOCK" 2>/dev/null)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "kolibri-serve: another GPU job is running (pid $pid): one at a time" >&2; exit 2; fi
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "kolibri-serve: another GPU job is running (pid $pid): one at a time" >&2; exit 75; fi
 fi
 echo $$ > "$LOCK"; locked=1
 greedy=""; [ $samp -eq 1 ] || greedy="--greedy"
