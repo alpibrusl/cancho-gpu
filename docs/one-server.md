@@ -81,8 +81,8 @@ program that keeps running would need every buffer freed, which the shim cannot 
 
 ## 6. Not in it
 
-More than one request on the GPU at a time; two models loaded together; models other than these two; TLS (terminated in front, as
-cancho-web says).
+More than one request on the GPU at a time; two models loaded together; models other than these two (images, video and audio:
+[`one-server-media.md`](one-server-media.md), designed); TLS (terminated in front, as cancho-web says).
 
 ## 7. As built, and what was shown (2026-11-28)
 
