@@ -1,6 +1,6 @@
 # One server for every model: images, video and audio (design, written before the code, 2026-11-29)
 
-> **Status: design; nothing built.** It extends [`one-server.md`](one-server.md), whose section 6 left out "models other than these
+> **Status: design; slice 0 built and measured (section 9).** It extends [`one-server.md`](one-server.md), whose section 6 left out "models other than these
 > two". Marks: **[read]** (in the code or a document of this repository), **[measured]** (with where), **[estimate]**, **[choice]**.
 > A claim that turns out false is corrected here, in place.
 
@@ -146,3 +146,37 @@ registry has them.
 Two GPU holders at once; a media model kept loaded between jobs (each job loads its weights, as the command line does: a resident
 session is `docs/resident.md`'s kind of work, measured first); a video streamed while it is made; uploading a video; TLS (terminated in
 front, as `one-server.md` says); the studio's pages, sessions and gallery, which stay the studio's.
+
+## 9. Slice 0, as built (2026-11-29)
+
+* **`front/runners/qwen3.8` takes `gpu.lock`** as `scripts/kolibri-serve` does: the lock holds the runner shell's pid while the server
+  runs, and the shell stays (no `exec`) so that its `EXIT` trap removes the lock when the server ends or the front ends the group. A
+  live holder is refused with **exit 75** (`EX_TEMPFAIL`), and so is it now in `scripts/kolibri-serve` (it was 2, which is also a usage
+  error); a stale lock (its process gone) is taken over.
+* **Found while measuring: the front dialed a runner that had already ended.** A runner that exits before it listens (as one finding the
+  lock held now does) left the request held for 900 s, the front trying `127.0.0.1:PORT` every 100 ms, and then a `504` **[measured: the
+  request timed out at 120 s with the front still dialing]**. The front now sees the end of the runner's standard error (`relay_errors`
+  says when the stream ends), reaps it (`reap`, its exit code), and answers at once: **`503` with `Retry-After: 5`** for exit 75
+  (`another process holds the GPU: try again later`), **`502`** for any other (`the runner of that model ended before it listened`).
+  The front's authority report is unchanged (`front/authority.txt`).
+* **Held to** **[measured]**:
+  * `tests/runner_lock.sh` (in the gate), 14 checks against a stub server: the arguments as the front passes them, the lock's pid while
+    it runs, exit 75 and the line for a live holder with the server not started, a stale lock taken over, the server's code as the
+    runner's, the lock gone after it and after TERM to the group. Also under `dash` (CI's `/bin/sh`). The runner as it was fails 6 of
+    them; one with the lock but `exec` fails 3 (the lock left behind).
+  * `front/check.sh`, 31 checks (7 new): runners that exit 75 and 1 before they listen are answered 503 (with `Retry-After`, in each
+    API's form) and 502 within 3 s, and the front goes on serving. Two mutants are caught: the end of the runner's standard error
+    ignored (7 checks fail, each request timing out), and another code taken for the held lock (3 fail).
+  * On the Mac, with the real models and `scripts/media`, one run each:
+
+    | | |
+    |---|---|
+    | Qwen up through the front, then `scripts/media speak` | refused: `another media job is running (pid <the runner's shell>)`, nothing written |
+    | the front ended (TERM), then the same job | the lock gone, no process left, the job runs (`speech.wav` in 4.7 s) |
+    | Kolibri, Qwen, Kolibri through the front | each answered (26 s, 5 s, 22 s); the lock passes to each new runner's shell, nothing refused |
+    | a chat request while `scripts/media speak` holds the GPU | `503`, `Retry-After: 5`, in 119 ms |
+    | the same request after the job | `200` in 2.5 s |
+
+* **Not measured:** a `scripts/media image` job as the holder (on this machine its Python stage fails before it takes the lock: no
+  `diffusers.pipelines.qwenimage21`, which is the environment's, not this change's).
+

@@ -128,4 +128,6 @@ python3 tests/qsw.py build/qsw
 CANCHO="$CANCHO" tests/authority.sh
 # cancho-gpu-front against fake runners (docs/one-server.md 7; tests/front.sh says what it needs)
 CANCHO="$CANCHO" tests/front.sh
+# the Qwen runner takes the GPU lock, against a stub server (docs/one-server-media.md section 7, slice 0)
+tests/runner_lock.sh
 echo "gate: ok"

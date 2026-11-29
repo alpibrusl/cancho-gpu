@@ -431,12 +431,14 @@ fn start[&x, &d, &p, &a, &e](exec: &x Exec(""), dir: &d Dir, program: &p [byte],
     }
 }
 
-// Copy what the runner wrote to its standard error to the front's, as it comes.
-fn relay_errors[&i, &s](runner: Runner, con: &!i Io, scratch: &!s [byte]) -> [pipe_read, err_write] Runner {
+// Copy what the runner wrote to its standard error to the front's, as it comes, and say whether that stream has ended: the
+// runner's process has then gone (or closed its standard error, which the runners here do not).
+fn relay_errors[&i, &s](runner: Runner, con: &!i Io, scratch: &!s [byte]) -> [pipe_read, err_write] (Runner, bool) {
     match runner {
         Runner::Up(child, errs) => {
             var e = errs;
             var more = true;
+            var ended = false;
             while more {
                 more = false;
                 borrow mut e as &!eh in {
@@ -446,6 +448,7 @@ fn relay_errors[&i, &s](runner: Runner, con: &!i Io, scratch: &!s [byte]) -> [pi
                             more = true;
                         }
                         Received::End => {
+                            ended = true;
                         }
                         Received::Again => {
                         }
@@ -454,10 +457,41 @@ fn relay_errors[&i, &s](runner: Runner, con: &!i Io, scratch: &!s [byte]) -> [pi
                     }
                 }
             }
-            return Runner::Up(child, e);
+            return (Runner::Up(child, e), ended);
         }
         Runner::Down => {
-            return Runner::Down;
+            return (Runner::Down, false);
+        }
+    }
+}
+
+// The exit status a runner that left is to say: `gpu_held()` is the one the runners use when another process holds the GPU's lock
+// (`EX_TEMPFAIL`, try again later; front/runners/qwen3.8, scripts/kolibri-serve), so that it is a 503 and not a 502.
+fn gpu_held() -> [] int {
+    return 75;
+}
+
+// Reap a runner whose process has gone (its standard error ended): its exit code, 128 + the signal that ended it, or -1.
+fn reap(runner: Runner) -> [] (Runner, int) {
+    match runner {
+        Runner::Up(child, errs) => {
+            var code = 0 - 1;
+            match child_wait(child) {
+                Exited::Code(n) => {
+                    code = n;
+                }
+                Exited::Signaled(sig) => {
+                    code = 128 + sig;
+                }
+                Exited::Failed(e) => {
+                    code = 0 - 1;
+                }
+            }
+            pipe_close(errs);
+            return (Runner::Down, code);
+        }
+        Runner::Down => {
+            return (Runner::Down, 0 - 1);
         }
     }
 }
@@ -529,6 +563,8 @@ fn serve[&h, &k, &l, &i, &n, &x, &d, &g, &t, &e, &y, &w](heap: &!h Heap, clock: 
             var pend = buffer.empty(heap, 65536);
             var out = buffer.empty(heap, 4096);
             var last_try = 0;
+            // the runner's standard error ended: its process has gone, and before it listened there is no one to dial
+            var runner_gone = false;
             var running = true;
             while running {
                 var busy = false;
@@ -545,7 +581,11 @@ fn serve[&h, &k, &l, &i, &n, &x, &d, &g, &t, &e, &y, &w](heap: &!h Heap, clock: 
                     running = false;
                 }
                 borrow mut scratch as &!sw in {
-                    runner = relay_errors(runner, con, contents(sw));
+                    let (r1, gone1) = relay_errors(runner, con, contents(sw));
+                    runner = r1;
+                    if gone1 {
+                        runner_gone = true;
+                    }
                 }
                 let now = clock_ms(clock);
                 // The request in flight, a step.
@@ -579,6 +619,7 @@ fn serve[&h, &k, &l, &i, &n, &x, &d, &g, &t, &e, &y, &w](heap: &!h Heap, clock: 
                             Runner::Up(c, e) => {
                                 runner = Runner::Up(c, e);
                                 up = model;
+                                runner_gone = false;
                                 var started = buffer.append(heap, buffer.empty(heap, 64), "started the runner of ");
                                 started = buffer.append(heap, started, arg(g, table[model * model_width()]));
                                 started = buffer.push(heap, started, byte_of(10));
@@ -619,7 +660,20 @@ fn serve[&h, &k, &l, &i, &n, &x, &d, &g, &t, &e, &y, &w](heap: &!h Heap, clock: 
                                 borrow cur as &cr in {
                                     began = contents(cr)[7];
                                 }
-                                if now - began > 900000 {
+                                if runner_gone {
+                                    // it ended before it listened: answered now, not after 900 s of dialing no one
+                                    let (r2, code) = reap(runner);
+                                    runner = r2;
+                                    up = 0 - 1;
+                                    runner_gone = false;
+                                    if code == gpu_held() {
+                                        fail = 503;
+                                        why = "another process holds the GPU: try again later";
+                                    } else {
+                                        fail = 502;
+                                        why = "the runner of that model ended before it listened";
+                                    }
+                                } else if now - began > 900000 {
                                     fail = 504;
                                     why = "the runner did not start listening in 900 s";
                                 }
@@ -823,7 +877,11 @@ fn serve[&h, &k, &l, &i, &n, &x, &d, &g, &t, &e, &y, &w](heap: &!h Heap, clock: 
                     borrow mut out as &!ob in {
                         buffer.clear(ob);
                     }
-                    out = refusal(heap, out, route, fail, why, keep, "");
+                    if fail == 503 {
+                        out = refusal(heap, out, route, fail, why, keep, "Retry-After: 5\r\n");
+                    } else {
+                        out = refusal(heap, out, route, fail, why, keep, "");
+                    }
                     borrow mut srv as &!sv in {
                         borrow out as &ob in {
                             server.answer(sv, ticket, buffer.bytes(ob));
