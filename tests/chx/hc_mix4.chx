@@ -1,0 +1,33 @@
+// y = the mean over 4 streams of sigmoid(u) * x: what a block reads of the streams of a hyper-connection (docs/qwen4.md section 10). u and x hold the 4 streams of n one after
+// another, u the mix's logits and x the normed streams. bn columns a threadgroup.
+algo hc_mix4(n, bn)
+  in  u: f32[1, 4 * n]
+  in  x: f32[1, 4 * n]
+  out y: f32[1, n]
+{
+  grid c over n / bn
+  let u0 = load u[0, c * bn ; 1, bn]
+  let u1 = load u[0, n + c * bn ; 1, bn]
+  let u2 = load u[0, 2 * n + c * bn ; 1, bn]
+  let u3 = load u[0, 3 * n + c * bn ; 1, bn]
+  let x0 = load x[0, c * bn ; 1, bn]
+  let x1 = load x[0, n + c * bn ; 1, bn]
+  let x2 = load x[0, 2 * n + c * bn ; 1, bn]
+  let x3 = load x[0, 3 * n + c * bn ; 1, bn]
+  let m0 = sigmoid u0
+  let m1 = sigmoid u1
+  let m2 = sigmoid u2
+  let m3 = sigmoid u3
+  let p0 = m0 * x0
+  let p1 = m1 * x1
+  let p2 = m2 * x2
+  let p3 = m3 * x3
+  let a  = p0 + p1
+  let b  = p2 + p3
+  let s  = a + b
+  store s * 0.25 -> y[0, c * bn]
+}
+
+schedule hc_mix4 for apple-m-series { threads 128 }
+schedule hc_mix4 for nvidia-ada     { threads 128 }
+schedule hc_mix4 for amd-cdna3      { threads 128 }

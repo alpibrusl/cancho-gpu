@@ -1,0 +1,19 @@
+// mo = m + sigmoid(v) y over a row of n: a shared expert's output added to the experts' sum under its gate, v the gate's one logit (docs/qwen4.md section 10). bn columns a threadgroup.
+algo axpy_gate(n, bn)
+  in  m:  f32[1, n]
+  in  y:  f32[1, n]
+  in  v:  f32[1, 1]
+  out mo: f32[1, n]
+{
+  grid c over n / bn
+  let a = load m[0, c * bn ; 1, bn]
+  let b = load y[0, c * bn ; 1, bn]
+  let g = load v
+  let w = sigmoid g
+  let p = b * w
+  store a + p -> mo[0, c * bn]
+}
+
+schedule axpy_gate for apple-m-series { threads 128 }
+schedule axpy_gate for nvidia-ada     { threads 128 }
+schedule axpy_gate for amd-cdna3      { threads 128 }

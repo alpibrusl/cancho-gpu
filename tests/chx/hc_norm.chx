@@ -1,0 +1,22 @@
+// y = x * rsqrt(mean(x^2) + eps) * w for each of r streams of n, each with weights of its own: the norm of a hyper-connection (docs/qwen4.md section 10). x, w and y hold the r
+// streams one after another, and w is the file's weight plus 1 (the host adds it). One threadgroup a stream.
+algo hc_norm(r, n, eps)
+  in  x: f32[1, r * n]
+  in  w: f32[1, r * n]
+  out y: f32[1, r * n]
+{
+  grid i over r
+  let x  = load x[0, i * n ; 1, n]
+  let sq = &x * &x
+  let ss = rowsum sq
+  let ms = ss * (1 / n)
+  let t  = ms + eps
+  let rs = rsqrt t
+  let xn = x * rs
+  let w  = load w[0, i * n ; 1, n]
+  store xn * w -> y[0, i * n]
+}
+
+schedule hc_norm for apple-m-series { threads 256 }
+schedule hc_norm for nvidia-ada     { threads 256 }
+schedule hc_norm for amd-cdna3      { threads 256 }
