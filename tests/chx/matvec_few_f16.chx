@@ -1,0 +1,15 @@
+// (f16 weights, f32 activations and accumulation) y = x w^T for one row and a few output rows, on one threadgroup: a hyper-connection's 4 return logits and the one logit of
+// a shared expert's gate (docs/qwen4.md section 10), fewer rows than matvec_rows_f16.chx gives a threadgroup.
+algo matvec_few_f16(n, k)
+  in  x: f32[1, k]
+  in  w: f16[n, k]
+  out y: f32[1, n]
+{
+  let xt = load x
+  let wt = load w
+  store matmul_nt xt wt -> y
+}
+
+schedule matvec_few_f16 for apple-m-series { threads 256 }
+schedule matvec_few_f16 for nvidia-ada     { threads 256 }
+schedule matvec_few_f16 for amd-cdna3      { threads 256 }

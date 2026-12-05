@@ -1,0 +1,125 @@
+# Qwen4-35B-A3B, the MLP half of one layer (docs/qwen4.md section 10, stage Q2): from the four streams after the layer's attention (h.f32, 4 D values) to the four after the layer (out.ho).
+# The hyper-connection in (each stream's norm, the mix's two matrices, the mean over the streams and the four return logits), the router's NE logits, the K experts it names read from
+# tables of NE blocks (docs/resident.md: `table ... by`) with the softmax's weights renormalised over the K, the shared expert under its gate, and the return to the streams.
+#
+#     cancho-gpu-metal-session models/qwen4_mlp.model CHX=<tests/chx> W=<the layer's files>
+#
+# SAVE=1 writes x_out.f32 (the row the block reads), mlp_out.f32, out.f32 and the router's route_out.f32, idx_out.f32, wt_out.f32 at a checkpoint; ANS=1 answers the K indices and
+# weights before the streams. F32= F16= I8= (empty) reads every file as text, and D, MD, NE, EH, K, BN make a small layer: tests/qwen4_mlp.sh, in the gate.
+#
+# The layer's files (the host's, `qwen4_gpu mlp`): h.f32; hc.norm.f32 (the norm's weights plus 1); hc.down.f16 (MD by 4 D), hc.up.f16 (4 D by MD) and hc.inject.f16 (4 by 4 D);
+# route.f32 (NE by D); ar.f32 (0 .. NE - 1), sl.f32 (0 .. K - 1) and zero_d.f32; the shared expert's sh.gate.f16 and sh.up.f16 (EH by D), sh.down.f16 (D by EH) and sh.gate1.f16
+# (1 by D); and the experts' two NVFP4 matrices, NE blocks each: ex.gu (2 EH rows of D: the gate's rows, then the up's) and ex.down (D rows of EH), a matrix NAME as its codes
+# NAME.q4 (two a byte, the low nibble first), its scales NAME.s (an E4M3 byte to 16 values) and NAME.g (the expert's f32 scale once a row).
+text CHX = tests/chx
+text W = .
+const D = 2048
+const MD = 256
+const NE = 256
+const EH = 512
+const K = 8
+const SAVE = 1
+const ANS = 0
+const BN = 256
+text F32 = f32
+text F16 = f16
+text I8 = i8
+
+# an NVFP4 product named n of r rows of c, its matrix the block of the tables `pre` that slot `pick` of pk.idx names
+block fp4(n, src, pre, r, c, pick)
+    program $n $CHX/matvec_fp4_rows.chx n=$r k=$c
+    link $src -> $n.x
+    table $n.wq $W/$pre.q4 $NE $I8 by pk.idx $pick
+    table $n.ws $W/$pre.s $NE $I8 by pk.idx $pick
+    table $n.wg $W/$pre.g $NE $F32 by pk.idx $pick
+end
+
+# the hyper-connection in: hm.y is the row the block reads, hv.y the four return logits
+program hn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
+resident hn.x $W/h.f32 $F32
+resident hn.w $W/hc.norm.f32 $F32
+program hd $CHX/matvec_rows_f16.chx n=$MD k=${4 * D}
+link hn.y -> hd.x
+resident hd.w $W/hc.down.f16 $F16
+program ha $CHX/silu_scaled.chx n=$MD c=0.25
+link hd.y -> ha.x
+program hu $CHX/matvec_rows_f16.chx n=${4 * D} k=$MD
+link ha.y -> hu.x
+resident hu.w $W/hc.up.f16 $F16
+program hm $CHX/hc_mix4.chx n=$D bn=$BN
+link hu.y -> hm.u
+link hn.y -> hm.x
+program hv $CHX/matvec_few_f16.chx n=4 k=${4 * D}
+link hn.y -> hv.x
+resident hv.w $W/hc.inject.f16 $F16
+
+# the router: the place of each logit, then the K indices and weights
+program rt $CHX/matvec_rows.chx n=$NE k=$D
+link hm.y -> rt.x
+resident rt.w $W/route.f32 $F32
+program rk $CHX/moe_rank.chx nq=${NE / 64}
+link rt.y -> rk.yc
+link rt.y -> rk.yr
+resident rk.ic $W/ar.f32 $F32
+resident rk.ir $W/ar.f32 $F32
+program pk $CHX/moe_soft.chx n=$NE k=$K
+link rk.cnt -> pk.cnt
+link rt.y -> pk.lg
+resident pk.ar $W/ar.f32 $F32
+resident pk.sl $W/sl.f32 $F32
+
+# the K experts, summed with their weights
+repeat j in 0 .. K
+    use fp4("E${j}_gu", "hm.y", "ex.gu", 2 * EH, D, j)
+    program E${j}_a $CHX/swiglu_halves.chx n=$EH
+    link E${j}_gu.y -> E${j}_a.gu
+    use fp4("E${j}_y", "E${j}_a.y", "ex.down", D, EH, j)
+    program m$j $CHX/axpy_slot.chx n=$D bn=$BN k=$K j=$j
+    if j == 0
+        resident m0.m $W/zero_d.f32 $F32
+    else
+        link m${j - 1}.mo -> m$j.m
+    end
+    link E${j}_y.y -> m$j.y
+    link pk.wt -> m$j.wt
+end
+
+# the shared expert under its gate
+program sg $CHX/matvec_rows_f16.chx n=$EH k=$D
+link hm.y -> sg.x
+resident sg.w $W/sh.gate.f16 $F16
+program su $CHX/matvec_rows_f16.chx n=$EH k=$D
+link hm.y -> su.x
+resident su.w $W/sh.up.f16 $F16
+program sa $CHX/swiglu.chx n=$EH
+link sg.y -> sa.g
+link su.y -> sa.u
+program sd $CHX/matvec_rows_f16.chx n=$D k=$EH
+link sa.y -> sd.x
+resident sd.w $W/sh.down.f16 $F16
+program sv $CHX/matvec_few_f16.chx n=1 k=$D
+link hm.y -> sv.x
+resident sv.w $W/sh.gate1.f16 $F16
+program ms $CHX/axpy_gate.chx n=$D bn=$BN
+link m${K - 1}.mo -> ms.m
+link sd.y -> ms.y
+link sv.y -> ms.v
+
+# the return to the streams
+program out $CHX/hc_ret4.chx n=$D bn=$BN
+resident out.h $W/h.f32 $F32
+link ms.mo -> out.y
+link hv.y -> out.v
+if SAVE
+    save hm.y $W/x_out.f32 $F32
+    save ms.mo $W/mlp_out.f32 $F32
+    save out.ho $W/out.f32 $F32
+    save rt.y $W/route_out.f32 $F32
+    save pk.idx $W/idx_out.f32 $F32
+    save pk.wt $W/wt_out.f32 $F32
+end
+if ANS
+    answer pk.idx
+    answer pk.wt
+end
+answer out.ho

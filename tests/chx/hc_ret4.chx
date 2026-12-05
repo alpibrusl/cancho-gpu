@@ -1,0 +1,46 @@
+// ho = h + 2 sigmoid(v / 4) y for each of 4 streams of n: a block's output y returned to the streams of a hyper-connection, stream s with the weight its logit v[s] gives
+// (docs/qwen4.md section 10). h and ho hold the 4 streams one after another. bn columns a threadgroup.
+algo hc_ret4(n, bn)
+  in  h:  f32[1, 4 * n]
+  in  y:  f32[1, n]
+  in  v:  f32[1, 4]
+  out ho: f32[1, 4 * n]
+{
+  grid c over n / bn
+  let y0 = load y[0, c * bn ; 1, bn]
+  let y1 = load y[0, c * bn ; 1, bn]
+  let y2 = load y[0, c * bn ; 1, bn]
+  let y3 = load y[0, c * bn ; 1, bn]
+  let h0 = load h[0, c * bn ; 1, bn]
+  let h1 = load h[0, n + c * bn ; 1, bn]
+  let h2 = load h[0, 2 * n + c * bn ; 1, bn]
+  let h3 = load h[0, 3 * n + c * bn ; 1, bn]
+  let v0 = load v[0, 0 ; 1, 1]
+  let v1 = load v[0, 1 ; 1, 1]
+  let v2 = load v[0, 2 ; 1, 1]
+  let v3 = load v[0, 3 ; 1, 1]
+  let a0 = v0 * 0.25
+  let a1 = v1 * 0.25
+  let a2 = v2 * 0.25
+  let a3 = v3 * 0.25
+  let s0 = sigmoid a0
+  let s1 = sigmoid a1
+  let s2 = sigmoid a2
+  let s3 = sigmoid a3
+  let w0 = s0 * 2
+  let w1 = s1 * 2
+  let w2 = s2 * 2
+  let w3 = s3 * 2
+  let p0 = y0 * w0
+  let p1 = y1 * w1
+  let p2 = y2 * w2
+  let p3 = y3 * w3
+  store h0 + p0 -> ho[0, c * bn]
+  store h1 + p1 -> ho[0, n + c * bn]
+  store h2 + p2 -> ho[0, 2 * n + c * bn]
+  store h3 + p3 -> ho[0, 3 * n + c * bn]
+}
+
+schedule hc_ret4 for apple-m-series { threads 128 }
+schedule hc_ret4 for nvidia-ada     { threads 128 }
+schedule hc_ret4 for amd-cdna3      { threads 128 }
