@@ -394,3 +394,47 @@ No kernel of this model has run. Section 1 is a reading of code and of headers, 
 * **P5. Drafts by the model's own MTP head**, as Qwen3.8's (`docs/qwen35.md` section 5): more tokens a pass, once a pass is at its floor. Qwen3.8's speculative step is how it came to Ollama's tokens a second (43.6 against 45.5); a faster pass alone did not.
 
 **What is not claimed**: that P1 to P5 reach Ollama's time; each stage measures what it gave, and this section is corrected in place by what they measure.
+
+## 17. P4: a prompt several tokens a pass (design, 2026-12-05, written before the code)
+
+A prompt is read a step a token: after P3, 16.7 ms of the GPU a token, about 55 tokens a second, where Ollama reads 875 (section 16). This section is the design of passes, after Kolibri's (`docs/kolibri.md` section 20), and what is different in Qwen4.
+
+### 17.1 What a pass can save **[reckoned from section 16's P2 profile; not measured]**
+
+A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass does not share them), the products with MXFP8 and f32 weights 8 to 9 ms (their weights read once for a pass: shared), the small kernels, the attention, the recurrences and the waits the rest. A pass of 16 reckoned a token: the experts 3.1, the shared products 1 (their weights a sixteenth, the rows 8 a threadgroup at twice a row's cost, as Kolibri measured), the per-token kernels 2: **about 6 ms a token, 160 to 170 tokens a second, three times the steps and a fifth of Ollama.** Ollama's 875 reads an expert once for all the tokens of a long batch that chose it; at 16 tokens a pass 128 choices fall on about 100 of 256 experts, so grouping them saves little until a pass is hundreds of tokens. That is a stage after this one (17.5), not this one.
+
+### 17.2 The design
+
+**A pass is a second form of the step in the same session**, the phase `pass` of stride `PB` in `models/qwen4_step.model` with `PASS=1`, as Kolibri's: its programs take `PB` tokens where the step's take one, read the same resident weights and write the same caches and states. A prompt goes through passes while it has `PB` tokens and one more left, and through steps for the rest; its last token is always a step, which chooses the first new token. The session's phases (`src/phase.cho`, `docs/resident.md` section 35) are used as they are.
+
+| | the step | the pass |
+|---|---|---|
+| the ids and the PLE's n-gram rows | a request's id and its `PE` numbers | `PB` ids and `PB` rows of `PE`; the embedding rows picked a token each |
+| the hyper-connections, norms, residuals, gates, the rotary | kernels of one token's 4 streams | the same over `PB` tokens: kernels that take a token count where they take none today (`hc_mix4`, `hc_ret4`, `moe_soft`, `moe_rank`, `axpy_gate`, `gates`, `qkv_split2`, `attn_gate_q`, `emb_streams`, `ple_gate`) get a `_b` form, or an `r` where they have one |
+| the MXFP8 products (twelve a layer kind, the PLE's two, the mixer's) | `matvec_mx8_rows` | **`matmul_mx8_pass`**: `PB` rows, 8 a threadgroup, the weights' tile as it is |
+| the router, the full layers' q/k/v (f32) | `matvec_rows` | `matmul_rows_pass` (Kolibri's) |
+| a token's eight experts | `expert8_gu_fp4`, `expert8_down_fp4` | the same two a token, reading row `b` and the picks of row `b`: written by `scripts/gen-qwen4-kernels.sh` for each `b` of `PB` |
+| the gated-delta layer's convolution and state | `conv_step`, `delta_step1` on one token | **the same kernels once a token, in order**, the token's row a constant of the program (`b`), the state carried in place: the recurrence is sequential and a pass does not change that |
+| the PLE's convolution over 9 rows | a window of 9 rows | once a token, in order, as the delta state |
+| a full layer's new keys and values | `store` a block | `store` `PB` blocks (a roll written by both phases) |
+| a full layer's attention | `attention_scores_ps`, `attention_stats`, `attention_pvl_p` | Kolibri's `_pb` forms, a third grid axis over the pass's rows; the mask `PB` rows over the cache for each first position (a `span` table) |
+| the mixer, the head, the sampler | | not run: a prompt's token before the last chooses nothing |
+
+**What a pass must equal.** After passes over a prefix the caches and states are the steps', to the order of the sums in the products. On the CPU session (the interpreter) that order is the steps' and a pass is the steps to the bit; on the GPU, the products sum 8 rows a threadgroup in another order. So the bound is Kolibri's: every step after a pass answers what it answers after steps, to the sums' order.
+
+* **In the gate**: `tests/qwen4_step.sh` with `PB=4` on the toy model: 5 tokens as steps, and the same through every split into passes and steps; the streams after the last layer and the logits of every step after a pass against the steps', and the ids. Mutants of the kernels (a pass's row read from row 0, a recurrence out of order) and of the model file. Each new kernel with cases, goldens and the emulators.
+* **By hand, on the Metal GPU**: the lighthouse prompt through passes and through steps, the next 64 ids greedy; a prompt's token's time at 2,000 positions.
+
+### 17.3 Slices
+
+* **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.
+* **P4b. The phase** in `models/qwen4_step.model` and the toy model's test above.
+* **P4c. The host and the server**: `qwen4_gpu drive` and `qserve` send a prompt's tokens as passes while they can; the time of a prompt measured.
+
+### 17.4 What it will not be
+
+Faster for an answer's tokens (a step is a step: that is P5); a pass of another size than 16 measured; the experts shared between a pass's tokens.
+
+### 17.5 After it
+
+**An expert read once for the tokens that chose it.** With passes of hundreds of tokens, as Ollama reads a prompt, most of a layer's 256 experts are chosen several times and the experts' 3.1 ms a token falls toward the dense products' share. It needs a pass's tokens sorted by expert (a scan on the device) and products over a varying number of rows; a design of its own when P4 is measured.
