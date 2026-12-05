@@ -410,7 +410,7 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 | | the step | the pass |
 |---|---|---|
 | the ids and the PLE's n-gram rows | a request's id and its `PE` numbers | `PB` ids and `PB` rows of `PE`; the embedding rows picked a token each |
-| the hyper-connections, norms, residuals, gates, the rotary | kernels of one token's 4 streams | the same over `PB` tokens: kernels that take a token count where they take none today (`hc_mix4`, `hc_ret4`, `moe_soft`, `moe_rank`, `axpy_gate`, `gates`, `qkv_split2`, `attn_gate_q`, `emb_streams`, `ple_gate`) get a `_b` form, or an `r` where they have one |
+| the hyper-connections, norms, residuals, gates, the rotary | kernels of one token's 4 streams | the same over `PB` tokens: kernels that take a token count where they take none today (`hc_mix4`, `hc_ret4`, `moe_soft`, `moe_rank`, `axpy_gate`, `gates`, `qkv_split2`, `attn_gate_q`, `emb_streams`, `ple_gate`) get a `_b` form, or an `r` where they have one. **[Corrected when built:]** `hc_norm` too (its weights are a stream's own, so an `r` of 4 `PB` would read `PB` copies), `gates` is Qwen3.5's `gates_rows`, and `attn_gate_q` and `emb_streams` need none (a pass picks its embedding rows a token at a time, as Kolibri's) |
 | the MXFP8 products (twelve a layer kind, the PLE's two, the mixer's) | `matvec_mx8_rows` | **`matmul_mx8_pass`**: `PB` rows, 8 a threadgroup, the weights' tile as it is |
 | the router, the full layers' q/k/v (f32) | `matvec_rows` | `matmul_rows_pass` (Kolibri's) |
 | a token's eight experts | `expert8_gu_fp4`, `expert8_down_fp4` | the same two a token, reading row `b` and the picks of row `b`: written by `scripts/gen-qwen4-kernels.sh` for each `b` of `PB` |
@@ -449,7 +449,7 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 ### 17.3 Slices
 
 * **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.
-* **P4b. `share`** in both sessions with `tests/phase.sh`'s checks (17.2b), the recurrences over a pass's tokens, then **the phase** in `models/qwen4_step.model` and the toy model's test above.
+* **P4b. `share`** in both sessions with `tests/phase.sh`'s checks (17.2b), the recurrences over a pass's tokens, then **the phase** in `models/qwen4_step.model` and the toy model's test above. **Built [2026-12-05]**: the phase `pass` (`PASS=1`, `PB`, `PBM`), its programs the step's with a Q in front. `tests/qwen4_step.sh` with `PB=4` on the toy: a pass then a step, and a step then a pass, answer what the steps answer (the pass its 4 tokens' streams, the step its streams and logits), within 1e-4, **on the CPU session and, by hand, on the Metal session**; five mutants killed (each of the three shared states left unshared, every token taking token 0's experts, the values read from the keys' roll). Not yet tested: a pass with `GEN=1` (its ids and n-gram rows as a request's numbers), which P4c's host drives.
 * **P4c. The host and the server**: `qwen4_gpu drive` and `qserve` send a prompt's tokens as passes while they can; the time of a prompt measured.
 
 ### 17.4 What it will not be

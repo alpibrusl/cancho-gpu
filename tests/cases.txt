@@ -908,6 +908,8 @@ tests/chx/moe_soft_b.chx r=3 n=128 k=8 --run
 tests/chx/qkv_split2_b.chx r=3 nk=2 --run
 tests/chx/ple_gate_b.chx t=3 n=64 r=0.125 --run
 tests/chx/emb_streams_b.chx r=3 n=64 s=4 --run
+tests/chx/hc_norm_b.chx t=16 r=4 n=2048 eps=0.000001
+tests/chx/hc_norm_b.chx t=3 r=4 n=64 eps=0.000001 --run
 # a pass's full-attention layer and hyper-connection logits (docs/qwen4.md section 17, P4): the scores with the scale a parameter, and the kernels Kolibri's pass has, at Qwen4's sizes
 tests/chx/attention_scores_pbs.chx r=16 nkv=2 g=8 t=2112 ts=64 d=256 scale=0.0625
 tests/chx/attention_stats.chx nkv=32 g=8 t=2112 cs=64

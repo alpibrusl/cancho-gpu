@@ -46,10 +46,43 @@ else echo "FAIL run: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls -l "$T/x" | t
 if [ "$(cat "$T/neg.txt")" -gt 0 ]; then echo "ok   the reference's hash is negative $(cat "$T/neg.txt") times in the run: a remainder is made non-negative"; else echo "FAIL no hash of the run is negative: the remainder's sign is not tested"; fail=1; fi
 run "$CHX" "$MODEL"; r=$(near)
 if [ "$r" = ok ]; then echo "ok   the $NL layers over $NS steps from the host's files: the streams after the last layer and the $V logits of each step as awk has them"; else echo "FAIL the step: $r"; fail=1; fi
+# a pass (section 17, P4): PASS=1 with PB=4, the 5 tokens as a pass of 4 then a step, and as a step then a pass; the pass answers its 4 tokens' streams after the last layer, a
+# step its streams and logits. Each against the steps' own answers (above), within 1e-4: what a pass leaves the step after it (caches, states) is what steps leave.
+cp "$T/got.txt" "$T/steps.txt"
+prun() { # the kernels' directory, the model file, then the requests: the answers, a value a line, into $T/got.txt
+  k=$1; mf=$2; shift 2
+  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 2> "$T/perr.txt" \
+    | head -c 400000 | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
+}
+W1=$((4 * D + V))
+# the steps' values a pass answers for tokens a..b (their streams) and a step's for token s (all of it), in the order of the requests
+pwant() { awk -v W=$W1 -v D4=$((4 * D)) -v a="$1" -v b="$2" -v s="$3" -v first="$4" '{ t = int((NR - 1) / W); c = (NR - 1) % W
+    if (t >= a && t <= b && c < D4) p[t, c] = $1; if (t == s) q[c] = $1 }
+  END { if (first == "step") for (c = 0; c < W; c++) print q[c]; for (t = a; t <= b; t++) for (c = 0; c < D4; c++) print p[t, c]; if (first == "pass") for (c = 0; c < W; c++) print q[c] }' "$T/steps.txt"; }
+pnear() { if [ -s "$T/perr.txt" ]; then echo "the session: $(head -c 300 "$T/perr.txt")"; else near; fi; }
+cp "$T/want.txt" "$T/want.keep"
+pwant 0 3 4 pass > "$T/want.txt"; prun "$CHX" "$MODEL" "pass 1" 1; r=$(pnear)
+if [ "$r" = ok ]; then echo "ok   a pass of 4 tokens then a step: the pass's streams and the step's streams and logits are the steps'"; else echo "FAIL a pass then a step: $r"; fail=1; fi
+pwant 1 4 0 step > "$T/want.txt"; prun "$CHX" "$MODEL" 1 "pass 1"; r=$(pnear)
+if [ "$r" = ok ]; then echo "ok   a step then a pass of 4 tokens: the pass from the caches and states the step left"; else echo "FAIL a step then a pass: $r"; fail=1; fi
+mkdir -p "$T/chx"
+pmutant() { # name, a kernel's file or `model`, the text, what replaces it: the pass-then-step run must differ from the steps'
+  mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
+  if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
+  else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
+  pwant 0 3 4 pass > "$T/want.txt"; prun "$T/chx" "$T/m.model" "pass 1" 1; r=$(pnear)
+  if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1; else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 100))"; fi
+}
+pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds.s QA${i}ds.s' 'resident QA${i}ds.s $W/a$i.zero_s.f32 $F32'
+pmutant "the pass's convolution window not shared" model 'share A${i}cv.cs QA${i}cv.cs' 'resident QA${i}cv.cs $W/a$i.zero_cs.f32 $F32'
+pmutant "the pass's PLE window not shared" model 'share Pc.cs QPc.cs' 'resident QPc.cs $W/ple.zero.f32 $F32'
+pmutant "every token of a pass takes token 0's experts" expert8_gu_fp4_b.chx 'from sel\[b \* 8 + 3\]' 'from sel[3]'
+pmutant "a pass's attention reads the keys for its values" model 'window QA${i}ap.v V$i' 'window QA${i}ap.v K$i'
+cp "$T/want.keep" "$T/want.txt"
 # mutants: a kernel or the model file changed by sed, run on the same files; each must be found in the text, must still answer numbers, and must not give the reference's answer
-mkdir "$T/chx"
+mkdir -p "$T/chx"
 mutant() { # name, a kernel's file or `model`, the text, what replaces it
-  cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
+  mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
   if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
   else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
   run "$T/chx" "$T/m.model"; r=$(near)
@@ -125,7 +158,7 @@ if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found
 fi
 GEXTRA=""
 gmutant() { # name, a kernel's file or `model`, the text, what replaces it
-  cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
+  mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
   if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
   else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
   gen "$T/chx" "$T/m.model"; r=$(gnear)
