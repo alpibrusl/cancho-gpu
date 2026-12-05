@@ -45,6 +45,8 @@ static struct {
     /* The encoder dispatches concurrently: a launch waits for the ones before it (a
      * buffer barrier) unless `cgpu_overlap` said it does not depend on them. */
     int overlap;
+    /* for CANCHOGPU_PROFILE: launches and barriers encoded since the last wait */
+    long n_launch, n_barrier;
     int fresh;
     /* The last command buffer committed, which `cgpu_sync` waits for. */
     id<MTLCommandBuffer> last;
@@ -356,7 +358,9 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
         }
         if (!g.fresh && !g.overlap) {
             [g.enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g.n_barrier += 1;
         }
+        g.n_launch += 1;
         g.fresh = 0;
         g.overlap = 0;
         if (getenv("CANCHOGPU_NOOP") && strstr(prof_name[fn], getenv("CANCHOGPU_NOOP"))) {
@@ -417,7 +421,8 @@ int64_t cgpu_prof_dump(void) {
 /* The next `cgpu_launch_async` does not depend on the one before it (nor on any
  * since the last barrier): the GPU may run them together. */
 int64_t cgpu_overlap(void) {
-    g.overlap = 1;
+    /* CANCHOGPU_NO_OVERLAP=1: a barrier before every launch, as before docs/qwen4.md section 16, P3 (a control) */
+    g.overlap = getenv("CANCHOGPU_NO_OVERLAP") ? 0 : 1;
     return 0;
 }
 
@@ -457,9 +462,11 @@ int64_t cgpu_sync(void) {
         int64_t ns = (int64_t)(([g.last GPUEndTime] - [g.last GPUStartTime]) * 1e9);
         if (getenv("CANCHOGPU_PROFILE")) {
             double wall = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-            fprintf(stderr, "sync: waited %.3f ms, last buffer gpu %.3f ms\n", wall, ns / 1e6);
+            fprintf(stderr, "sync: waited %.3f ms, last buffer gpu %.3f ms, %ld launches, %ld barriers\n", wall, ns / 1e6, g.n_launch, g.n_barrier);
         }
         g.last = nil;
+        g.n_launch = 0;
+        g.n_barrier = 0;
         if (getenv("CANCHOGPU_PROFILE") && getenv("CANCHOGPU_PROFILE")[0] == '2') {
             cgpu_prof_dump();
         }
