@@ -5,7 +5,8 @@
 # and `qwen4_gpu run` a run's tables from five ids, one of them the end token; the session runs the model file a step a request, and the four streams after the last layer and
 # the 64 logits of every step are held to awk's double arithmetic of the same definition, read from the same bytes. The PLE's hash is awk's own, in 16-bit limbs: the multipliers
 # are near 2^63 and one is negative, so a product wraps and a remainder must be made non-negative (the real model's products do not wrap: its ids are too small).
-# Then mutants of the kernels and of the model file, and the refusals of `layers` and `run`, each with its rule.
+# Then mutants of the kernels and of the model file; the step that generates (GEN=1, section 13) driven by `qwen4_gpu drive` through a pipe, held to awk on the ids that came
+# out, with its mutants; and the refusals of `layers`, `run` and `drive`, each with its rule.
 # QWEN4_GPU=<binary> tests another build of the host program and QWEN4_MODEL=<file> another model file: the mutants by hand.
 set -eu
 cd "$(dirname "$0")/.."
@@ -23,7 +24,8 @@ mkdir "$T/blobs" "$T/w" "$T/x" "$T/txt"
 bin() { awk '{ printf "\\%03o", $1; if (NR % 512 == 0) printf "\n" } END { printf "\n" }' "$1" | while IFS= read -r line; do printf "$line"; done > "$2"; }
 # every blob's bytes as numbers a line ($T/txt/<digest>), names.txt (a digest and its tensor's name a line, for the manifest), and want.txt: the 4 D values after the last
 # layer and the V logits, step after step
-awk -v D=$D -v MD=$MD -v NE=$NE -v EH=$EH -v K=$K -v NK=$NK -v NQ=$NQ -v NKV=$NKV -v QD=$QD -v NL=$NL -v V=$V -v PE=$PE -v HPN=$HPN -v PER=$PER -v EOS=$EOS -v THETA=$THETA -v IDS="$IDS" -v T="$T" '
+toy() { # the ids, the directory (which has txt/)
+awk -v D=$D -v MD=$MD -v NE=$NE -v EH=$EH -v K=$K -v NK=$NK -v NQ=$NQ -v NKV=$NKV -v QD=$QD -v NL=$NL -v V=$V -v PE=$PE -v HPN=$HPN -v PER=$PER -v EOS=$EOS -v THETA=$THETA -v IDS="$1" -v T="$2" '
 function byte(m, i,   b) { b = (37 * i + 101 * int(i / 61) + 11 + 53 * m) % 256; return b % 128 == 127 ? b - 1 : b }
 function e2m1(c,   k, v) { k = c % 8; v = k == 0 ? 0 : k == 1 ? 0.5 : k == 2 ? 1 : k == 3 ? 1.5 : k == 4 ? 2 : k == 5 ? 3 : k == 6 ? 4 : 6; return c >= 8 ? -v : v }
 function e4m3(b,   e, f, v) { e = int(b / 8) % 16; f = b % 8; v = e == 0 ? f / 8 * 2^-6 : (1 + f / 8) * 2^(e - 7); return b >= 128 ? -v : v }
@@ -200,6 +202,8 @@ BEGIN {
     hyper(470, 0); for (r = 0; r < V; r++) { v = 0; for (c = 0; c < D; c++) v += v8(480, V, D, r, c) * x[c]; printf "%.9g\n", v > (T "/want.txt") } }
   printf "%d\n", NEG > (T "/neg.txt")
 }'
+}
+toy "$IDS" "$T"
 for f in "$T"/txt/*; do bin "$f" "$T/blobs/sha256-$(basename "$f")"; done
 config() { # the layers, the vocabulary, the n-gram's tokens
   printf '{"text_config":{"hidden_size":%s,"hc_count":4,"hc_lowrank":%s,"num_experts":%s,"num_experts_per_tok":%s,"moe_intermediate_size":%s,"shared_expert_intermediate_size":%s,' "$D" "$MD" "$NE" "$K" "$EH" "$EH"
@@ -225,9 +229,10 @@ near() { # every value within 1e-4 of the larger of 1 and the value: ok, or what
   paste "$T/got.txt" "$T/want.txt" | awk -v n="$(wc -l < "$T/want.txt")" -v W=$((4 * D + V)) 'NF != 2 { bad = "a line of " NF " fields: " $0; exit } { d = $1 - $2; if (d < 0) d = -d; s = ($2 < 0 ? -$2 : $2); if (s < 1) s = 1; if (d > 1e-4 * s) { bad = "value " NR " (step " int((NR - 1) / W) "): " $1 ", wanted " $2; exit } } END { if (bad != "") print bad; else if (NR != n) print NR " values, wanted " n; else print "ok" }'
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_step.model}
-if out=$("$H" layers "$T" "$T/m" "$T/w" 2> "$T/err.txt") && [ "$(printf '%s\n' "$out" | tail -1)" = "$NL layers, the PLE before layer 1, a head of $V rows; 0 values of the PLE, the mixer and the head rounded to f16" ] \
-  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 15 + 10 + 4 * 18 + 7 + 3 + 1)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.f16" | tr -d ' ')" = $((V * D * 2)) ]; then
-  echo "ok   layers: the step's 138 files from the toy store, and no other"
+if out=$("$H" layers "$T" "$T/m" "$T/w" 2> "$T/err.txt") && [ "$(printf '%s\n' "$out" | tail -1)" = "$NL layers, the PLE before layer 1, a head of $V rows; 0 values of the PLE, the mixer, the head and the embedding rounded to f16" ] \
+  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 15 + 10 + 4 * 18 + 7 + 3 + 1 + 3)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.f16" | tr -d ' ')" = $((V * D * 2)) ] \
+  && [ "$(wc -c < "$T/w/emb.f16" | tr -d ' ')" = $((V * D * 2)) ] && [ "$(wc -c < "$T/w/rank.f32" | tr -d ' ')" = $((V * 4)) ] && [ "$(wc -c < "$T/w/zmk.f32" | tr -d ' ')" = $((V * 4)) ]; then
+  echo "ok   layers: the step's 141 files from the toy store, and no other"
 else echo "FAIL layers: \`$(printf '%s\n' "${out:-}" | tail -1)\` $(head -c 300 "$T/err.txt") $(ls "$T/w" | wc -l) files"; fail=1; fi
 # shellcheck disable=SC2086
 if out=$("$H" run "$T" "$T/m" 64 "$T/x" $IDS 2> "$T/err.txt") && [ "$out" = "$NS steps: the embedding rows, the PLE's rows (before layer 1), $((QD / 8)) angles a step and a mask of 64 positions" ] \
@@ -260,7 +265,56 @@ mutant "layer 0's mixed row where the PLE's value is read" model 'link Pv.y -> P
 mutant "the head reads the streams before the last layer" model 'link M${NL - 1}out.ho -> H${2 \* NL}n.x' 'link M${NL - 2}out.ho -> H${2 * NL}n.x'
 mutant "a layer's MLP returns to the streams before its attention's return" model 'link A${i}out.ho -> M${i}out.h' 'use streams("M${i}out.h", i)'
 mutant "layer 0's files for every layer's router" model 'resident M${i}rt.w $W/m$i.route.f32' 'resident M${i}rt.w $W/m0.route.f32'
-# the refusals of `layers` and `run`
+# the step that generates (section 13): `drive` between the tokens of a session with GEN=1, its requests the session's input and the session's answers (an id and, with ANS=1,
+# the V logits) its own, through a pipe with a name; from the first NP ids for NN more. awk, teacher-forced on the ids that came out, must have every answered id as the first
+# of its largest logits, by a margin, and the logits themselves.
+NP=4; NN=4; PROMPT="60 2 $EOS 33"
+mkdir "$T/gx" "$T/g" "$T/g/txt"
+"$H" tables "$T" "$T/m" 64 64 "$T/gx" > /dev/null 2> "$T/err.txt" || { echo "FAIL tables for the step that generates: $(head -c 300 "$T/err.txt")"; fail=1; }
+gen() { # the kernels' directory, the model file: the new ids into $T/new.txt, every answer into $T/ans.txt, a value a line into $T/got.txt
+  rm -f "$T/pipe" "$T/new.txt" "$T/drc"; mkfifo "$T/pipe"
+  # shellcheck disable=SC2086
+  { "$H" drive "$T" "$T/m" $NN "$T/new.txt" $PROMPT < "$T/pipe" 2> "$T/derr.txt" || echo "$?" > "$T/drc"; } \
+    | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 2> "$T/serr.txt" \
+    | tee "$T/ans.txt" > "$T/pipe" || true
+  head -c 400000 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
+}
+gnear() { # the answers against $T/gwant.txt, and the new ids against the answers: ok, or what differs
+  if [ -s "$T/serr.txt" ]; then echo "the session: $(head -c 200 "$T/serr.txt")"; return; fi
+  if [ -f "$T/drc" ]; then echo "drive: $(head -c 200 "$T/derr.txt")"; return; fi
+  if [ "$(cat "$T/new.txt" 2> /dev/null)" != "$(awk -v np=$NP 'NR >= np { printf "%s%d", (NR > np ? " " : ""), $1 }' "$T/ans.txt")" ]; then echo "the new ids are \`$(cat "$T/new.txt" 2> /dev/null)\`, not the answers'"; return; fi
+  paste "$T/got.txt" "$T/gwant.txt" | awk -v n="$(wc -l < "$T/gwant.txt")" -v W=$((1 + V)) 'NF != 2 { bad = "a line of " NF " fields: " $0; exit } { d = $1 - $2; if (d < 0) d = -d; s = ($2 < 0 ? -$2 : $2); if (s < 1) s = 1; if (d > 1e-4 * s) { bad = "value " NR " (step " int((NR - 1) / W) "): " $1 ", wanted " $2; exit } } END { if (bad != "") print bad; else if (NR != n) print NR " values, wanted " n; else print "ok" }'
+}
+gen "$CHX" "$MODEL"
+NEW=$(cat "$T/new.txt" 2> /dev/null || true)
+if [ -n "$NEW" ] && [ ! -f "$T/drc" ]; then
+  toy "$PROMPT $NEW" "$T/g"
+  # a step's answer as awk has it: the first of its largest logits, then the logits; margin.txt: the smallest distance of a largest logit to the next
+  awk -v W=$((4 * D + V)) -v D4=$((4 * D)) -v last=$(($(echo "$PROMPT $NEW" | wc -w) - 1)) '{ c = (NR - 1) % W; s = int((NR - 1) / W) } s < last && c >= D4 { l[c - D4] = $1 }
+    s < last && c == W - 1 { b = 0; for (j = 1; j < W - D4; j++) if (l[j] > l[b]) b = j; m = 1e9; for (j = 0; j < W - D4; j++) if (j != b && l[b] - l[j] < m) m = l[b] - l[j]; if (mm == "" || m < mm) mm = m
+      print b; for (j = 0; j < W - D4; j++) print l[j] } END { printf "%.6g\n", mm > "'"$T"'/margin.txt" }' "$T/g/want.txt" > "$T/gwant.txt"
+  r=$(gnear)
+  if [ "$r" = ok ] && awk '{ exit !($1 > 1e-3) }' "$T/margin.txt"; then echo "ok   the step that generates: from $NP ids, one of them the end token, the new ids $NEW; every answered id awk's arg max (by $(cat "$T/margin.txt") at least) and the $V logits of each step as awk has them"
+  else echo "FAIL the step that generates: $r (the margin $(cat "$T/margin.txt"))"; fail=1; fi
+  if [ "$(echo "$NEW" | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')" -ge 2 ]; then echo "ok   the new ids are not one id"; else echo "FAIL the new ids are one id ($NEW): the toy says little of the id fed back"; fail=1; fi
+else echo "FAIL the step that generates: no new ids. drive: $(head -c 300 "$T/derr.txt") the session: $(head -c 300 "$T/serr.txt")"; fail=1; fi
+gmutant() { # name, a kernel's file or `model`, the text, what replaces it
+  cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
+  if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
+  else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
+  gen "$T/chx" "$T/m.model"; r=$(gnear)
+  if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1
+  elif [ -s "$T/serr.txt" ] || [ ! -s "$T/ans.txt" ]; then echo "FAIL the mutant did not run: $1: $(head -c 200 "$T/serr.txt")"; fail=1
+  else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 120))"; fi
+}
+gmutant "the head's rows where the embedding is read" model 'table emb.x $W/emb.f16' 'table emb.x $W/head.f16'
+gmutant "the embedding in the first stream alone" emb_streams.chx 'store b -> y\[i, 0\]' 'store b -> y[0, 0]'
+gmutant "the PLE's value from layer 0's mixed row and not the request's rows" model 'link pe.y -> Pv.x' 'link H0m.y -> Pv.x'
+gmutant "the PLE's key from layer 0's mixed row and not the request's rows" model 'link pe.y -> Pk.x' 'link H0m.y -> Pk.x'
+gmutant "the id from 1" model 'v1=$V' 'v1=${V + 1}'
+gmutant "the id from the logits and not the ranks" model 'link cand.c -> smx2.l' 'link head.y -> smx2.l'
+gmutant "the ranks growing with the column" model 'resident cand.rk $W/rank.f32' 'resident cand.rk $W/m0.ar.f32'
+# the refusals of `layers`, `run` and `drive`
 refuse() { # name, rule, status, the command
   name=$1; rule=$2; want=$3; shift 3
   status=0; "$@" > "$T/out.txt" 2> "$T/err.txt" || status=$?
@@ -291,5 +345,30 @@ manifest c0 "shard_" "" "" > "$T/mb"
 refuse "a store with no shards" qwen4-store 1 "$H" run "$T" "$T/mb" 64 "$T/r" 9
 manifest c0 "embed_tokens" "" "" > "$T/mb"
 refuse "a store with no embedding" qwen4-store 1 "$H" run "$T" "$T/mb" 64 "$T/r" 9
+refuse "drive with no id" qwen4-usage 2 "$H" drive "$T" "$T/m" 3 "$T/r/new.txt"
+refuse "drive for a count that is not a number" qwen4-usage 2 "$H" drive "$T" "$T/m" x "$T/r/new.txt" 9
+refuse "drive for no new id" qwen4-drive 1 "$H" drive "$T" "$T/m" 0 "$T/r/new.txt" 9
+refuse "drive from an id past the vocabulary" qwen4-table 1 "$H" drive "$T" "$T/m" 3 "$T/r/new.txt" 9 $V
+manifest c0 "layers.1.ple." "" "" > "$T/mb"
+refuse "drive on a store with no PLE" qwen4-store 1 "$H" drive "$T" "$T/mb" 3 "$T/r/new.txt" 9
+answered() { printf '%s' "$1" | "$H" drive "$T" "$T/m" 3 "$T/r/new.txt" 9; }
+refuse "a session that answers nothing" qwen4-session 1 answered ""
+refuse "a session that answers a word" qwen4-session 1 answered "x
+"
+refuse "a session that answers a fraction" qwen4-session 1 answered "1.5e0
+"
+if grep -q "answer to step 0 does not start with an id" "$T/err.txt"; then echo "ok   and it is the fraction that is refused, not the step after it"; else echo "FAIL a fraction as an answer: $(head -c 200 "$T/err.txt")"; fail=1; fi
+refuse "a session that answers the vocabulary's size" qwen4-session 1 answered "6.4e1
+"
+if grep -q "answer to step 0 does not start with an id" "$T/err.txt"; then echo "ok   and it is the answer that is refused, not the step after it"; else echo "FAIL the vocabulary's size as an answer: $(head -c 200 "$T/err.txt")"; fail=1; fi
+refuse "a session whose answer has no end" qwen4-session 1 answered "7e0"
+# drive's own count, with answers that no model gave: it stops at the end token, which it does not run, and at the count asked
+if printf '7e0\n%se0\n9e0\n' "$EOS" | "$H" drive "$T" "$T/m" 3 "$T/r/ends.txt" 9 > "$T/req.txt" 2> "$T/err.txt" && [ "$(cat "$T/r/ends.txt")" = "7 $EOS" ] \
+  && [ "$(awk '{ printf "%s %s %d;", $1, $2, NF }' "$T/req.txt")" = "1 9 $((2 + PE));1 7 $((2 + PE));" ]; then echo "ok   drive stops at the end token: two requests, of an id and $PE values each, and the two new ids"
+else echo "FAIL drive at the end token: $(cat "$T/r/ends.txt" 2> /dev/null) $(awk '{ printf "%s %s %d;", $1, $2, NF }' "$T/req.txt") $(head -c 200 "$T/err.txt")"; fail=1; fi
+if printf '7e0\n8e0\n9e0\n1e1\n' | "$H" drive "$T" "$T/m" 3 "$T/r/count.txt" 9 > "$T/req.txt" 2> "$T/err.txt" && [ "$(cat "$T/r/count.txt")" = "7 8 9" ] \
+  && [ "$(awk '{ printf "%s %s %d;", $1, $2, NF }' "$T/req.txt")" = "1 9 $((2 + PE));1 7 $((2 + PE));1 8 $((2 + PE));" ]; then echo "ok   drive stops at the count asked: three requests and three new ids, the last not run"
+else echo "FAIL drive at its count: $(cat "$T/r/count.txt" 2> /dev/null) $(awk '{ printf "%s %s %d;", $1, $2, NF }' "$T/req.txt") $(head -c 200 "$T/err.txt")"; fail=1; fi
+if [ ! -e "$T/r/new.txt" ]; then echo "ok   a drive that was refused wrote no ids"; else echo "FAIL a refused drive wrote $T/r/new.txt"; fail=1; fi
 [ "$fail" -eq 0 ] && echo "qwen4_step: ok"
 exit $fail

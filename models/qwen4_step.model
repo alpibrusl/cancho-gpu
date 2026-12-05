@@ -11,6 +11,9 @@
 # start); mix.hc.norm.f32, mix.hc.down.f16 and mix.hc.up.f16 (the mixer before the head) and head.f16 (V by D).
 # The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8) and mask.f32
 # (T rows of T).
+# GEN=1 (section 13, stage Q5a) is the step that generates: a request is `1 ID E0 ... E<PE-1>`, a step on the id ID whose n-gram rows are the PE numbers, and the answer the
+# id of the largest logit, the first of equal ones (with ANS=1 the V logits after it). It reads emb.f16 (V rows of D: the embedding matrix), rank.f32 (V - j at column j) and zmk.f32 (V zeros) of W too, and of X
+# only the angles and the mask.
 # ANS=1 answers the streams after the last layer and the V logits; ANS=0 the last layer's K experts (the head still runs: for timing). SAVE=1 writes the streams after every
 # layer as $X/out<i>.f32, after the PLE as $X/ple_out.f32, and the logits as $X/logits.f32, at a checkpoint. F32= F16= I8= (empty) reads every file as text, and the sizes make
 # a small model: tests/qwen4_step.sh, in the gate.
@@ -39,6 +42,8 @@ const TS = 64
 const BN = 256
 const ANS = 0
 const SAVE = 0
+const GEN = 0
+const AG = 2
 text F32 = f32
 text F16 = f16
 text I8 = i8
@@ -46,7 +51,11 @@ text I8 = i8
 # the streams before layer i, given to dst: the run's row for layer 0, the PLE's output for layer PLE, else the layer before's
 block streams(dst, i)
     if i == 0
-        table $dst $X/x0.f32 $NS $F32
+        if GEN
+            link emb.y -> $dst
+        else
+            table $dst $X/x0.f32 $NS $F32
+        end
     else
         if i == PLE
             link Pl.y -> $dst
@@ -82,13 +91,21 @@ end
 # the PLE (section 12): from the streams before layer PLE and the step's n-gram rows to the streams that layer reads, Pl.y
 block ple()
     program Pk $CHX/matvec_rows_f16.chx n=${4 * D} k=$PE
-    table Pk.x $X/ple.f32 $NS $F32
+    if GEN
+        link pe.y -> Pk.x
+    else
+        table Pk.x $X/ple.f32 $NS $F32
+    end
     resident Pk.w $W/ple.key.f16 $F16
     program Pkn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
     link Pk.y -> Pkn.x
     resident Pkn.w $W/ple.nk.f32 $F32
     program Pv $CHX/matvec_rows_f16.chx n=$D k=$PE
-    table Pv.x $X/ple.f32 $NS $F32
+    if GEN
+        link pe.y -> Pv.x
+    else
+        table Pv.x $X/ple.f32 $NS $F32
+    end
     resident Pv.w $W/ple.value.f16 $F16
     program Pq $CHX/hc_norm.chx r=4 n=$D eps=0.000001
     link M${PLE - 1}out.ho -> Pq.x
@@ -270,6 +287,16 @@ block mlp(i)
     link H${2 * i + 1}v.y -> M${i}out.v
 end
 
+# GEN=1 (section 13): the request's first number is the step's id, which picks its row of the embedding matrix, and the next PE are its n-gram rows
+if GEN
+    program cur $CHX/copy_rows.chx n=1 d=1
+    input cur.x
+    program emb $CHX/emb_streams.chx n=$D r=4
+    table emb.x $W/emb.f16 $V $F16 by cur.y 0
+    program pe $CHX/copy_rows.chx n=1 d=$PE
+    input pe.x
+end
+
 repeat i in 0 .. NL
     if i == PLE
         use ple()
@@ -284,6 +311,25 @@ link M${NL - 1}out.ho -> H${2 * NL}n.x
 program head $CHX/matvec_rows_f16.chx n=$V k=$D
 link H${2 * NL}m.y -> head.x
 resident head.w $W/head.f16 $F16
+if GEN
+    # the arg max, the first of equal maxima (docs/audio.md section 10), as an id from 0: AG chunks of 64 a threadgroup
+    program smx $CHX/samp_max.chx r=1 nq=${V / 64} G=$AG
+    link head.y -> smx.l
+    resident smx.mk $W/zmk.f32 $F32
+    program sgm $CHX/samp_gmax.chx r=1 nq=${V / 64}
+    link smx.cm -> sgm.cm
+    program cand $CHX/amax_cand.chx r=1 nq=${V / 64} G=$AG
+    link head.y -> cand.l
+    link sgm.gmb -> cand.gmb
+    resident cand.rk $W/rank.f32 $F32
+    program smx2 $CHX/samp_max.chx r=1 nq=${V / 64} G=$AG
+    link cand.c -> smx2.l
+    resident smx2.mk $W/zmk.f32 $F32
+    program sgm2 $CHX/samp_gmax.chx r=1 nq=${V / 64}
+    link smx2.cm -> sgm2.cm
+    program aid $CHX/amax_id.chx r=1 nq=${V / 64} v1=$V
+    link sgm2.gmb -> aid.gm
+end
 if SAVE
     repeat i in 0 .. NL
         save M${i}out.ho $X/out$i.f32 $F32
@@ -294,9 +340,17 @@ if SAVE
     save head.y $X/logits.f32 $F32
 end
 steps
-if ANS
-    answer M${NL - 1}out.ho
-    answer head.y
+# GEN=1 answers the id the step chose, and with ANS=1 the V logits after it
+if GEN
+    answer aid.id
+    if ANS
+        answer head.y
+    end
 else
-    answer M${NL - 1}pk.idx
+    if ANS
+        answer M${NL - 1}out.ho
+        answer head.y
+    else
+        answer M${NL - 1}pk.idx
+    end
 end
