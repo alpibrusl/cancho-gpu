@@ -1,0 +1,48 @@
+// The k experts a token takes and their weights, where the weights are the softmax over all n logits kept for the k largest and divided by their sum (docs/qwen4.md section 10).
+// cnt is moe_rank.chx's place of each of the n entries (0 the largest), lg the router's logits, ar the entries' indices 0 .. n - 1 and sl the slots 0 .. k - 1 (tables the host
+// writes). Slot j gets the index of the entry whose place is j and exp(its logit - the largest) over the sum of that over the k taken, which is the same number as the softmax
+// over all n renormalised. The indices are whole numbers in f32, read back by a session's `table ... by` (docs/resident.md).
+algo moe_soft(n, k)
+  in  cnt: f32[1, n]
+  in  lg:  f32[1, n]
+  in  ar:  f32[1, n]
+  in  sl:  f32[k, 1]
+  out idx: f32[k]
+  out wt:  f32[k]
+{
+  let c  = load cnt
+  let s  = load sl
+  let z  = zeros f32[k, n]
+  let sb = z + s
+  let d  = sb - &c
+  let a  = &d + 0.5
+  let zn = zeros f32[k, n]
+  let nd = zn - d
+  let b  = nd + 0.5
+  let sa = step a
+  let st = step b
+  let eq = sa * st
+  let i  = load ar
+  let l  = load lg
+  let zc = zeros f32[1, n]
+  let nc = zc - c
+  let t0 = &nc + 0.5
+  let f0 = step t0
+  let lt = f0 * &l
+  let tp = rowsum lt
+  let dl = l - tp
+  let e  = exp dl
+  let tk = nc + (k - 0.5)
+  let fk = step tk
+  let ek = fk * e
+  let tt = rowsum &ek
+  let wn = ek / tt
+  let pi = &eq * i
+  let pw = eq * wn
+  store rowsum pi -> idx
+  store rowsum pw -> wt
+}
+
+schedule moe_soft for apple-m-series { threads 256 }
+schedule moe_soft for nvidia-ada     { threads 256 }
+schedule moe_soft for amd-cdna3      { threads 256 }
