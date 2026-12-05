@@ -655,6 +655,36 @@ pub fn reload[&m, &t, &i, &f, &s](m: &!m [int], t: &!t [byte], io: &!i Io, ffi: 
     return 0;
 }
 
+// The carried states as their files have them (docs/qwen4.md section 14): for every `carry` of the session, the binary resident file of its destination is read again and sent to
+// its buffer, which is the output's too. Not a request: a server that starts its session again asks it, and then `seek 0`. The number of files sent, or -1 with a refusal (a
+// carried parameter that has no binary file to start from).
+pub fn recarry[&m, &t, &f, &s](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmetalgpu"), fs: &s Fs(""), sess: int, bufs: int) -> [ffi("libmetalgpu"), fs_read(""), file_read] int {
+    let progs = m[sess + session.s_progs()];
+    let carries = m[sess + session.s_carries()];
+    let resident = m[sess + session.s_resident()];
+    var k = 0;
+    while k < mem.size(m, carries) {
+        let c = mem.get(m, carries, k);
+        var found = 0 - 1;
+        var r = 0;
+        while r < mem.size(m, resident) {
+            let rec = mem.get(m, resident, r);
+            if m[rec] == m[c + 2] && m[rec + 1] == m[c + 3] && m[rec + 2] >= 0 {
+                found = rec;
+            }
+            r = r + 1;
+        }
+        if found < 0 {
+            return err.fail(m, t, "session", text.lit(m, t, "a carried parameter has no binary file to start again from"));
+        }
+        if upload_binary(m, t, ffi, fs, progs, bufs, found) < 0 {
+            return 0 - 1;
+        }
+        k = k + 1;
+    }
+    return mem.size(m, carries);
+}
+
 // The request `copy`: each source output is copied to its destination buffer on the device, a chunk at a time through the byte pool (`session.copy_request`). Answers the number of copies, as one line.
 pub fn copy[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, ffi: &f Ffi("libmetalgpu"), sess: int, bufs: int, pairs: int) -> [io_write, ffi("libmetalgpu")] int {
     let progs = m[sess + session.s_progs()];

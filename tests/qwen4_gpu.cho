@@ -1,0 +1,1429 @@
+edition 5;
+
+// `qwen4_gpu` -- the host side of Qwen4-35B-A3B (docs/qwen4.md, stage Q1), in cancho: the model's weights as Ollama's store keeps them (a manifest of layers, a safetensors blob
+// a tensor), each of the three formats decoded to what a device step reads.
+//
+//     qwen4_gpu tensor <store> <manifest> <name> <out>
+//     qwen4_gpu expert <store> <manifest> <name> <index> <out>
+//     qwen4_gpu scan   <store> <manifest>
+//     qwen4_gpu mlp    <store> <manifest> <layer> <dir>
+//     qwen4_gpu attn   <store> <manifest> <layer> <dir>
+//     qwen4_gpu tables <store> <manifest> <steps> <positions> <dir>
+//     qwen4_gpu layers <store> <manifest> <dir>
+//     qwen4_gpu run    <store> <manifest> <positions> <dir> <id> ...
+//
+// `store` is the directory that holds `blobs/`; `manifest` the manifest's file. `tensor` writes one tensor to `out`: an MXFP8 one (U32 words of four E4M3 bytes, a U8 scale to
+// every 32 values along a row, value `e4m3(code) * 2^(scale - 127)`) as f16, a row after another, each value exactly, but for one under f16's smallest step, which is written as the nearest f16 and counted (13 of the model's 2,088,239,104; docs/qwen4.md section 9);
+// a BF16 one as f32. `expert` writes one expert of an NVFP4 tensor of experts (`[experts, rows, columns / 8]` U32 words of eight 4-bit codes, the low one first; a U8 E4M3 scale
+// to every 16 values; an f32 scale an expert): `out`.q4 and `out`.s, the codes and the scales as they lie in the blob, `out`.g, the expert's scale once a row (what the device's
+// NVFP4 products read), and `out`.f32, the values themselves (`e2m1(code) * e4m3(scale) * the expert's scale`, rounded once to f32): the reference of a device test.
+// `scan` reads every tensor layer of the manifest: its header, its format and its shapes against each other, and every MXFP8 value's f16; it prints a line a format, with how many values were rounded.
+//
+// `mlp` writes the files of the MLP half of a layer (models/qwen4_mlp.model, docs/qwen4.md section 10) into `dir`: the hyper-connection's norm weights with their 1 added
+// (hc.norm.f32) and its three matrices as f16 (hc.down, hc.up, hc.inject); the router as f32 (route.f32); the shared expert's three matrices as f16 (sh.gate, sh.up, sh.down) and
+// its gate's row, BF16 in the file, as f16 (sh.gate1.f16); the experts' two tensors whole as codes, scales and a scale a row (ex.gu, ex.down: .q4, .s, .g); and three tables the
+// step reads (ar.f32, sl.f32, zero_d.f32). The sizes are the model's config.json's; ones the step does not take are a refusal.
+//
+// `attn` writes the files of the attention half of a layer (models/qwen4_attn.model, docs/qwen4.md section 11), which lists them: a gated-delta layer's (la.*: its MXFP8 matrices as
+// f16, its BF16 ones as f32, the convolution turned to a row a tap, exp(A_log), and the zeros its carried states start from) when the manifest has the layer's `linear_attn`
+// tensors, else a full-attention layer's (fa.*: the three BF16 projections as f32, the two norms' weights with their 1 added, o_proj as f16); and the layer's attention
+// hyper-connection (hc.*) with either. `tables` writes a run's cos.f32, sin.f32 and mask.f32 into `dir`: the angles of `steps` positions and the mask of a cache of `positions`.
+//
+// `layers` writes every file of the 40-layer step (models/qwen4_step.model, docs/qwen4.md section 12) into `dir`: each layer's `attn` files as a<i>.<name> and its `mlp` files as
+// m<i>.<name>, the PLE's as ple.<name>, the mixer's hyper-connection as mix.<name> and the head as head.f16. `run` writes a run's tables from its ids: x0.f32 (each id's
+// embedding row, four times), ple.f32 (the n-gram rows the PLE's hash of the last three ids names, decoded: a row a step) and `tables`' three.
+//
+// `layers` also writes what the step that generates reads (GEN=1, docs/qwen4.md section 13): emb.f16 (the embedding matrix), rank.f32 and zmk.f32 (the arg max's). `tables` also writes ciota.f32 and cslot.f32, the numbers of the vocabulary's chunks of 64 and of the 64 the sampler's gather takes (section 15). `drive` is
+// the host between that step's tokens: it writes a session's requests on its standard output (an id and its n-gram rows a step) and reads the session's answers on its standard
+// input (the id the step chose), from the ids given until `new` ids were answered or one is the end token; the new ids go to the file `out`.
+//
+// Exit 0; 1 with every refusal as `error[<rule>]: <message>` (qwen4-store, qwen4-read, qwen4-tensor, qwen4-code, qwen4-f16, qwen4-config, qwen4-table, qwen4-write, qwen4-drive, qwen4-session, or the safetensors reader's own `st-`
+// rules: a byte range that is not its shape's, a blob shorter or longer than its header says); 2 for a usage mistake (`error[qwen4-usage]`). No file reaches a trap: a length is
+// checked against the bytes read before it is used, and a short read is a refusal.
+//
+// Built by scripts/build-qwen4.sh.
+
+import std.fmt;
+import std.io;
+import std.json;
+import std.math;
+import mem;
+import text;
+import err;
+import fileio;
+import safetensors;
+import f32;
+import qstore;
+
+fn words() -> [] int {
+    return 6000000;
+}
+
+// the manifest (16 MiB at most), a blob's header (1 MiB), the three scratches, and the names
+fn bytes_cap() -> [] int {
+    return 16777216 + 1048576 + 2 * qstore.in_cap() + qstore.out_cap() + 4194304;
+}
+
+fn write_all[&w, &b](file: &!w File, bytes: &b [byte]) -> [file_write] int {
+    var at = 0;
+    while at < len(bytes) {
+        match file_write(file, bytes[at..len(bytes)]) {
+            Done::Ok(n) => {
+                if n <= 0 {
+                    return 0 - 1;
+                }
+                at = at + n;
+            }
+            Done::Failed(e) => {
+                return 0 - 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// `t[at .. at + n]` to the file `path`, made or emptied when `fresh` and added to otherwise: 0, or -1 with a refusal.
+fn put[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), path: int, fresh: bool, at: int, n: int) -> [fs_write(""), file_write] int {
+    var status = 0 - 1;
+    if !fileio.covers(fs, text.bytes(t, path)) {
+        return err.fail(m, t, "qwen4-write", text.f1(m, t, "cannot write $", path));
+    }
+    if fresh {
+        match open_write(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    } else {
+        match open_append(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    }
+    if status != 0 {
+        return err.fail(m, t, "qwen4-write", text.f1(m, t, "cannot write $", path));
+    }
+    return 0;
+}
+
+// The f16 of `mant * 2^ex` (`mant` under 256) under the sign bit `sign`: its 16 bits, with bit 16 set when the value is under f16's smallest step and the bits are the nearest
+// f16's, a tie to the even one; -2 for a value past f16's largest. Whole numbers: no float is rounded on the way.
+fn half_of(sign: int, mant: int, ex: int) -> [] int {
+    if mant == 0 {
+        return sign;
+    }
+    var p = 7;
+    while mant >> p == 0 {
+        p = p - 1;
+    }
+    let top = ex + p;
+    if top > 15 {
+        return 0 - 2;
+    }
+    if top >= 0 - 14 {
+        return sign | top + 15 << 10 | mant << 10 - p & 1023;
+    }
+    let sh = ex + 24;
+    if sh >= 0 {
+        return sign | mant << sh;
+    }
+    let d = 0 - sh;
+    if d > 8 {
+        return sign | 65536;
+    }
+    var q = mant >> d;
+    let rest = mant & (1 << d) - 1;
+    let half = 1 << d - 1;
+    if rest > half || rest == half && q & 1 == 1 {
+        q = q + 1;
+    }
+    if rest == 0 {
+        return sign | q;
+    }
+    return sign | q | 65536;
+}
+
+// The f16 of one MXFP8 value, the E4M3 byte `code` under the scale byte `s`, as `half_of` answers it; -1 for the code that is not a number.
+fn fp8_half(code: int, s: int) -> [] int {
+    let e = code >> 3 & 15;
+    let fr = code & 7;
+    if e == 15 && fr == 7 {
+        return 0 - 1;
+    }
+    if e == 0 {
+        return half_of((code >> 7 & 1) << 15, fr, s - 136);
+    }
+    return half_of((code >> 7 & 1) << 15, 8 + fr, e + s - 137);
+}
+
+// The f16 of one BF16 value (its 16 bits), as `half_of` answers it; -1 for an infinity or a value that is not a number.
+fn bf16_half(b: int) -> [] int {
+    let e = b >> 7 & 255;
+    let fr = b & 127;
+    if e == 255 {
+        return 0 - 1;
+    }
+    if e == 0 {
+        return half_of(b >> 15 << 15, fr, 0 - 133);
+    }
+    return half_of(b >> 15 << 15, 128 + fr, e - 134);
+}
+
+// An MXFP8 tensor as f16: written to `path`, or only checked when `path` is negative. How many of its values are not exactly the f16 written (each is under f16's smallest
+// step, 2^-24, and is written as the nearest f16), or -1 with a refusal.
+fn fp8_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let s = qstore.part(m, t, blob, name, ".scale");
+    let rows = qstore.dim(m, r, 0);
+    let rb = 4 * qstore.dim(m, r, 1);
+    let sb = qstore.dim(m, s, 1);
+    if rb > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "a row of `$` is longer than this program reads at once", name));
+    }
+    let codes = m[store + 4];
+    let scales = codes + qstore.in_cap();
+    let out = scales + qstore.in_cap();
+    var rounded = 0;
+    var done = 0;
+    while done < rows {
+        var k = qstore.in_cap() / rb;
+        if k > rows - done {
+            k = rows - done;
+        }
+        if qstore.fetch(m, t, fs, blob, m[r + 3] + done * rb, codes, k * rb, name) < 0 || qstore.fetch(m, t, fs, blob, m[s + 3] + done * sb, scales, k * sb, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k * rb {
+            let h = fp8_half(int_of(t[codes + i]), int_of(t[scales + i / 32]));
+            if h < 0 {
+                if h == 0 - 1 {
+                    return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a code that is not a number", name));
+                }
+                return err.fail(m, t, "qwen4-f16", text.f1(m, t, "`$` has a value past the largest f16", name));
+            }
+            rounded = rounded + (h >> 16);
+            t[out + 2 * i] = byte_of(h & 255);
+            t[out + 2 * i + 1] = byte_of(h >> 8 & 255);
+            i = i + 1;
+        }
+        if path >= 0 {
+            if put(m, t, fs, path, done == 0, out, 2 * k * rb) < 0 {
+                return 0 - 1;
+            }
+        }
+        done = done + k;
+    }
+    return rounded;
+}
+
+// A BF16 tensor to `path`: as f32 (`op` 0), as f32 with 1 added (1: a norm's weights, which the file keeps as what they differ from 1 by), as f16 (2), or as the f32 nearest
+// its exponential (3: a gated-delta layer's A_log). How many values
+// are not exactly the f16 written (0 for `op` 0 and 1), or -1 with a refusal.
+fn bf16_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int, op: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let total = m[r + 4] - m[r + 3];
+    let raw = m[store + 4];
+    let out = raw + 2 * qstore.in_cap();
+    var width = 4;
+    if op == 2 {
+        width = 2;
+    }
+    var rounded = 0;
+    var done = 0;
+    var first = true;
+    while done < total || first {
+        var k = total - done;
+        if k > qstore.in_cap() {
+            k = qstore.in_cap();
+        }
+        if qstore.fetch(m, t, fs, blob, m[r + 3] + done, raw, k, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k / 2 {
+            let b = int_of(t[raw + 2 * i]) | int_of(t[raw + 2 * i + 1]) << 8;
+            if op == 2 {
+                let h = bf16_half(b);
+                if h < 0 {
+                    if h == 0 - 1 {
+                        return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a value that is not a number", name));
+                    }
+                    return err.fail(m, t, "qwen4-f16", text.f1(m, t, "`$` has a value past the largest f16", name));
+                }
+                rounded = rounded + (h >> 16);
+                t[out + 2 * i] = byte_of(h & 255);
+                t[out + 2 * i + 1] = byte_of(h >> 8 & 255);
+            } else if op == 1 {
+                qstore.put32(t, out + 4 * i, f32.bits32(f32.add(f32.from_bits32(b << 16), 1.0)));
+            } else if op == 3 {
+                qstore.put32(t, out + 4 * i, f32.bits32(f32.round(math.exp(f32.from_bits32(b << 16)))));
+            } else {
+                qstore.put32(t, out + 4 * i, b << 16);
+            }
+            i = i + 1;
+        }
+        if put(m, t, fs, path, first, out, width * (k / 2)) < 0 {
+            return 0 - 1;
+        }
+        first = false;
+        done = done + k;
+    }
+    return rounded;
+}
+
+// Expert `e` of an NVFP4 tensor of experts, to `base`.q4, .s, .g and .f32: 0, or -1 with a refusal.
+fn expert_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, e: int, base: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let s = qstore.part(m, t, blob, name, ".scale");
+    let g = qstore.part(m, t, blob, name, ".global_scale");
+    if qstore.dims(m, r) != 3 || e < 0 || e >= qstore.dim(m, r, 0) {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "`$` has no expert $", name, text.num(m, t, e)));
+    }
+    let rows = qstore.dim(m, r, 1);
+    let rb = 4 * qstore.dim(m, r, 2);
+    let sb = qstore.dim(m, s, 2);
+    if rb > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "a row of `$` is longer than this program reads at once", name));
+    }
+    let codes = m[store + 4];
+    let scales = codes + qstore.in_cap();
+    let out = scales + qstore.in_cap();
+    if qstore.fetch(m, t, fs, blob, m[g + 3] + 4 * e, out, 4, name) < 0 {
+        return 0 - 1;
+    }
+    let gbits = int_of(t[out]) | int_of(t[out + 1]) << 8 | int_of(t[out + 2]) << 16 | int_of(t[out + 3]) << 24;
+    let gv = f32.from_bits32(gbits);
+    let pq = text.cat(m, t, base, text.lit(m, t, ".q4"));
+    let ps = text.cat(m, t, base, text.lit(m, t, ".s"));
+    let pg = text.cat(m, t, base, text.lit(m, t, ".g"));
+    let pf = text.cat(m, t, base, text.lit(m, t, ".f32"));
+    var done = 0;
+    while done < rows {
+        var k = qstore.in_cap() / rb;
+        if k > rows - done {
+            k = rows - done;
+        }
+        if qstore.fetch(m, t, fs, blob, m[r + 3] + (e * rows + done) * rb, codes, k * rb, name) < 0 || qstore.fetch(m, t, fs, blob, m[s + 3] + (e * rows + done) * sb, scales, k * sb, name) < 0 {
+            return 0 - 1;
+        }
+        if put(m, t, fs, pq, done == 0, codes, k * rb) < 0 || put(m, t, fs, ps, done == 0, scales, k * sb) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k {
+            qstore.put32(t, out + 4 * i, gbits);
+            i = i + 1;
+        }
+        if put(m, t, fs, pg, done == 0, out, 4 * k) < 0 {
+            return 0 - 1;
+        }
+        i = 0;
+        while i < k * rb {
+            let sc = int_of(t[scales + i / 8]);
+            if sc & 127 == 127 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a scale that is not a number", name));
+            }
+            let c = int_of(t[codes + i]);
+            let w = f32.e4m3(sc) * gv;
+            qstore.put32(t, out + 8 * i, f32.bits32(f32.round(f32.e2m1(c & 15) * w)));
+            qstore.put32(t, out + 8 * i + 4, f32.bits32(f32.round(f32.e2m1(c >> 4) * w)));
+            i = i + 1;
+        }
+        if put(m, t, fs, pf, done == 0, out, 8 * k * rb) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return 0;
+}
+
+// The store of arguments 2 and 3 and the tensor argument 4 names, as `lookup` answers it.
+fn named[&m, &t, &f, &a](m: &!m [int], t: &!t [byte], fs: &f Fs(""), args: &a Args) -> [fs_read(""), file_read, args] int {
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    return qstore.lookup(m, t, fs, store, text.from_bytes(m, t, arg(args, 4)));
+}
+
+fn tensor[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let n = named(m, t, fs, args);
+    if n < 0 {
+        return 0 - 1;
+    }
+    let path = text.from_bytes(m, t, arg(args, 5));
+    if m[n + 4] == qstore.k_fp8() {
+        let rounded = fp8_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], path);
+        if rounded < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "mxfp8 $ by $ as f16, $ rounded\n", qstore.dim(m, m[n + 3], 0), 4 * qstore.dim(m, m[n + 3], 1), rounded)));
+        return 0;
+    }
+    if m[n + 4] == qstore.k_bf16() {
+        if bf16_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], path, 0) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n1(m, t, "bf16 $ values as f32\n", (m[m[n + 3] + 4] - m[m[n + 3] + 3]) / 2)));
+        return 0;
+    }
+    return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is neither MXFP8 nor BF16 (an NVFP4 tensor is read an expert at a time)", m[n + 2]));
+}
+
+fn expert[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let e = qstore.count_of(t, text.from_bytes(m, t, arg(args, 5)));
+    if e < 0 {
+        return 0 - 2;
+    }
+    let n = named(m, t, fs, args);
+    if n < 0 {
+        return 0 - 1;
+    }
+    if m[n + 4] != qstore.k_fp4() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is not NVFP4", m[n + 2]));
+    }
+    if expert_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], e, text.from_bytes(m, t, arg(args, 6))) < 0 {
+        return 0 - 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "nvfp4 expert $: $ by $\n", e, qstore.dim(m, m[n + 3], 1), 8 * qstore.dim(m, m[n + 3], 2))));
+    return 0;
+}
+
+fn scan[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    // tensors and values of each format: other, MXFP8, NVFP4, BF16
+    let tn = mem.grab(m, 4);
+    let vn = mem.grab(m, 4);
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    var rounded = 0;
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.is(t, mem.get(m, m[store + 3], i), "application/vnd.ollama.image.tensor") {
+            let name = mem.get(m, m[store + 1], i);
+            let blob = qstore.open_blob(m, t, fs, store, i);
+            if blob < 0 {
+                return 0 - 1;
+            }
+            let r = qstore.part(m, t, blob, name, "");
+            if r < 0 {
+                return err.fail(m, t, "qwen4-store", text.f1(m, t, "the blob of `$` does not hold it", name));
+            }
+            let kind = qstore.kind_of(m, t, blob, name, r);
+            if kind < 0 {
+                return 0 - 1;
+            }
+            var values = mem.product(m, m[r + 2]);
+            if kind == qstore.k_fp8() {
+                values = 4 * values;
+                let n = fp8_out(m, t, fs, store, blob, name, r, 0 - 1);
+                if n < 0 {
+                    return 0 - 1;
+                }
+                rounded = rounded + n;
+            } else if kind == qstore.k_fp4() {
+                values = 8 * values;
+            }
+            m[tn + kind] = m[tn + kind] + 1;
+            m[vn + kind] = m[vn + kind] + values;
+            mem.release_to(m, mark);
+            m[mem.text_slot()] = tmark;
+        }
+        i = i + 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "mxfp8 $ tensors, $ values, $ of them rounded to f16\n", m[tn + 1], m[vn + 1], rounded)));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "nvfp4 $ tensors, $ values\n", m[tn + 2], m[vn + 2])));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "bf16 $ tensors, $ values\n", m[tn + 3], m[vn + 3])));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "other $ tensors, $ values\n", m[tn], m[vn])));
+    return 0;
+}
+
+// One tensor of a layer to a file of `dir`: `want` is its format (MXFP8 as f16; BF16 with `op` as `bf16_out` takes it), `rows` and `cols` its shape. How many values are not
+// exactly what was written, or -1 with a refusal. What it allocates is given back.
+fn one[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, suffix: &static [byte], dir: int, file: &static [byte], want: int, op: int, rows: int, cols: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let n = qstore.lookup(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, suffix)));
+    if n < 0 {
+        return 0 - 1;
+    }
+    let r = m[n + 3];
+    var got_cols = 0 - 1;
+    if qstore.dims(m, r) == 2 {
+        got_cols = qstore.dim(m, r, 1);
+        if want == qstore.k_fp8() {
+            got_cols = 4 * got_cols;
+        }
+    } else if qstore.dims(m, r) == 1 && rows == 1 {
+        got_cols = qstore.dim(m, r, 0);
+    }
+    if m[n + 4] != want || got_cols != cols || qstore.dims(m, r) == 2 && qstore.dim(m, r, 0) != rows {
+        return err.fail(m, t, "qwen4-tensor", text.f3(m, t, "`$` is not the $ by $ tensor of the format this layer has there", m[n + 2], text.num(m, t, rows), text.num(m, t, cols)));
+    }
+    let path = text.cat(m, t, dir, text.lit(m, t, file));
+    var rounded = 0;
+    if want == qstore.k_fp8() {
+        rounded = fp8_out(m, t, fs, store, m[n + 1], m[n + 2], r, path);
+    } else {
+        rounded = bf16_out(m, t, fs, store, m[n + 1], m[n + 2], r, path, op);
+    }
+    if rounded < 0 {
+        return 0 - 1;
+    }
+    mem.release_to(m, mark);
+    m[mem.text_slot()] = tmark;
+    return rounded;
+}
+
+// A layer's NVFP4 tensor of `ne` experts of `rows` by `cols`, whole, to `dir`/`file`.q4, .s and .g (the codes and the scales as they lie, each expert's scale once a row): 0, or
+// -1 with a refusal. What it allocates is given back.
+fn experts[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, suffix: &static [byte], dir: int, file: &static [byte], ne: int, rows: int, cols: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let n = qstore.lookup(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, suffix)));
+    if n < 0 {
+        return 0 - 1;
+    }
+    let r = m[n + 3];
+    let blob = m[n + 1];
+    let name = m[n + 2];
+    if m[n + 4] != qstore.k_fp4() || qstore.dims(m, r) != 3 || qstore.dim(m, r, 0) != ne || qstore.dim(m, r, 1) != rows || 8 * qstore.dim(m, r, 2) != cols || rows > qstore.in_cap() / 4 {
+        return err.fail(m, t, "qwen4-tensor", text.f4(m, t, "`$` is not NVFP4 of $ experts of $ by $", name, text.num(m, t, ne), text.num(m, t, rows), text.num(m, t, cols)));
+    }
+    let s = qstore.part(m, t, blob, name, ".scale");
+    let g = qstore.part(m, t, blob, name, ".global_scale");
+    let buf = m[store + 4];
+    let base = text.cat(m, t, dir, text.lit(m, t, file));
+    let pq = text.cat(m, t, base, text.lit(m, t, ".q4"));
+    let ps = text.cat(m, t, base, text.lit(m, t, ".s"));
+    let pg = text.cat(m, t, base, text.lit(m, t, ".g"));
+    var total = m[r + 4] - m[r + 3];
+    var done = 0;
+    while done < total {
+        var k = total - done;
+        if k > qstore.in_cap() {
+            k = qstore.in_cap();
+        }
+        if qstore.fetch(m, t, fs, blob, m[r + 3] + done, buf, k, name) < 0 || put(m, t, fs, pq, done == 0, buf, k) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    total = m[s + 4] - m[s + 3];
+    done = 0;
+    while done < total {
+        var k = total - done;
+        if k > qstore.in_cap() {
+            k = qstore.in_cap();
+        }
+        if qstore.fetch(m, t, fs, blob, m[s + 3] + done, buf, k, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k {
+            if int_of(t[buf + i]) & 127 == 127 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a scale that is not a number", name));
+            }
+            i = i + 1;
+        }
+        if put(m, t, fs, ps, done == 0, buf, k) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    var e = 0;
+    while e < ne {
+        if qstore.fetch(m, t, fs, blob, m[g + 3] + 4 * e, buf, 4, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 1;
+        while i < rows {
+            t[buf + 4 * i] = t[buf];
+            t[buf + 4 * i + 1] = t[buf + 1];
+            t[buf + 4 * i + 2] = t[buf + 2];
+            t[buf + 4 * i + 3] = t[buf + 3];
+            i = i + 1;
+        }
+        if put(m, t, fs, pg, e == 0, buf, 4 * rows) < 0 {
+            return 0 - 1;
+        }
+        e = e + 1;
+    }
+    mem.release_to(m, mark);
+    m[mem.text_slot()] = tmark;
+    return 0;
+}
+
+// `n` f32 to `dir`/`file`: 0, 1, 2, ... when `ramp`, else zeros. 0, or -1 with a refusal.
+fn numbers[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, file: &static [byte], n: int, ramp: bool) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    var i = 0;
+    while i < n {
+        var v = 0.0;
+        if ramp {
+            v = float_of(i);
+        }
+        qstore.put32(t, buf + 4 * i, f32.bits32(f32.round(v)));
+        i = i + 1;
+    }
+    return put(m, t, fs, text.cat(m, t, dir, text.lit(m, t, file)), true, buf, 4 * n);
+}
+
+// The files of the MLP half of a layer (models/qwen4_mlp.model, docs/qwen4.md section 10).
+fn mlp[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let layer = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    if layer < 0 {
+        return 0 - 2;
+    }
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    return mlp_layer(m, t, io, fs, store, layer, text.cat(m, t, text.from_bytes(m, t, arg(args, 5)), text.lit(m, t, "/")));
+}
+
+// The same for an open store, the files' names starting with `dir` (a directory with its slash, or that and the start of a name).
+fn mlp_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), store: int, layer: int, dir: int) -> [io_write, fs_read(""), file_read, fs_write(""), file_write] int {
+    let d = qstore.config_int(m, t, fs, store, "hidden_size");
+    let hc = qstore.config_int(m, t, fs, store, "hc_count");
+    let ne = qstore.config_int(m, t, fs, store, "num_experts");
+    let k = qstore.config_int(m, t, fs, store, "num_experts_per_tok");
+    let eh = qstore.config_int(m, t, fs, store, "moe_intermediate_size");
+    let md = qstore.config_int(m, t, fs, store, "hc_lowrank");
+    let sh = qstore.config_int(m, t, fs, store, "shared_expert_intermediate_size");
+    if d < 0 || hc < 0 || ne < 0 || k < 0 || eh < 0 || md < 0 || sh < 0 {
+        return 0 - 1;
+    }
+    if hc != 4 || sh != eh || d < 64 || d % 64 != 0 || d > 65536 || ne < 64 || ne % 64 != 0 || ne > 4096 || k < 1 || k > ne || eh < 16 || eh % 16 != 0 || eh > 65536 || md < 8 || md % 8 != 0 || md > 65536 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (4 streams; a shared expert as wide as the others; widths that are multiples of 64, 16 and 8)"));
+    }
+    let pre = text.n1(m, t, "model.language_model.layers.$.", layer);
+    var rounded = 0;
+    var x = one(m, t, fs, store, pre, "mlp_hyper_connection.hc_norm.weight", dir, "hc.norm.f32", qstore.k_bf16(), 1, 1, hc * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_down.weight", dir, "hc.down.f16", qstore.k_fp8(), 0, md, hc * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_up.weight", dir, "hc.up.f16", qstore.k_fp8(), 0, hc * d, md);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp_hyper_connection.block_inject_weight.weight", dir, "hc.inject.f16", qstore.k_fp8(), 0, hc, hc * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp.gate.weight", dir, "route.f32", qstore.k_bf16(), 0, ne, d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.gate_proj.weight", dir, "sh.gate.f16", qstore.k_fp8(), 0, eh, d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.up_proj.weight", dir, "sh.up.f16", qstore.k_fp8(), 0, eh, d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.down_proj.weight", dir, "sh.down.f16", qstore.k_fp8(), 0, d, eh);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "mlp.shared_expert_gate.weight", dir, "sh.gate1.f16", qstore.k_bf16(), 2, 1, d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    if experts(m, t, fs, store, pre, "mlp.experts.gate_up_proj.weight", dir, "ex.gu", ne, 2 * eh, d) < 0 || experts(m, t, fs, store, pre, "mlp.experts.down_proj.weight", dir, "ex.down", ne, d, eh) < 0 {
+        return 0 - 1;
+    }
+    if numbers(m, t, fs, store, dir, "ar.f32", ne, true) < 0 || numbers(m, t, fs, store, dir, "sl.f32", k, true) < 0 || numbers(m, t, fs, store, dir, "zero_d.f32", d, false) < 0 {
+        return 0 - 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "layer $: $ streams of $, ", layer, hc, d)));
+    io.write_all(io, text.bytes(t, text.n3(m, t, "$ experts of $ of which $ are taken; ", ne, eh, k)));
+    io.write_all(io, text.bytes(t, text.n1(m, t, "$ values rounded to f16\n", rounded)));
+    return 0;
+}
+
+// A convolution of 4 taps, BF16 `[channels, 1, 4]` (a gated-delta layer's, the PLE's), to `dir``file` as f32, turned: four rows of `c`, row j the tap j of every channel (what conv_step.chx
+// reads). 0, or -1 with a refusal. What it allocates is given back.
+fn conv[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, suffix: &static [byte], dir: int, file: &static [byte], c: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let n = qstore.lookup(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, suffix)));
+    if n < 0 {
+        return 0 - 1;
+    }
+    let r = m[n + 3];
+    if m[n + 4] != qstore.k_bf16() || qstore.dims(m, r) != 3 || qstore.dim(m, r, 0) != c || qstore.dim(m, r, 1) != 1 || qstore.dim(m, r, 2) != 4 || 8 * c > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "`$` is not a BF16 convolution of $ channels of 4 taps", m[n + 2], text.num(m, t, c)));
+    }
+    let raw = m[store + 4];
+    let out = raw + 2 * qstore.in_cap();
+    if qstore.fetch(m, t, fs, m[n + 1], m[r + 3], raw, 8 * c, m[n + 2]) < 0 {
+        return 0 - 1;
+    }
+    var ch = 0;
+    while ch < c {
+        var j = 0;
+        while j < 4 {
+            let b = int_of(t[raw + 8 * ch + 2 * j]) | int_of(t[raw + 8 * ch + 2 * j + 1]) << 8;
+            qstore.put32(t, out + 4 * (j * c + ch), b << 16);
+            j = j + 1;
+        }
+        ch = ch + 1;
+    }
+    if put(m, t, fs, text.cat(m, t, dir, text.lit(m, t, file)), true, out, 16 * c) < 0 {
+        return 0 - 1;
+    }
+    mem.release_to(m, mark);
+    m[mem.text_slot()] = tmark;
+    return 0;
+}
+
+// `n` zero f32 to `dir`/`file`, a chunk at a time: 0, or -1 with a refusal.
+fn zeros[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, file: &static [byte], n: int) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    var i = 0;
+    while i < qstore.in_cap() {
+        t[buf + i] = byte_of(0);
+        i = i + 1;
+    }
+    let path = text.cat(m, t, dir, text.lit(m, t, file));
+    var done = 0;
+    var first = true;
+    while done < 4 * n || first {
+        var k = 4 * n - done;
+        if k > qstore.in_cap() {
+            k = qstore.in_cap();
+        }
+        if put(m, t, fs, path, first, buf, k) < 0 {
+            return 0 - 1;
+        }
+        first = false;
+        done = done + k;
+    }
+    return 0;
+}
+
+// The tensors of the hyper-connection whose names start with `pre` (four, or three without `inject`: the mixer has no return) to `dir`: hc.norm.f32, hc.down.f16, hc.up.f16, hc.inject.f16. How many values were rounded, or -1.
+fn hyper[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, dir: int, md: int, d: int, inject: bool) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    var x = one(m, t, fs, store, pre, "hc_norm.weight", dir, "hc.norm.f32", qstore.k_bf16(), 1, 1, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    var rounded = 0;
+    x = one(m, t, fs, store, pre, "input_mix_weight_down.weight", dir, "hc.down.f16", qstore.k_fp8(), 0, md, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "input_mix_weight_up.weight", dir, "hc.up.f16", qstore.k_fp8(), 0, 4 * d, md);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    if !inject {
+        return rounded;
+    }
+    x = one(m, t, fs, store, pre, "block_inject_weight.weight", dir, "hc.inject.f16", qstore.k_fp8(), 0, 4, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    return rounded + x;
+}
+
+// The files of the attention half of a layer (models/qwen4_attn.model, docs/qwen4.md section 11): a gated-delta layer's when the manifest has its `linear_attn` tensors, else a
+// full-attention layer's.
+fn attn[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let layer = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    if layer < 0 {
+        return 0 - 2;
+    }
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    return attn_layer(m, t, io, fs, store, layer, text.cat(m, t, text.from_bytes(m, t, arg(args, 5)), text.lit(m, t, "/")));
+}
+
+// The same for an open store, the files' names starting with `dir` (a directory with its slash, or that and the start of a name).
+fn attn_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), store: int, layer: int, dir: int) -> [io_write, fs_read(""), file_read, fs_write(""), file_write] int {
+    let d = qstore.config_int(m, t, fs, store, "hidden_size");
+    let hc = qstore.config_int(m, t, fs, store, "hc_count");
+    let md = qstore.config_int(m, t, fs, store, "hc_lowrank");
+    let nk = qstore.config_int(m, t, fs, store, "linear_num_key_heads");
+    let nv = qstore.config_int(m, t, fs, store, "linear_num_value_heads");
+    let kd = qstore.config_int(m, t, fs, store, "linear_key_head_dim");
+    let vd = qstore.config_int(m, t, fs, store, "linear_value_head_dim");
+    let taps = qstore.config_int(m, t, fs, store, "linear_conv_kernel_dim");
+    let nq = qstore.config_int(m, t, fs, store, "num_attention_heads");
+    let nkv = qstore.config_int(m, t, fs, store, "num_key_value_heads");
+    let qd = qstore.config_int(m, t, fs, store, "head_dim");
+    if d < 0 || hc < 0 || md < 0 || nk < 0 || nv < 0 || kd < 0 || vd < 0 || taps < 0 || nq < 0 || nkv < 0 || qd < 0 {
+        return 0 - 1;
+    }
+    if hc != 4 || d < 64 || d % 64 != 0 || d > 65536 || md < 8 || md % 8 != 0 || md > 65536 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (4 streams; widths that are multiples of 64 and 8)"));
+    }
+    if nk < 1 || nk > 64 || nv != 2 * nk || kd != 128 || vd != 128 || taps != 4 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's gated-delta layers are not ones this program's step takes (heads of 128, two value heads to a key head, a convolution of 4 taps)"));
+    }
+    if nkv < 1 || nkv > 64 || nq < nkv || nq > 1024 || nq % nkv != 0 || qd < 64 || qd % 64 != 0 || qd > 4096 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's attention layers are not ones this program's step takes (query heads a multiple of the key heads, a head a multiple of 64 wide)"));
+    }
+    let pre = text.n1(m, t, "model.language_model.layers.$.", layer);
+    var rounded = hyper(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "attn_hyper_connection.")), dir, md, d, true);
+    if rounded < 0 {
+        return 0 - 1;
+    }
+    let c = 4 * nk * 128;
+    var x = 0;
+    if qstore.has_layer(m, t, store, text.cat(m, t, pre, text.lit(m, t, "linear_attn.in_proj_qkv.weight"))) {
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_qkv.weight", dir, "la.qkv.f16", qstore.k_fp8(), 0, c, d);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_z.weight", dir, "la.z.f16", qstore.k_fp8(), 0, c / 2, d);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        x = one(m, t, fs, store, pre, "linear_attn.out_proj.weight", dir, "la.out.f16", qstore.k_fp8(), 0, d, c / 2);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        if one(m, t, fs, store, pre, "linear_attn.in_proj_a.weight", dir, "la.a.f32", qstore.k_bf16(), 0, nv, d) < 0 || one(m, t, fs, store, pre, "linear_attn.in_proj_b.weight", dir, "la.b.f32", qstore.k_bf16(), 0, nv, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "linear_attn.A_log", dir, "la.aexp.f32", qstore.k_bf16(), 3, 1, nv) < 0 || one(m, t, fs, store, pre, "linear_attn.dt_bias", dir, "la.dtb.f32", qstore.k_bf16(), 0, 1, nv) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "linear_attn.norm.weight", dir, "la.norm.f32", qstore.k_bf16(), 0, 1, 128) < 0 || conv(m, t, fs, store, pre, "linear_attn.conv1d.weight", dir, "la.conv.f32", c) < 0 {
+            return 0 - 1;
+        }
+        if zeros(m, t, fs, store, dir, "zero_cs.f32", 3 * c) < 0 || zeros(m, t, fs, store, dir, "zero_s.f32", nv * 128 * 128) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "layer $, gated delta: $ key heads and $ value heads of 128; ", layer, nk, nv)));
+    } else {
+        x = one(m, t, fs, store, pre, "self_attn.o_proj.weight", dir, "fa.o.f16", qstore.k_fp8(), 0, d, nq * qd);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        if one(m, t, fs, store, pre, "self_attn.q_proj.weight", dir, "fa.q.f32", qstore.k_bf16(), 0, 2 * nq * qd, d) < 0 || one(m, t, fs, store, pre, "self_attn.k_proj.weight", dir, "fa.k.f32", qstore.k_bf16(), 0, nkv * qd, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "self_attn.v_proj.weight", dir, "fa.v.f32", qstore.k_bf16(), 0, nkv * qd, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "self_attn.q_norm.weight", dir, "fa.qn.f32", qstore.k_bf16(), 1, 1, qd) < 0 || one(m, t, fs, store, pre, "self_attn.k_norm.weight", dir, "fa.kn.f32", qstore.k_bf16(), 1, 1, qd) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "layer $, attention: $ query heads of $ ", layer, nq, qd)));
+        io.write_all(io, text.bytes(t, text.n1(m, t, "over $ key heads; ", nkv)));
+    }
+    io.write_all(io, text.bytes(t, text.n1(m, t, "$ values rounded to f16\n", rounded)));
+    return 0;
+}
+
+// cos.f32, sin.f32 and mask.f32 as `tables` describes them, their names starting with `dir`: 0, or -1 with a refusal.
+fn angles[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, steps: int, positions: int, qd: int, theta: int) -> [fs_write(""), file_write] int {
+    let width = qd / 8;
+    let buf = m[store + 4];
+    var what = 0;
+    while what < 2 {
+        var path = text.cat(m, t, dir, text.lit(m, t, "cos.f32"));
+        if what == 1 {
+            path = text.cat(m, t, dir, text.lit(m, t, "sin.f32"));
+        }
+        var s = 0;
+        while s < steps {
+            var c = 0;
+            while c < width {
+                let pw = f32.round(math.exp(float_of(c) / float_of(width) * math.log(float_of(theta))));
+                let angle = f32.round(float_of(s) * f32.round(1.0 / pw));
+                var x = math.cos(angle);
+                if what == 1 {
+                    x = math.sin(angle);
+                }
+                qstore.put32(t, buf + 4 * c, f32.bits32(f32.round(x)));
+                c = c + 1;
+            }
+            if put(m, t, fs, path, s == 0, buf, 4 * width) < 0 {
+                return 0 - 1;
+            }
+            s = s + 1;
+        }
+        what = what + 1;
+    }
+    let mask = text.cat(m, t, dir, text.lit(m, t, "mask.f32"));
+    var r = 0;
+    while r < positions {
+        var c = 0;
+        while c < positions {
+            var x = 0.0;
+            if c > r {
+                x = 0.0 - 1000000000.0;
+            }
+            qstore.put32(t, buf + 4 * c, f32.bits32(f32.round(x)));
+            c = c + 1;
+        }
+        if put(m, t, fs, mask, r == 0, buf, 4 * positions) < 0 {
+            return 0 - 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+// A run's tables for the full-attention layers (models/qwen4_attn.model): cos.f32 and sin.f32, a row of head_dim / 8 a step (the angle of position s and column c is
+// s / theta^(c / width), the power, its inverse and the angle each rounded to f32 as the reference's float32 steps are), and mask.f32, `positions` rows of `positions`: row r
+// is 0 on the positions 0 .. r and -1e9 after.
+fn tables[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let steps = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    let positions = qstore.count_of(t, text.from_bytes(m, t, arg(args, 5)));
+    if steps < 0 || positions < 0 {
+        return 0 - 2;
+    }
+    if steps < 1 || steps > 1048576 || positions < 64 || positions % 64 != 0 || positions > 4096 {
+        return err.fail(m, t, "qwen4-table", text.lit(m, t, "the steps are 1 to 1048576 and the positions a multiple of 64, 64 to 4096"));
+    }
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let dir = text.cat(m, t, text.from_bytes(m, t, arg(args, 6)), text.lit(m, t, "/"));
+    let qd = qstore.config_int(m, t, fs, store, "head_dim");
+    let theta = qstore.config_num(m, t, fs, store, "rope_parameters", "rope_theta", 1000000000);
+    if qd < 0 || theta < 0 {
+        return 0 - 1;
+    }
+    if qd < 64 || qd % 64 != 0 || qd > 4096 || theta < 2 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's head is not a multiple of 64 wide, or its rope_theta is under 2"));
+    }
+    if angles(m, t, fs, store, dir, steps, positions, qd, theta) < 0 {
+        return 0 - 1;
+    }
+    // what the gather of the sampler's candidates reads (section 15): the chunks' numbers, and the places of the chunks it gathers (64, or all of a smaller vocabulary's).
+    // A config that names no vocabulary is a part of the model's (tests/qwen4_attn.sh's layers), which has no sampler: nothing is written for it.
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    if vocab < 0 {
+        let cleared = err.clear(m);
+    } else {
+        if vocab < 64 || vocab % 64 != 0 {
+            return err.fail(m, t, "qwen4-config", text.lit(m, t, "the vocabulary is not a multiple of 64"));
+        }
+        var kc = vocab / 64;
+        if kc > 64 {
+            kc = 64;
+        }
+        if iota(m, t, fs, store, dir, "ciota.f32", vocab / 64) < 0 || iota(m, t, fs, store, dir, "cslot.f32", kc) < 0 {
+            return 0 - 1;
+        }
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "$ steps of $ angles, a mask of $ positions\n", steps, qd / 8, positions)));
+    return 0;
+}
+
+// The PLE's files (models/qwen4_step.model, docs/qwen4.md section 12), their names starting with `dir`: key.f16 (4 D by E) and value.f16 (D by E), the three norms' weights
+// with their 1 added (nk.f32, nq.f32, nc.f32), the convolution turned (conv.f32) and the zeros its nine carried rows start from (zero.f32). How many values were rounded, or -1.
+fn ple_files[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, layer: int, dir: int, d: int, pe: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let pre = text.n1(m, t, "model.language_model.layers.$.ple.", layer);
+    let a = one(m, t, fs, store, pre, "key_proj.weight", dir, "key.f16", qstore.k_fp8(), 0, 4 * d, pe);
+    if a < 0 {
+        return 0 - 1;
+    }
+    let b = one(m, t, fs, store, pre, "value_proj.weight", dir, "value.f16", qstore.k_fp8(), 0, d, pe);
+    if b < 0 {
+        return 0 - 1;
+    }
+    if one(m, t, fs, store, pre, "norm_key.weight", dir, "nk.f32", qstore.k_bf16(), 1, 1, 4 * d) < 0 || one(m, t, fs, store, pre, "norm_query.weight", dir, "nq.f32", qstore.k_bf16(), 1, 1, 4 * d) < 0 {
+        return 0 - 1;
+    }
+    if one(m, t, fs, store, pre, "norm_conv.weight", dir, "nc.f32", qstore.k_bf16(), 1, 1, 4 * d) < 0 || conv(m, t, fs, store, pre, "conv1d.weight", dir, "conv.f32", 4 * d) < 0 {
+        return 0 - 1;
+    }
+    if zeros(m, t, fs, store, dir, "zero.f32", 9 * 4 * d) < 0 {
+        return 0 - 1;
+    }
+    return a + b;
+}
+
+// Every file of the step (models/qwen4_step.model, docs/qwen4.md section 12) into the directory of argument 4: each layer's attention files as a<i>.<name> and its MLP files as
+// m<i>.<name>, the PLE's as ple.<name>, the mixer's hyper-connection as mix.<name>, and the head as head.f16.
+fn layers[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let dir = text.cat(m, t, text.from_bytes(m, t, arg(args, 4)), text.lit(m, t, "/"));
+    let nl = qstore.config_int(m, t, fs, store, "num_hidden_layers");
+    let d = qstore.config_int(m, t, fs, store, "hidden_size");
+    let md = qstore.config_int(m, t, fs, store, "hc_lowrank");
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    let pe = qstore.config_int(m, t, fs, store, "ple_embed_dim");
+    if nl < 0 || d < 0 || md < 0 || vocab < 0 || pe < 0 {
+        return 0 - 1;
+    }
+    if nl < 1 || nl > 1024 || vocab < 64 || vocab % 64 != 0 || pe < 32 || pe % 32 != 0 || pe > 65536 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (1 to 1024 layers; a vocabulary that is a multiple of 64; a PLE row that is a multiple of 32)"));
+    }
+    var l = 0;
+    while l < nl {
+        let mark = m[mem.top_slot()];
+        let tmark = m[mem.text_slot()];
+        if attn_layer(m, t, io, fs, store, l, text.cat(m, t, dir, text.n1(m, t, "a$.", l))) < 0 || mlp_layer(m, t, io, fs, store, l, text.cat(m, t, dir, text.n1(m, t, "m$.", l))) < 0 {
+            return 0 - 1;
+        }
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
+        l = l + 1;
+    }
+    let p = qstore.ple_layer(m, t, store, nl);
+    if p == 0 - 2 {
+        return 0 - 1;
+    }
+    var rounded = 0;
+    if p >= 0 {
+        rounded = ple_files(m, t, fs, store, p, text.cat(m, t, dir, text.lit(m, t, "ple.")), d, pe);
+        if rounded < 0 {
+            return 0 - 1;
+        }
+    }
+    let x = hyper(m, t, fs, store, text.lit(m, t, "model.language_model.hyper_connection_mixer."), text.cat(m, t, dir, text.lit(m, t, "mix.")), md, d, false);
+    if x < 0 {
+        return 0 - 1;
+    }
+    let y = one(m, t, fs, store, text.lit(m, t, ""), "lm_head.weight", dir, "head.f16", qstore.k_fp8(), 0, vocab, d);
+    if y < 0 {
+        return 0 - 1;
+    }
+    // what the step that generates reads (section 13): the embedding matrix, and the arg max's ranks and its mask of nothing
+    let z = one(m, t, fs, store, text.lit(m, t, "model.language_model."), "embed_tokens.weight", dir, "emb.f16", qstore.k_bf16(), 2, vocab, d);
+    if z < 0 || ranks(m, t, fs, store, dir, vocab) < 0 || zeros(m, t, fs, store, dir, "zmk.f32", vocab) < 0 {
+        return 0 - 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "$ layers, the PLE before layer $, a head of $ rows; ", nl, p, vocab)));
+    io.write_all(io, text.bytes(t, text.n1(m, t, "$ values of the PLE, the mixer, the head and the embedding rounded to f16\n", rounded + x + y + z)));
+    return 0;
+}
+
+// `name` of `dir`: 0 .. n - 1 as f32. 0, or -1 with a refusal.
+fn iota[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, name: &static [byte], n: int) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    if 4 * n > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-table", text.n1(m, t, "a table of $ numbers is more than the buffer holds", n));
+    }
+    var i = 0;
+    while i < n {
+        qstore.put32(t, buf + 4 * i, f32.bits32(float_of(i)));
+        i = i + 1;
+    }
+    return put(m, t, fs, text.cat(m, t, dir, text.lit(m, t, name)), true, buf, 4 * n);
+}
+
+// rank.f32 of `dir` (amax_cand.chx's table): `vocab - j` at column `j`, so that the first of equal maxima has the largest rank. 0, or -1 with a refusal.
+fn ranks[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, vocab: int) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    let path = text.cat(m, t, dir, text.lit(m, t, "rank.f32"));
+    var done = 0;
+    while done < vocab {
+        var k = vocab - done;
+        if 4 * k > qstore.in_cap() {
+            k = qstore.in_cap() / 4;
+        }
+        var i = 0;
+        while i < k {
+            qstore.put32(t, buf + 4 * i, f32.bits32(float_of(vocab - done - i)));
+            i = i + 1;
+        }
+        if put(m, t, fs, path, done == 0, buf, 4 * k) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return 0;
+}
+
+// A run's tables for the step (models/qwen4_step.model, docs/qwen4.md section 12), from its ids (argument 6 on): x0.f32, the embedding row of each id four times; ple.f32, a row
+// a step: the n-gram rows the PLE's hash names, decoded (the first `heads` of them by the hash of the id and the one before, the others by that of the last three; a place before
+// the start, or before the last end token, counts as the end token); and `tables`' cos.f32, sin.f32 and mask.f32.
+fn run_tables[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let n = arg_count(args) - 6;
+    let positions = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    if positions < 0 || n < 1 {
+        return 0 - 2;
+    }
+    let ids = mem.grab(m, n);
+    var i = 0;
+    while i < n {
+        let id = qstore.count_of(t, text.from_bytes(m, t, arg(args, 6 + i)));
+        if id < 0 {
+            return 0 - 2;
+        }
+        m[ids + i] = id;
+        i = i + 1;
+    }
+    if n > 1048576 || positions < 64 || positions % 64 != 0 || positions > 4096 {
+        return err.fail(m, t, "qwen4-table", text.lit(m, t, "the steps are 1 to 1048576 and the positions a multiple of 64, 64 to 4096"));
+    }
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let dir = text.cat(m, t, text.from_bytes(m, t, arg(args, 5)), text.lit(m, t, "/"));
+    let d = qstore.config_int(m, t, fs, store, "hidden_size");
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    let eos = qstore.config_int(m, t, fs, store, "eos_token_id");
+    let pe = qstore.config_int(m, t, fs, store, "ple_embed_dim");
+    let heads = qstore.config_int(m, t, fs, store, "heads_per_ngram");
+    let ng = qstore.config_int(m, t, fs, store, "ngram_size");
+    let nl = qstore.config_int(m, t, fs, store, "num_hidden_layers");
+    let qd = qstore.config_int(m, t, fs, store, "head_dim");
+    let theta = qstore.config_num(m, t, fs, store, "rope_parameters", "rope_theta", 1000000000);
+    if d < 0 || vocab < 0 || eos < 0 || pe < 0 || heads < 0 || ng < 0 || nl < 0 || qd < 0 || theta < 0 {
+        return 0 - 1;
+    }
+    if d < 64 || d % 64 != 0 || d > 65536 || qd < 64 || qd % 64 != 0 || qd > 4096 || theta < 2 || nl < 1 || nl > 1024 || ng != 3 || heads < 1 || heads > 64 || pe < 32 || pe > 65536 || 2 * d > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (widths that are multiples of 64; n-grams of 3 tokens; 1 to 64 heads an n-gram)"));
+    }
+    i = 0;
+    while i < n {
+        if m[ids + i] >= vocab {
+            return err.fail(m, t, "qwen4-table", text.f1(m, t, "the id $ is past the vocabulary", text.num(m, t, m[ids + i])));
+        }
+        i = i + 1;
+    }
+    if angles(m, t, fs, store, dir, n, positions, qd, theta) < 0 {
+        return 0 - 1;
+    }
+    let raw = m[store + 4];
+    let scales = raw + qstore.in_cap();
+    let out = raw + 2 * qstore.in_cap();
+    // the embedding rows
+    let emb = qstore.lookup(m, t, fs, store, text.lit(m, t, "model.language_model.embed_tokens.weight"));
+    if emb < 0 {
+        return 0 - 1;
+    }
+    let er = m[emb + 3];
+    if m[emb + 4] != qstore.k_bf16() || qstore.dims(m, er) != 2 || qstore.dim(m, er, 0) != vocab || qstore.dim(m, er, 1) != d {
+        return err.fail(m, t, "qwen4-tensor", text.f3(m, t, "`$` is not the BF16 embedding of $ rows of $", m[emb + 2], text.num(m, t, vocab), text.num(m, t, d)));
+    }
+    let x0 = text.cat(m, t, dir, text.lit(m, t, "x0.f32"));
+    i = 0;
+    while i < n {
+        if qstore.fetch(m, t, fs, m[emb + 1], m[er + 3] + m[ids + i] * 2 * d, raw, 2 * d, m[emb + 2]) < 0 {
+            return 0 - 1;
+        }
+        var c = 0;
+        while c < d {
+            qstore.put32(t, out + 4 * c, (int_of(t[raw + 2 * c]) | int_of(t[raw + 2 * c + 1]) << 8) << 16);
+            c = c + 1;
+        }
+        var s = 0;
+        while s < 4 {
+            if put(m, t, fs, x0, i == 0 && s == 0, out, 4 * d) < 0 {
+                return 0 - 1;
+            }
+            s = s + 1;
+        }
+        i = i + 1;
+    }
+    // the PLE's rows
+    let pr = qstore.ple_open(m, t, fs, store, nl, heads, pe);
+    if pr == 0 - 1 {
+        return 0 - 1;
+    }
+    var p = 0 - 1;
+    if pr >= 0 {
+        p = m[pr + 8];
+        let path = text.cat(m, t, dir, text.lit(m, t, "ple.f32"));
+        var start = 0;
+        var step = 0;
+        while step < n {
+            // the id, the one before and the one before that, or the end token where the text has not got that far back
+            var id1 = eos;
+            var id2 = eos;
+            if step - 1 >= start {
+                id1 = m[ids + step - 1];
+            }
+            if step - 2 >= start {
+                id2 = m[ids + step - 2];
+            }
+            if qstore.ple_row(m, t, fs, store, pr, m[ids + step], id1, id2) < 0 || put(m, t, fs, path, step == 0, out, 4 * pe) < 0 {
+                return 0 - 1;
+            }
+            if m[ids + step] == eos {
+                start = step + 1;
+            }
+            step = step + 1;
+        }
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "$ steps: the embedding rows, the PLE's rows (before layer $), $ angles a step ", n, p, qd / 8)));
+    io.write_all(io, text.bytes(t, text.n1(m, t, "and a mask of $ positions\n", positions)));
+    return 0;
+}
+
+// `drive <store> <manifest> <new> <out> <id> ...` (docs/qwen4.md section 13): the host between the tokens of a session of models/qwen4_step.model with GEN=1, which reads this
+// program's standard output and whose answers are its standard input. A request a step, `1 ID` and the PE values of the id's n-gram rows: first the ids given, then each id the
+// session answered (the first number of its line), until `new` ids were answered or one is the end token. Those new ids go to the file `out`, a line.
+fn drive[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_read, io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let n = arg_count(args) - 6;
+    let new = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    if new < 0 || n < 1 {
+        return 0 - 2;
+    }
+    let ids = mem.grab(m, n + new);
+    var i = 0;
+    while i < n {
+        let id = qstore.count_of(t, text.from_bytes(m, t, arg(args, 6 + i)));
+        if id < 0 {
+            return 0 - 2;
+        }
+        m[ids + i] = id;
+        i = i + 1;
+    }
+    if new < 1 || new > 1048576 || n > 1048576 {
+        return err.fail(m, t, "qwen4-drive", text.lit(m, t, "the ids given and the new ids are each 1 to 1048576"));
+    }
+    let store = qstore.open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    let eos = qstore.config_int(m, t, fs, store, "eos_token_id");
+    let pe = qstore.config_int(m, t, fs, store, "ple_embed_dim");
+    let heads = qstore.config_int(m, t, fs, store, "heads_per_ngram");
+    let ng = qstore.config_int(m, t, fs, store, "ngram_size");
+    let nl = qstore.config_int(m, t, fs, store, "num_hidden_layers");
+    if vocab < 0 || eos < 0 || pe < 0 || heads < 0 || ng < 0 || nl < 0 {
+        return 0 - 1;
+    }
+    if nl < 1 || nl > 1024 || ng != 3 || heads < 1 || heads > 64 || pe < 32 || pe > 65536 || 4 * pe > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (n-grams of 3 tokens; 1 to 64 heads an n-gram)"));
+    }
+    i = 0;
+    while i < n {
+        if m[ids + i] >= vocab {
+            return err.fail(m, t, "qwen4-table", text.f1(m, t, "the id $ is past the vocabulary", text.num(m, t, m[ids + i])));
+        }
+        i = i + 1;
+    }
+    let pr = qstore.ple_open(m, t, fs, store, nl, heads, pe);
+    if pr == 0 - 1 {
+        return 0 - 1;
+    }
+    if pr < 0 {
+        return err.fail(m, t, "qwen4-store", text.lit(m, t, "no layer of the store has a PLE, whose rows the step that generates takes with every id"));
+    }
+    let out = m[store + 4] + 2 * qstore.in_cap();
+    // 64 bytes of the text pool for a number written or read
+    let scratch = m[mem.text_slot()];
+    m[mem.text_slot()] = scratch + 64;
+    var count = n;
+    var step = 0;
+    var start = 0;
+    while step < count {
+        var id1 = eos;
+        var id2 = eos;
+        if step - 1 >= start {
+            id1 = m[ids + step - 1];
+        }
+        if step - 2 >= start {
+            id2 = m[ids + step - 2];
+        }
+        if qstore.ple_row(m, t, fs, store, pr, m[ids + step], id1, id2) < 0 {
+            return 0 - 1;
+        }
+        var w = qstore.put_int(t, scratch, m[ids + step]);
+        io.write_all(io, "1 ");
+        io.write_all(io, t[scratch..scratch + w]);
+        var c = 0;
+        while c < pe {
+            io.write_all(io, " ");
+            w = fmt.float_into(t[scratch..scratch + 32], f32.from_bits32(qstore.get32(t, out + 4 * c)));
+            io.write_all(io, t[scratch..scratch + w]);
+            c = c + 1;
+        }
+        io.write_all(io, "\n");
+        let _flushed = flush_out(io);
+        // the answer: the first number of its line
+        var k = 0;
+        var ch = getchar(io);
+        while ch >= 0 && ch != 10 && ch != 32 && k < 48 {
+            t[scratch + k] = byte_of(ch);
+            k = k + 1;
+            ch = getchar(io);
+        }
+        let ended = ch == 10 || ch == 32;
+        while ch >= 0 && ch != 10 {
+            ch = getchar(io);
+        }
+        if ch < 0 {
+            return err.fail(m, t, "qwen4-session", text.n1(m, t, "the session did not answer step $", step));
+        }
+        let mark = m[mem.top_slot()];
+        let tmark = m[mem.text_slot()];
+        let (ok, v) = f32.parse(m, t, text.handle(scratch, k));
+        if !ended || !ok || v < 0.0 || v >= float_of(vocab) || float_of(truncate(v)) != v {
+            return err.fail(m, t, "qwen4-session", text.n1(m, t, "the session's answer to step $ does not start with an id of the vocabulary", step));
+        }
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
+        if m[ids + step] == eos {
+            start = step + 1;
+        }
+        step = step + 1;
+        if step == count {
+            m[ids + count] = truncate(v);
+            count = count + 1;
+            if truncate(v) == eos || count - n == new {
+                // the last id is not run
+                step = count;
+            }
+        }
+    }
+    // the new ids, a line
+    let path = text.from_bytes(m, t, arg(args, 5));
+    let buf = m[store + 4];
+    var at = 0;
+    var first = true;
+    i = n;
+    while i < count {
+        let w = qstore.put_int(t, buf + at, m[ids + i]);
+        at = at + w;
+        t[buf + at] = byte_of(32);
+        if i + 1 == count {
+            t[buf + at] = byte_of(10);
+        }
+        at = at + 1;
+        if at + 64 > qstore.in_cap() || i + 1 == count {
+            if put(m, t, fs, path, first, buf, at) < 0 {
+                return 0 - 1;
+            }
+            first = false;
+            at = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn is_word[&a](x: &a [byte], y: &static [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if int_of(x[i]) != int_of(y[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn report[&m, &t, &i](m: &!m [int], t: &!t [byte], io: &!i Io) -> [err_write] int {
+    var i = 0;
+    while i < err.count(m) {
+        let (rule, msg) = err.nth(m, i);
+        io.error_all(io, "error[");
+        io.error_all(io, text.bytes(t, rule));
+        io.error_all(io, "]: ");
+        io.error_all(io, text.bytes(t, msg));
+        io.error_all(io, "\n");
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_read, io_write, err_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    var status = 0 - 2;
+    if arg_count(args) == 6 && is_word(arg(args, 1), "tensor") {
+        status = tensor(m, t, io, fs, args);
+    } else if arg_count(args) == 7 && is_word(arg(args, 1), "expert") {
+        status = expert(m, t, io, fs, args);
+    } else if arg_count(args) == 4 && is_word(arg(args, 1), "scan") {
+        status = scan(m, t, io, fs, args);
+    } else if arg_count(args) == 6 && is_word(arg(args, 1), "mlp") {
+        status = mlp(m, t, io, fs, args);
+    } else if arg_count(args) == 6 && is_word(arg(args, 1), "attn") {
+        status = attn(m, t, io, fs, args);
+    } else if arg_count(args) == 7 && is_word(arg(args, 1), "tables") {
+        status = tables(m, t, io, fs, args);
+    } else if arg_count(args) == 5 && is_word(arg(args, 1), "layers") {
+        status = layers(m, t, io, fs, args);
+    } else if arg_count(args) >= 7 && is_word(arg(args, 1), "run") {
+        status = run_tables(m, t, io, fs, args);
+    } else if arg_count(args) >= 7 && is_word(arg(args, 1), "drive") {
+        status = drive(m, t, io, fs, args);
+    }
+    if status == 0 - 2 {
+        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest> | mlp <store> <manifest> <layer> <dir> | attn <store> <manifest> <layer> <dir> | tables <store> <manifest> <steps> <positions> <dir> | layers <store> <manifest> <dir> | run <store> <manifest> <positions> <dir> <id> ... | drive <store> <manifest> <new> <out> <id> ...\n");
+        return 2;
+    }
+    if status < 0 || err.failed(m) {
+        return report(m, t, io);
+    }
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(ffi);
+    release(net);
+    release(clock);
+    var status = 0;
+    borrow mut heap as &!h in {
+        var mb = box_slice(h, words(), 0);
+        var tb = box_slice(h, bytes_cap(), byte_of(0));
+        borrow mut mb as &!mr in {
+            borrow mut tb as &!tr in {
+                let m = contents(mr);
+                let t = contents(tr);
+                mem.init(m);
+                borrow mut io as &!i in {
+                    borrow fs as &f in {
+                        borrow args as &a in {
+                            status = run(m, t, i, f, a);
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(fs);
+    release(args);
+    return status;
+}

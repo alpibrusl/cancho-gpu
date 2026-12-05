@@ -1,0 +1,15 @@
+// a = silu(g) * u where g and u are the two halves of one row of 2 n: the activation of an expert whose gate and up matrices are one matrix of 2 n rows (docs/qwen4.md section 10).
+algo swiglu_halves(n)
+  in  gu: f32[1, 2 * n]
+  out y:  f32[1, n]
+{
+  let gt = load gu[0, 0 ; 1, n]
+  let ut = load gu[0, n ; 1, n]
+  let sg = sigmoid &gt
+  let a  = gt * sg
+  store a * ut -> y
+}
+
+schedule swiglu_halves for apple-m-series { threads 256 }
+schedule swiglu_halves for nvidia-ada     { threads 256 }
+schedule swiglu_halves for amd-cdna3      { threads 256 }

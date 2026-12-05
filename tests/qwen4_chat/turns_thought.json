@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "What is 2+2?"}, {"role": "assistant", "content": "4", "thinking": "Two and two.\nFour."}, {"role": "user", "content": "And 3+3?"}], "think": true}

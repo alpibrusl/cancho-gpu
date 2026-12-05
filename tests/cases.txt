@@ -799,3 +799,84 @@ tests/chx/attention_pv_mma.chx nkv=4 nrg=96 t=2048 d=256 tmax=16384
 tests/chx/attention_scores_mma.chx nkv=2 nrg=64 t=128 d=256 tmax=192 --run
 tests/chx/attention_stats_hm.chx nkv=2 nrg=12 t=64 cs=16 tmax=96 --run
 tests/chx/attention_pv_mma.chx nkv=2 nrg=64 t=128 d=256 tmax=192 --run
+# Q2 (docs/qwen4.md section 10): the MLP half of a Qwen4-35B-A3B layer. hc_norm: the norm of each of a hyper-connection's 4 streams with its own weights; silu_scaled: the activation between the
+# mix's two matrices; hc_mix4: the mean over the streams a block reads; hc_ret4: a block's output returned to the streams; matvec_few_f16: the 4 return logits and a shared expert's one;
+# moe_soft: the eight indices and the softmax's weights over the eight; swiglu_halves: an expert whose gate and up matrices are one; axpy_gate: the shared expert under its gate. Then the
+# products at this model's shapes. Held as a layer to awk's double arithmetic by tests/qwen4_mlp.sh, with mutants of each kernel.
+tests/chx/hc_norm.chx r=4 n=2048 eps=0.000001
+tests/chx/silu_scaled.chx n=256 c=0.25
+tests/chx/hc_mix4.chx n=2048 bn=256
+tests/chx/hc_ret4.chx n=2048 bn=256
+tests/chx/matvec_few_f16.chx n=4 k=8192
+tests/chx/matvec_few_f16.chx n=1 k=2048
+tests/chx/moe_soft.chx n=256 k=8
+tests/chx/swiglu_halves.chx n=512
+tests/chx/axpy_gate.chx n=2048 bn=256
+tests/chx/matvec_rows_f16.chx n=256 k=8192
+tests/chx/matvec_rows_f16.chx n=8192 k=256
+tests/chx/matvec_rows_f16.chx n=512 k=2048
+tests/chx/matvec_rows_f16.chx n=2048 k=512
+tests/chx/matvec_rows.chx n=256 k=2048
+tests/chx/matvec_fp4_rows.chx n=1024 k=2048
+tests/chx/matvec_fp4_rows.chx n=2048 k=512
+tests/chx/moe_rank.chx nq=4
+tests/chx/hc_norm.chx r=4 n=64 eps=0.000001 --run
+tests/chx/silu_scaled.chx n=64 c=0.25 --run
+tests/chx/hc_mix4.chx n=64 bn=16 --run
+tests/chx/hc_ret4.chx n=64 bn=16 --run
+tests/chx/matvec_few_f16.chx n=4 k=256 --run
+tests/chx/matvec_few_f16.chx n=1 k=64 --run
+tests/chx/moe_soft.chx n=128 k=8 --run
+tests/chx/swiglu_halves.chx n=32 --run
+tests/chx/axpy_gate.chx n=64 bn=16 --run
+# Q3 (docs/qwen4.md section 11): the attention half of a Qwen4-35B-A3B layer of each kind. qkv_split2: a gated-delta layer's queries, keys and values from its convolution, a key head to two value heads;
+# gated_norm_sig: its norm under a sigmoid gate; attention_scores_ps: the scores of a full-attention layer over a roll, the scale a parameter (its heads are 256 wide); and the kernels the layers share
+# with other models at this model's shapes. Held as a layer of each kind over six steps to awk's double arithmetic by tests/qwen4_attn.sh, with mutants.
+tests/chx/qkv_split2.chx nk=16
+tests/chx/gated_norm_sig.chx h=32 n=128 eps=0.000001
+tests/chx/attention_scores_ps.chx nkv=2 g=8 t=2112 ts=64 d=256 scale=0.0625
+tests/chx/attention_scores_ps.chx nkv=2 g=8 t=64 ts=64 d=256 scale=0.0625
+tests/chx/attention_stats.chx nkv=2 g=8 t=2112 cs=64
+tests/chx/attention_pvl_p.chx nkv=2 g=8 t=2112 cs=64 dw=16 d=256
+tests/chx/attention_stats.chx nkv=2 g=8 t=64 cs=64
+tests/chx/attention_pvl_p.chx nkv=2 g=8 t=64 cs=64 dw=16 d=256
+tests/chx/matvec_rows_f16.chx n=8192 k=2048
+tests/chx/matvec_rows_f16.chx n=4096 k=2048
+tests/chx/matvec_rows_f16.chx n=2048 k=4096
+tests/chx/matvec_rows.chx n=32 k=2048
+tests/chx/matvec_rows.chx n=8192 k=2048
+tests/chx/matvec_rows.chx n=512 k=2048
+tests/chx/conv_step.chx c=8192
+tests/chx/gates.chx h=32
+tests/chx/delta_step1.chx nk=32
+tests/chx/qnorm.chx r=16 n=256 eps=0.000001
+tests/chx/rope.chx r=16 h=32 p=192
+tests/chx/rope.chx r=2 h=32 p=192
+tests/chx/rmsnorm_rows.chx r=2 n=256 eps=0.000001
+tests/chx/attn_gate_q.chx r=16 n=256
+tests/chx/qkv_split2.chx nk=2 --run
+tests/chx/gated_norm_sig.chx h=4 n=128 eps=0.000001 --run
+tests/chx/attention_scores_ps.chx nkv=2 g=2 t=8 ts=4 d=64 scale=0.125 --run
+# Q4 (docs/qwen4.md section 12): Qwen4-35B-A3B's PLE and its head. ple_gate: a stream's key . query, its signed square root, the sigmoid times the value; conv_step_d3: conv_step with its taps three
+# steps apart; add3: three rows summed; and the f16 products of the PLE and of the head at this model's shapes. Held in a toy model of four layers to awk's double arithmetic by tests/qwen4_step.sh, with mutants.
+tests/chx/ple_gate.chx n=2048 r=0.02209708691207961
+tests/chx/conv_step_d3.chx c=8192
+tests/chx/add3.chx n=8192 bn=256
+tests/chx/matvec_rows_f16.chx n=2048 k=2048
+tests/chx/matvec_rows_f16.chx n=248320 k=2048
+tests/chx/ple_gate.chx n=64 r=0.125 --run
+tests/chx/conv_step_d3.chx c=512 --run
+tests/chx/add3.chx n=64 bn=16 --run
+# Qwen4's step that generates (docs/qwen4.md section 13): the embedding row as the four streams, the request's id and n-gram rows, and the arg max over 3,880 chunks
+tests/chx/emb_streams.chx n=2048 r=4
+tests/chx/copy_rows.chx n=1 d=2048
+tests/chx/copy_rows.chx n=1 d=1
+tests/chx/samp_max.chx r=1 nq=3880 G=2
+tests/chx/samp_gmax.chx r=1 nq=3880
+tests/chx/amax_cand.chx r=1 nq=3880 G=2
+tests/chx/amax_id.chx r=1 nq=3880 v1=248320
+# Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
+tests/chx/rank_idx.chx nq=485 b=8
+tests/chx/rank_onehot.chx n=3880 k=64 bk=8
+tests/chx/gather_chunks.chx k=64 n=3880 bk=8 invt=1
+tests/chx/emb_streams.chx n=64 r=4 --run

@@ -1,0 +1,15 @@
+// A token's first rows (docs/qwen4.md section 13): the embedding row of its id, an f16 row that a table picks by the id, as r rows of f32: Qwen4's r = 4 streams all start
+// as the embedding. widen.chx written r times, a row to a threadgroup.
+algo emb_streams(n, r)
+  in  x: f16[1, n]
+  out y: f32[r, n]
+{
+  grid i over r
+  let a = load x
+  let b = stage f32 a
+  store b -> y[i, 0]
+}
+
+schedule emb_streams for apple-m-series { threads 64 }
+schedule emb_streams for nvidia-ada     { threads 64 }
+schedule emb_streams for amd-cdna3      { threads 64 }

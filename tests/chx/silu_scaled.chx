@@ -1,0 +1,14 @@
+// y = silu(c x) over a row of n: the activation between the two matrices of a hyper-connection's mix, whose input is divided by the count of streams (docs/qwen4.md section 10).
+algo silu_scaled(n, c)
+  in  x: f32[1, n]
+  out y: f32[1, n]
+{
+  let a = load x
+  let t = a * c
+  let s = sigmoid &t
+  store t * s -> y
+}
+
+schedule silu_scaled for apple-m-series { threads 256 }
+schedule silu_scaled for nvidia-ada     { threads 256 }
+schedule silu_scaled for amd-cdna3      { threads 256 }

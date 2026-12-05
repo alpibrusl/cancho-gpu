@@ -1,0 +1,18 @@
+// y = a + b + c, three rows of n, bn values a threadgroup: the streams after Qwen4's PLE (the streams, the gated value and the convolution's output; docs/qwen4.md section 12).
+algo add3(n, bn)
+  in  a: f32[1, n]
+  in  b: f32[1, n]
+  in  c: f32[1, n]
+  out y: f32[1, n]
+{
+  grid i over n / bn
+  let at = load a[0, i * bn ; 1, bn]
+  let bt = load b[0, i * bn ; 1, bn]
+  let ct = load c[0, i * bn ; 1, bn]
+  let ab = at + bt
+  store ab + ct -> y[0, i * bn]
+}
+
+schedule add3 for apple-m-series { threads 256 }
+schedule add3 for nvidia-ada     { threads 256 }
+schedule add3 for amd-cdna3      { threads 256 }

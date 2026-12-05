@@ -1,0 +1,24 @@
+// attention_scores_p.chx with the scale as a parameter (docs/qwen4.md section 11): the scores of the g query heads of key/value head h against positions sp * ts .. (sp + 1) * ts
+// of a cache that is a roll of positions [t, nkv * d],
+//
+//     sc = q k^T * scale + mask
+//
+// where attention_scores_p.chx's scale is the literal of d = 128. Qwen4's heads are 256 wide: scale = 0.0625.
+algo attention_scores_ps(nkv, g, t, ts, d, scale)
+  in  q:    f32[nkv * g, d]
+  in  k:    f32[t, nkv * d]
+  in  mask: f32[1, t]
+  out sc:   f32[nkv * g, t]
+{
+  grid h over nkv, sp over t / ts
+  let qt = load q[h * g, 0 ; g, d]
+  let kt = load k[sp * ts, h * d ; ts, d]
+  let s  = matmul_nt qt kt
+  let sd = s * scale
+  let mk = load mask[0, sp * ts ; 1, ts]
+  store sd + mk -> sc[h * g, sp * ts]
+}
+
+schedule attention_scores_ps for apple-m-series { threads 512 }
+schedule attention_scores_ps for nvidia-ada     { threads 128 }
+schedule attention_scores_ps for amd-cdna3      { threads 128 }

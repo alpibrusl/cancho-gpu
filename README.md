@@ -246,6 +246,7 @@ Assembled from the limits paragraphs of the sections cited; none of these is hid
 | [docs/runtime.md](docs/runtime.md) | reading a model: the GGUF and safetensors readers, the tokenizer and the sampler, where each differs from its oracle, how each is held to it (and where the tokenizer disagrees with Hugging Face) |
 | [docs/inference.md](docs/inference.md) | running Qwen2.5-0.5B on a Metal GPU: what is on the GPU and what is not, how it is checked against transformers, speed, limits |
 | [docs/qwen35.md](docs/qwen35.md) | running Qwen3.8-27B: the layers, the NVFP4 and gated-delta kernels, the weights from Ollama's store, how it is checked against the reference's golden log-probabilities, speed |
+| [docs/qwen4.md](docs/qwen4.md) | Qwen4-35B-A3B, a design: what the model is as read from its files and code, its two weight formats measured, what exists here and what is missing, the stages. Nothing built |
 | [docs/benchmark.md](docs/benchmark.md) | cancho-gpu against MLX-LM, Ollama and transformers on the same checkpoints (`bench/bench.py`): what is measured, the numbers, and why not to compare them across runs |
 | [docs/kernels.md](docs/kernels.md) | the decode kernels of an attention layer, what they are checked against, the context limit, why split-KV with its merge cannot be written yet, and the two-kernel attention the runner uses for speed |
 | [The project page](https://alpibrusl.github.io/cancho-gpu/) | the summary |

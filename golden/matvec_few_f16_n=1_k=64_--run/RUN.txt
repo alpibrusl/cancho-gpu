@@ -1,0 +1,3 @@
+nvidia-ada: y [1, 1] = mean 0.6138, peak 0.6138, first [0.61378026]
+apple-m-series: y [1, 1] = mean 0.6138, peak 0.6138, first [0.61378026]
+amd-cdna3: y [1, 1] = mean 0.6138, peak 0.6138, first [0.61378026]
