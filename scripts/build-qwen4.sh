@@ -4,5 +4,5 @@ set -e
 cd "$(dirname "$0")/.."
 mkdir -p build
 C="${CANCHO:-cancho}"
-"$C" build tests/qwen4_gpu.cho src/safetensors.cho src/jstr.cho src/gguf.cho src/fileio.cho src/f32.cho src/mem.cho src/text.cho src/err.cho --std -o build/qwen4_gpu 2>&1 | grep -v "^ld: warning" || true
+"$C" build tests/qwen4_gpu.cho qwen4/qstore.cho src/safetensors.cho src/jstr.cho src/gguf.cho src/fileio.cho src/f32.cho src/mem.cho src/text.cho src/err.cho --std -o build/qwen4_gpu 2>&1 | grep -v "^ld: warning" || true
 test -x build/qwen4_gpu

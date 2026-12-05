@@ -1,0 +1,147 @@
+# Qwen4-35B-A3B, the attention half of one layer as a cached step (docs/qwen4.md section 11, stage Q3): from the four streams before the layer (a row of x.f32 a step) to the four
+# after its attention (out.ho), a request of N running N steps. KIND=0 is a gated-delta layer ("linear_attention": its convolution's last three inputs and its 2 NK states of 128
+# by 128 carried from step to step), KIND=1 a full-attention layer (its keys and values rolls of T positions, docs/resident.md section 33; no indexer, so T is no more than the
+# 2,051 positions a layer sees whole: stage Q6).
+#
+#     cancho-gpu-metal-session models/qwen4_attn.model CHX=<tests/chx> W=<the layer's files> X=<a run's tables> KIND=<0|1> NS=<steps in the tables> T=<cached positions>
+#
+# The layer's files (the host's, `qwen4_gpu attn`): hc.norm.f32 (the norm's weights plus 1), hc.down.f16 (MD by 4 D), hc.up.f16 (4 D by MD), hc.inject.f16 (4 by 4 D); for KIND=0
+# la.qkv.f16 (4 NK 128 by D), la.z.f16 (2 NK 128 by D), la.a.f32 and la.b.f32 (2 NK by D), la.conv.f32 (4 rows of 4 NK 128: tap j of every channel), la.aexp.f32 (exp(A_log)),
+# la.dtb.f32, la.norm.f32 (128, as the file has it), la.out.f16 (D by 2 NK 128), zero_cs.f32 and zero_s.f32 (the carried states at the start); for KIND=1 fa.q.f32 (2 NQ QD by
+# D: a head's query, then its gate), fa.k.f32 and fa.v.f32 (NKV QD by D), fa.qn.f32 and fa.kn.f32 (QD, plus 1), fa.o.f16 (D by NQ QD).
+# The run's (`qwen4_gpu tables`): x.f32 (NS rows of 4 D), and for KIND=1 cos.f32 and sin.f32 (NS rows of QD / 8: a quarter of a head is turned) and mask.f32 (T rows of T: row r is 0 on positions 0 .. r, -1e9 after).
+# F32= F16= (empty) reads every file as text, and D, MD, NK, NQ, NKV, QD, SC (QD^-1/2) make a small layer: tests/qwen4_attn.sh, in the gate.
+text CHX = tests/chx
+text W = .
+text X = .
+const D = 2048
+const MD = 256
+const KIND = 0
+const NK = 16
+const NQ = 16
+const NKV = 2
+const QD = 256
+text SC = 0.0625
+const NS = 1
+const T = 64
+const TS = 64
+const BN = 256
+text F32 = f32
+text F16 = f16
+
+# the hyper-connection in: hm.y is the row the block reads, hv.y the four return logits
+program hn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
+table hn.x $X/x.f32 $NS $F32
+resident hn.w $W/hc.norm.f32 $F32
+program hd $CHX/matvec_rows_f16.chx n=$MD k=${4 * D}
+link hn.y -> hd.x
+resident hd.w $W/hc.down.f16 $F16
+program ha $CHX/silu_scaled.chx n=$MD c=0.25
+link hd.y -> ha.x
+program hu $CHX/matvec_rows_f16.chx n=${4 * D} k=$MD
+link ha.y -> hu.x
+resident hu.w $W/hc.up.f16 $F16
+program hm $CHX/hc_mix4.chx n=$D bn=$BN
+link hu.y -> hm.u
+link hn.y -> hm.x
+program hv $CHX/matvec_few_f16.chx n=4 k=${4 * D}
+link hn.y -> hv.x
+resident hv.w $W/hc.inject.f16 $F16
+
+if KIND == 0
+    # the four projections, the convolution over the last four inputs, and the heads' queries, keys and values
+    program qkv $CHX/matvec_rows_f16.chx n=${4 * NK * 128} k=$D
+    link hm.y -> qkv.x
+    resident qkv.w $W/la.qkv.f16 $F16
+    program zz $CHX/matvec_rows_f16.chx n=${2 * NK * 128} k=$D
+    link hm.y -> zz.x
+    resident zz.w $W/la.z.f16 $F16
+    program pa $CHX/matvec_rows.chx n=${2 * NK} k=$D
+    link hm.y -> pa.x
+    resident pa.w $W/la.a.f32 $F32
+    program pb $CHX/matvec_rows.chx n=${2 * NK} k=$D
+    link hm.y -> pb.x
+    resident pb.w $W/la.b.f32 $F32
+    program cv $CHX/conv_step.chx c=${4 * NK * 128}
+    link qkv.y -> cv.x
+    resident cv.cs $W/zero_cs.f32 $F32
+    resident cv.cw $W/la.conv.f32 $F32
+    carry cv.ns -> cv.cs
+    program sp $CHX/qkv_split2.chx nk=$NK
+    link cv.y -> sp.c
+    # the gates, the delta rule on the carried states, the gated norm and the way out
+    program gt $CHX/gates.chx h=${2 * NK}
+    link pa.y -> gt.a
+    link pb.y -> gt.b
+    resident gt.aa $W/la.aexp.f32 $F32
+    resident gt.dtb $W/la.dtb.f32 $F32
+    program ds $CHX/delta_step1.chx nk=${2 * NK}
+    resident ds.s $W/zero_s.f32 $F32
+    link sp.qn -> ds.q
+    link sp.kn -> ds.k
+    link sp.v -> ds.v
+    link gt.g -> ds.g
+    link gt.bt -> ds.bt
+    carry ds.so -> ds.s
+    program gn $CHX/gated_norm_sig.chx h=${2 * NK} n=128 eps=0.000001
+    link ds.y -> gn.x
+    link zz.y -> gn.z
+    resident gn.w $W/la.norm.f32 $F32
+    program op $CHX/matvec_rows_f16.chx n=$D k=${2 * NK * 128}
+    link gn.y -> op.x
+    resident op.w $W/la.out.f16 $F16
+else
+    # the queries (a head's query and its gate), normed and turned by the position
+    program qp $CHX/matvec_rows.chx n=${2 * NQ * QD} k=$D
+    link hm.y -> qp.x
+    resident qp.w $W/fa.q.f32 $F32
+    program qn $CHX/qnorm.chx r=$NQ n=$QD eps=0.000001
+    link qp.y -> qn.x
+    resident qn.w $W/fa.qn.f32 $F32
+    program rq $CHX/rope.chx r=$NQ h=${QD / 8} p=${QD - QD / 4}
+    link qn.y -> rq.x
+    table rq.cs $X/cos.f32 $NS $F32
+    table rq.sn $X/sin.f32 $NS $F32
+    # the step's keys and values, each a block of its roll
+    program kp $CHX/matvec_rows.chx n=${NKV * QD} k=$D
+    link hm.y -> kp.x
+    resident kp.w $W/fa.k.f32 $F32
+    program kn $CHX/rmsnorm_rows.chx r=$NKV n=$QD eps=0.000001
+    link kp.y -> kn.x
+    resident kn.w $W/fa.kn.f32 $F32
+    program rk $CHX/rope.chx r=$NKV h=${QD / 8} p=${QD - QD / 4}
+    link kn.y -> rk.x
+    table rk.cs $X/cos.f32 $NS $F32
+    table rk.sn $X/sin.f32 $NS $F32
+    store rk.y K $T
+    program vp $CHX/matvec_rows.chx n=${NKV * QD} k=$D
+    link hm.y -> vp.x
+    resident vp.w $W/fa.v.f32 $F32
+    store vp.y V $T
+    # the scores over the roll under the step's mask, their softmax and the weighted values TS positions at a time (the long form: no tile grows with T), the gate and the way out
+    program as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$QD scale=$SC
+    link rq.y -> as.q
+    window as.k K
+    table as.mask $X/mask.f32 $T $F32 hold
+    program st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS
+    link as.sc -> st.sc
+    program ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$QD
+    link as.sc -> ap.sc
+    link st.m -> ap.m
+    link st.z -> ap.z
+    window ap.v V
+    program ag $CHX/attn_gate_q.chx r=$NQ n=$QD
+    link ap.o -> ag.o
+    link qp.y -> ag.qg
+    program op $CHX/matvec_rows_f16.chx n=$D k=${NQ * QD}
+    link ag.y -> op.x
+    resident op.w $W/fa.o.f16 $F16
+end
+
+# the return to the streams
+program out $CHX/hc_ret4.chx n=$D bn=$BN
+table out.h $X/x.f32 $NS $F32
+link op.y -> out.y
+link hv.y -> out.v
+steps
+answer out.ho

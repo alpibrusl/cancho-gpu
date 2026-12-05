@@ -1,0 +1,260 @@
+edition 9;
+
+// `cancho-gpu-qwen4-cpu` -- the server of Qwen4-35B-A3B on the CPU interpreter's session: what the gate runs, on a session that is no model (docs/qwen4.md section 14):
+//
+//     cancho-gpu-qwen4-cpu <store> <manifest> <session file> [--port N] [--name MODEL] [--api-key KEY] [--ctx STEPS] [--max-new N] [--loopback] [--trace] [NAME=value ...]
+//
+//     POST /api/generate           Ollama's: a prompt in, the answer out
+//     POST /v1/chat/completions    OpenAI's: messages in, a completion out
+//     GET  /health, /v1/models, /api/tags
+//
+// The store is Ollama's (its `models` directory and the model's manifest): it gives the tokenizer, the ids that end an answer and the PLE's n-gram table, whose rows the server
+// reads between the tokens. The session file is one whose request is `1 ID E0 E1 ...` and whose first answer is the id the step chose: models/qwen4_step.model with GEN=1, its
+// definitions after the flags. `--ctx` is the positions its tables hold (2,048). With `CAND=1` among them the step gathers the sampler's candidates and a request's temperature, top_k, top_p and seed are taken (section 15); without, every step's arg max. The server's logic is qwen4/qserve.cho; this program is its engine, the CPU session's.
+// One request at a time; a connection carries one request. **It listens on every address of the host**: give it `--api-key` on a network, or `--loopback` (127.0.0.1 only, as
+// cancho-gpu-front's runner). `--trace` writes each line given to the session to standard error.
+//
+// Built by scripts/build-qwen4-serve.sh.
+
+import std.io;
+import mem;
+import text;
+import err;
+import cli;
+import fileio;
+import chat;
+import session;
+import kserve;
+import qserve;
+
+fn words() -> [] int {
+    return 100000000;
+}
+
+fn bytes_cap() -> [] int {
+    return 536870912;
+}
+
+fn floats_cap() -> [] int {
+    return 32000000;
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: cancho-gpu-qwen4-cpu");
+    io.error_all(io, qserve.usage_text());
+    return 2;
+}
+
+// A line of the server's machine, answered: `restart` is this program's (the carried parameters as they were when the session was opened, `kept`, then `seek 0`), any other
+// the session's.
+fn ask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, kept: int, line: int) -> [] (int, float) {
+    if text.is(t, line, "restart") {
+        qserve.uncarry(m, fm, kept);
+        return session.ask(m, t, fm, sess, text.lit(m, t, "seek 0"));
+    }
+    return session.ask(m, t, fm, sess, line);
+}
+
+// One connection: its request read, answered at once or by the model, and a line said of it.
+fn handle[&m, &t, &x, &i, &k, &c, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, fs: &f Fs(""), clock: &k Clock, ch: &!c Conn, cfg: int, sess: int, kept: int) -> [err_write, clock, conn_read, conn_write, fs_read(""), file_read] int {
+    let t0 = clock_ms(clock);
+    let (code, from, he, blen) = kserve.read_request(m, t, ch);
+    if code < 0 {
+        return 0;
+    }
+    if code > 0 {
+        kserve.respond(m, t, ch, code, chat.error_json(m, t, kserve.last_error(m, t), "invalid_request_error"));
+        return 0;
+    }
+    let (rc, what) = qserve.open(m, t, fm, cfg, from, he, blen, clock_unix_ms(clock) / 1000);
+    if rc > 0 {
+        kserve.respond(m, t, ch, rc, what);
+        io.error_all(io, text.bytes(t, qserve.log_line(m, t, from, he, rc, 0 - 1, clock_ms(clock) - t0)));
+        return 0;
+    }
+    // the head now: the model may take longer than a client waits for one
+    let gone = kserve.respond_head(m, t, ch) < 0;
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    var failed = false;
+    var line = qserve.next(m, t, fs, cfg, what);
+    while line >= 0 && !failed {
+        if m[cfg + qserve.c_trace()] == 1 {
+            io.error_all(io, "ask ");
+            io.error_all(io, text.bytes(t, line));
+            io.error_all(io, "\n");
+        }
+        let (st, v) = ask(m, t, fm, sess, kept, line);
+        if st < 0 || qserve.took(m, t, fm, cfg, what, sess, v) < 0 {
+            failed = true;
+        } else {
+            mem.release_to(m, mark);
+            m[mem.text_slot()] = tmark;
+            line = qserve.next(m, t, fs, cfg, what);
+        }
+    }
+    if failed || line < 0 - 1 {
+        // the session refused, answered what it cannot have, or the store could not be read: said in the body, since the head is gone, and the server stops, since the
+        // session's state is not known any more
+        let msg = kserve.last_error(m, t);
+        io.error_all(io, "error[qwen4-session]: ");
+        io.error_all(io, text.bytes(t, msg));
+        io.error_all(io, "\n");
+        kserve.respond_body(m, t, ch, chat.error_json(m, t, msg, "server_error"));
+        return 0 - 1;
+    }
+    if !gone {
+        kserve.respond_body(m, t, ch, qserve.body(m, t, cfg, what));
+    }
+    io.error_all(io, text.bytes(t, qserve.log_line(m, t, from, he, 200, what, clock_ms(clock) - t0)));
+    return 0;
+}
+
+fn serve[&m, &t, &x, &i, &k, &l, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, fs: &f Fs(""), clock: &k Clock, lh: &!l Listener, cfg: int, sess: int, kept: int) -> [err_write, fs_read(""), file_read, clock, conn_accept, conn_read, conn_write] int {
+    // what the load allocated stays; what a request allocated is given back after it
+    let mark_m = m[mem.top_slot()];
+    let mark_t = m[mem.text_slot()];
+    var failures = 0;
+    while failures < 100 {
+        var stop = false;
+        match tcp_accept(lh) {
+            Accepted::Ok(conn) => {
+                failures = 0;
+                var c = conn;
+                borrow mut c as &!ch in {
+                    stop = handle(m, t, fm, io, fs, clock, ch, cfg, sess, kept) < 0;
+                }
+                conn_close(c);
+            }
+            Accepted::Again => {
+            }
+            Accepted::Failed(e) => {
+                failures = failures + 1;
+            }
+        }
+        if stop {
+            return 1;
+        }
+        mem.release_to(m, mark_m);
+        m[mem.text_slot()] = mark_t;
+    }
+    io.error_all(io, "error[accept]: the listening socket keeps failing\n");
+    return 1;
+}
+
+fn run[&m, &t, &x, &i, &f, &k, &l](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, fs: &f Fs(""), clock: &k Clock, lh: &!l Listener, cfg: int) -> [err_write, fs_read(""), file_read, clock, conn_accept, conn_read, conn_write] int {
+    if qserve.load(m, t, fs, cfg) < 0 {
+        return cli.report(m, t, io);
+    }
+    let file = text.bytes(t, m[cfg + qserve.c_model()]);
+    let top = m[mem.text_slot()];
+    var got = 0 - 1;
+    if fileio.covers(fs, file) {
+        got = fs_read(fs, file, t[top..len(t)]);
+    }
+    if got < 0 {
+        io.error_all(io, "error[io]: cannot read ");
+        io.error_all(io, file);
+        io.error_all(io, "\n");
+        return 1;
+    }
+    m[mem.text_slot()] = top + got;
+    let sess = session.open(m, t, fm, fs, text.handle(top, got), m[cfg + qserve.c_defs()], text.empty(), false, false);
+    if sess < 0 {
+        return cli.report(m, t, io);
+    }
+    if session.input_count(m, sess) != 1 + m[cfg + qserve.c_row()] {
+        let e = err.fail(m, t, "qwen4-session", text.n2(m, t, "the session file's request is $ numbers, not an id and the $ values of a PLE row", session.input_count(m, sess), m[cfg + qserve.c_row()]));
+        return cli.report(m, t, io);
+    }
+    // what the carried parameters hold before any step: a request that does not go on from the last starts from these
+    let kept = qserve.carried(m, t, fm, sess);
+    if kept < 0 {
+        return cli.report(m, t, io);
+    }
+    if qserve.sampler(m, t, fm, fs, cfg, sess) < 0 {
+        return cli.report(m, t, io);
+    }
+    io.error_all(io, text.bytes(t, qserve.sampler_line(m, t, cfg)));
+    if m[cfg + qserve.c_loopback()] == 1 {
+        io.error_all(io, text.bytes(t, text.n1(m, t, "listening on port $ (127.0.0.1 only)\n", m[cfg + qserve.c_port()])));
+    } else {
+        io.error_all(io, text.bytes(t, text.n1(m, t, "listening on port $ (every address of this host)\n", m[cfg + qserve.c_port()])));
+    }
+    return serve(m, t, fm, io, fs, clock, lh, cfg, sess, kept);
+}
+
+// Listen on every address, or on 127.0.0.1 only (`--loopback`: a runner of cancho-gpu-front, docs/one-server.md).
+fn listen_on[&n](net: &n Net(""), port: int, loopback: bool) -> [net_in("")] Listening {
+    if loopback {
+        return tcp_listen_on(net, "127.0.0.1", port, 16, 0);
+    }
+    return tcp_listen(net, port, 16, 0);
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(ffi);
+    var status = 0;
+    borrow mut heap as &!h in {
+        var mb = box_slice(h, words(), 0);
+        var tb = box_slice(h, bytes_cap(), byte_of(0));
+        var fb = box_slice(h, floats_cap(), 0.0);
+        borrow mut mb as &!mr in {
+            borrow mut tb as &!tr in {
+                borrow mut fb as &!fr in {
+                    let m = contents(mr);
+                    let t = contents(tr);
+                    let fm = contents(fr);
+                    mem.init(m);
+                    var cfg = 0 - 1;
+                    borrow args as &a in {
+                        cfg = qserve.config(m, t, a);
+                    }
+                    if cfg < 0 {
+                        borrow mut io as &!i in {
+                            status = usage(i);
+                        }
+                    } else {
+                        borrow net as &nn in {
+                            match listen_on(nn, m[cfg + qserve.c_port()], m[cfg + qserve.c_loopback()] == 1) {
+                                Listening::Ok(l) => {
+                                    var listener = l;
+                                    borrow mut listener as &!lh in {
+                                        borrow mut io as &!i in {
+                                            borrow fs as &f in {
+                                                borrow clock as &c in {
+                                                    status = run(m, t, fm, i, f, c, lh, cfg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    listener_close(listener);
+                                }
+                                Listening::Failed(e) => {
+                                    borrow mut io as &!i in {
+                                        io.error_all(i, "error[listen]: cannot listen on that port\n");
+                                    }
+                                    status = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+        unbox_slice(h, fb);
+    }
+    release(heap);
+    release(net);
+    release(io);
+    release(fs);
+    release(args);
+    release(clock);
+    return status;
+}

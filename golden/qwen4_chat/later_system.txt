@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+a<|im_end|>
+<|im_start|>assistant
+<think></think>b<|im_end|>
+<|im_start|>system
+Now answer in French.<|im_end|>
+<|im_start|>user
+c<|im_end|>
+<|im_start|>assistant
+<think></think>

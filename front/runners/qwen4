@@ -1,0 +1,6 @@
+#!/bin/sh
+# The runner of Qwen4-35B-A3B for cancho-gpu-front: `scripts/qwen4-serve` (docs/qwen4.md section 14).
+# It listens on 127.0.0.1 only (`--loopback`): the front is the one that faces the network.
+#     qwen4 --port N [flags of scripts/qwen4-serve ...]
+HERE=$(cd "$(dirname "$0")/../.." && pwd -P) || exit 1
+exec "$HERE/scripts/qwen4-serve" --loopback "$@"

@@ -104,6 +104,8 @@ build/cancho-gpu-front 8080 front/runners --env HOME=$HOME --env PATH=/usr/bin:/
   with `lsof`: `127.0.0.1:PORT` with the flag, `*:PORT` without. The two mains moved to edition 9 for `tcp_listen_on`.
 * **`front/runners/`**: the two runners, `qwen3.8` (`cancho-gpu-serve` on this checkout's kernels and Ollama's store) and `kolibri`
   (`scripts/kolibri-serve`), each a script of three lines.
+  A third since 2026-12-05: `qwen4` (`scripts/qwen4-serve`, Qwen4-35B-A3B, `docs/qwen4.md` section 14), started with
+  `--model qwen4:35b-a3b qwen4 PORT`. It is greedy, holds 2,048 positions and gives no stream, each said there.
 * **Its authority** (`front/authority.txt`, held by `front/check.sh`): `net_in("127.0.0.1:")`, `net_out("127.0.0.1:")`, `exec_under`,
   `exec_detached`, `child_signal`, `pipe_read`, `fs_read("")` (the open of the runner directory), `signals("INT,TERM")`, and **no
   foreign code**. It listens on loopback only [choice]: a client on another machine reaches it through something in front.

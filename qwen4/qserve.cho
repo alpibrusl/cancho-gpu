@@ -1,0 +1,937 @@
+edition 5;
+module qserve;
+
+// `qserve` -- the server of Qwen4-35B-A3B without its engine (docs/qwen4.md section 14): a request of Ollama's API or OpenAI's becomes a job, and a job is a machine that says the
+// next line for the session and takes the id it answers. The two programs that run it (qwen4/serve-cpu-main.cho, qwen4/serve-metal-main.cho) own the socket and the session; the
+// HTTP is kolibri/kserve.cho's, used by its name.
+//
+//     POST /api/generate           {"prompt": "...", "system": "...", "raw": false, "think": false, "options": {"num_predict": 256}}
+//     POST /v1/chat/completions    {"messages": [...], "max_tokens": 256, "reasoning_effort": "high"}
+//     GET  /health, /v1/models, /api/tags
+//
+// The session's request is `1 ID E0 E1 ...`: an id and the row of the PLE's n-gram table that the last three ids name (qwen4/qstore.cho), which the server reads from the store
+// between the tokens. Its first answer is the id the step chose: models/qwen4_step.model with GEN=1.
+//
+// The server remembers the ids its session ran. A request whose ids begin with all of them goes on from there, so a conversation that grows by a turn reads only the new turn.
+// Any other request starts the session again: the line `restart`, which is the engine's and no request of the session (the carried states as their files have them, and
+// `seek 0`), and then the whole prompt, a token a step.
+//
+// The sampler is section 15's (qwen4/qdraw.cho) when the session gathers candidates; when it does not, `temperature`, `top_p`, `top_k` and `seed` are read past and every step is its arg max. No stream, no tools. A request that is wrong is a 400 with what was wrong, one the server has no memory for a
+// 413, and neither is asked of the session.
+
+import std.fmt;
+import std.json;
+import mem;
+import text;
+import err;
+import jstr;
+import chat;
+import fileio;
+import f32;
+import bpe;
+import session;
+import kserve;
+import qstore;
+import qchat;
+import qdraw;
+
+// The configuration: 0 the port, 1 the model's name, 2 the key or -1, 3 the positions, 4 trace, 5 the store's directory, 6 the manifest, 7 the session file, 8 its definitions,
+// 9 loopback, 10 the requests so far, 11 the most new tokens of a request that names none, 12 the tokenizer, 13 the ids the session ran, 14 how many, 15 the store, 16 the PLE's
+// table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a line is written.
+pub fn c_port() -> [] int {
+    return 0;
+}
+
+pub fn c_name() -> [] int {
+    return 1;
+}
+
+pub fn c_key() -> [] int {
+    return 2;
+}
+
+pub fn c_ctx() -> [] int {
+    return 3;
+}
+
+pub fn c_trace() -> [] int {
+    return 4;
+}
+
+pub fn c_model() -> [] int {
+    return 7;
+}
+
+pub fn c_defs() -> [] int {
+    return 8;
+}
+
+pub fn c_loopback() -> [] int {
+    return 9;
+}
+
+pub fn c_serial() -> [] int {
+    return 10;
+}
+
+// The values of a PLE row: a request of the session is an id and these.
+pub fn c_row() -> [] int {
+    return 20;
+}
+
+// The chunks of 64 logits the session's step gathers for the sampler (section 15): 0 when it gathers none, and the server takes the arg max.
+pub fn c_chunks() -> [] int {
+    return 22;
+}
+
+// What the server says of its sampler when it starts: a line.
+pub fn sampler_line[&m, &t](m: &!m [int], t: &!t [byte], cfg: int) -> [] int {
+    if m[cfg + c_chunks()] == 0 {
+        return text.lit(m, t, "the arg max of every step: the session file gathers no candidates (CAND=1), and a request's temperature, top_p, top_k and seed are read past\n");
+    }
+    return text.n2(m, t, "sampling: $ chunks of 64 logits gathered a step; a request's top_k is 1 to that, and the file's own is $\n", m[cfg + c_chunks()], m[cfg + 24]);
+}
+
+pub fn usage_text() -> [] &static [byte] {
+    return " <store> <manifest> <session file> [--port N] [--name MODEL] [--api-key KEY] [--ctx STEPS] [--max-new N] [--loopback] [--trace] [NAME=value ...]\n";
+}
+
+// The bytes of the store's tokenizer.json read.
+fn tokenizer_cap() -> [] int {
+    return 67108864;
+}
+
+// The configuration from the command line, or -1 for a usage mistake.
+pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] int {
+    if arg_count(args) < 4 {
+        return 0 - 1;
+    }
+    let cfg = mem.grab(m, 25);
+    m[cfg + c_chunks()] = 0;
+    m[cfg + 23] = 0;
+    m[cfg + 24] = 0;
+    m[cfg + c_port()] = 11434;
+    m[cfg + c_name()] = text.lit(m, t, "qwen4:35b-a3b");
+    m[cfg + c_key()] = 0 - 1;
+    m[cfg + c_ctx()] = 2048;
+    m[cfg + c_trace()] = 0;
+    m[cfg + 5] = text.from_bytes(m, t, arg(args, 1));
+    m[cfg + 6] = text.from_bytes(m, t, arg(args, 2));
+    m[cfg + c_model()] = text.from_bytes(m, t, arg(args, 3));
+    m[cfg + c_defs()] = mem.list(m);
+    m[cfg + c_loopback()] = 0;
+    m[cfg + c_serial()] = 0;
+    m[cfg + 11] = 512;
+    m[cfg + 14] = 0;
+    var ai = 4;
+    while ai < arg_count(args) {
+        let w = text.from_bytes(m, t, arg(args, ai));
+        var v = 0 - 1;
+        if ai + 1 < arg_count(args) {
+            v = qstore.count_of(t, text.from_bytes(m, t, arg(args, ai + 1)));
+        }
+        if text.is(t, w, "--loopback") {
+            m[cfg + c_loopback()] = 1;
+        } else if text.is(t, w, "--trace") {
+            m[cfg + c_trace()] = 1;
+        } else if text.is(t, w, "--name") && ai + 1 < arg_count(args) {
+            m[cfg + c_name()] = text.from_bytes(m, t, arg(args, ai + 1));
+            ai = ai + 1;
+        } else if text.is(t, w, "--api-key") && ai + 1 < arg_count(args) {
+            m[cfg + c_key()] = text.from_bytes(m, t, arg(args, ai + 1));
+            ai = ai + 1;
+        } else if text.is(t, w, "--port") && v >= 1 && v <= 65535 {
+            m[cfg + c_port()] = v;
+            ai = ai + 1;
+        } else if text.is(t, w, "--ctx") && v >= 1 && v <= 1048576 {
+            m[cfg + c_ctx()] = v;
+            ai = ai + 1;
+        } else if text.is(t, w, "--max-new") && v >= 1 {
+            m[cfg + 11] = v;
+            ai = ai + 1;
+        } else if text.index_of(t, w, '=', 0) > 0 && !text.starts_with(t, w, "--") {
+            mem.push(m, m[cfg + c_defs()], w);
+        } else {
+            return 0 - 1;
+        }
+        ai = ai + 1;
+    }
+    return cfg;
+}
+
+// The store's part of the server: the sizes of its config, the PLE's table, the tokenizer, the ids that end an answer, and the memory of what the session has run. 0, or -1
+// with a refusal.
+pub fn load[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int) -> [fs_read(""), file_read] int {
+    let store = qstore.open_store(m, t, fs, text.bytes(t, m[cfg + 5]), text.bytes(t, m[cfg + 6]));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    let eos = qstore.config_int(m, t, fs, store, "eos_token_id");
+    let pe = qstore.config_int(m, t, fs, store, "ple_embed_dim");
+    let heads = qstore.config_int(m, t, fs, store, "heads_per_ngram");
+    let ng = qstore.config_int(m, t, fs, store, "ngram_size");
+    let nl = qstore.config_int(m, t, fs, store, "num_hidden_layers");
+    if vocab < 0 || eos < 0 || pe < 0 || heads < 0 || ng < 0 || nl < 0 {
+        return 0 - 1;
+    }
+    if nl < 1 || nl > 1024 || ng != 3 || heads < 1 || heads > 64 || pe < 32 || pe > 65536 || 4 * pe > qstore.in_cap() || vocab < 1 || eos >= vocab {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (n-grams of 3 tokens; 1 to 64 heads an n-gram)"));
+    }
+    let pr = qstore.ple_open(m, t, fs, store, nl, heads, pe);
+    if pr == 0 - 1 {
+        return 0 - 1;
+    }
+    if pr < 0 {
+        return err.fail(m, t, "qwen4-store", text.lit(m, t, "no layer of the store has a PLE, whose rows the step takes with every id"));
+    }
+    let ends = qstore.ends(m, t, fs, store, vocab);
+    if ends < 0 {
+        return 0 - 1;
+    }
+    let path = qstore.blob_path(m, t, store, "tokenizer-compat/tokenizer.json");
+    if path < 0 {
+        return 0 - 1;
+    }
+    let (top, got, size) = fileio.prefix(m, t, fs, text.bytes(t, path), tokenizer_cap());
+    if top < 0 || size > got {
+        return err.fail(m, t, "qwen4-read", text.f1(m, t, "cannot read the store's tokenizer.json, $ (64 MiB at most)", path));
+    }
+    let tk = bpe.from_json(m, t, top, got);
+    if tk < 0 {
+        return 0 - 1;
+    }
+    if m[tk + bpe.f_ids()] > vocab {
+        return err.fail(m, t, "qwen4-config", text.n2(m, t, "the tokenizer has $ ids, more than the $ of the model's vocabulary", m[tk + bpe.f_ids()], vocab));
+    }
+    m[cfg + 12] = tk;
+    m[cfg + 13] = mem.grab(m, m[cfg + c_ctx()]);
+    m[cfg + 14] = 0;
+    m[cfg + 15] = store;
+    m[cfg + 16] = pr;
+    m[cfg + 17] = eos;
+    m[cfg + 18] = ends;
+    m[cfg + 19] = vocab;
+    m[cfg + c_row()] = pe;
+    // a line: `1`, an id, and a number of at most 26 bytes for each of the row's values
+    m[cfg + 21] = m[mem.text_slot()];
+    m[mem.text_slot()] = m[cfg + 21] + 64 + 28 * pe;
+    return 0;
+}
+
+// The sampler's part of the server, when the session is open (section 15): how many chunks its step gathers, and the file's own settings (`temperature`, `top_k`, `top_p`
+// of generation_config.json; 1, the chunks gathered and 1 where it gives none). Four floats are kept: the file's temperature and top_p, then the request's. 0, or -1 with a
+// refusal. A session that gathers none makes a greedy server and nothing of the file is read.
+pub fn sampler[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f Fs(""), cfg: int, sess: int) -> [fs_read(""), file_read] int {
+    let kc = qdraw.chunks(m, t, sess);
+    if kc <= 0 {
+        return kc;
+    }
+    let fl = m[mem.float_slot()];
+    if fl + 4 > len(fm) {
+        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the float pool cannot hold the sampler's settings"));
+    }
+    m[mem.float_slot()] = fl + 4;
+    // each asked for and looked at before the next: a refusal's text is in the pool the next reading gives back
+    let (ts, temp) = qstore.gen_number(m, t, fs, m[cfg + 15], "temperature");
+    if ts < 0 {
+        return 0 - 1;
+    }
+    let (ks, topk) = qstore.gen_number(m, t, fs, m[cfg + 15], "top_k");
+    if ks < 0 {
+        return 0 - 1;
+    }
+    let (ps, topp) = qstore.gen_number(m, t, fs, m[cfg + 15], "top_p");
+    if ps < 0 {
+        return 0 - 1;
+    }
+    fm[fl] = 1.0;
+    fm[fl + 1] = 1.0;
+    var k = kc;
+    if ts == 1 {
+        fm[fl] = temp;
+    }
+    if ps == 1 {
+        fm[fl + 1] = topp;
+    }
+    if ks == 1 && topk >= 1.0 && topk <= float_of(kc) {
+        k = truncate(topk);
+    }
+    if !(fm[fl] >= 0.0 && fm[fl] <= 1000.0 && fm[fl + 1] > 0.0 && fm[fl + 1] <= 1.0) || ks == 1 && float_of(k) != topk {
+        return err.fail(m, t, "qwen4-config", text.n1(m, t, "the model's generation_config.json asks for a sampler this server has none of (a temperature of 0 to 1000, top_p in (0, 1], a whole top_k of 1 to the $ chunks the session gathers)", kc));
+    }
+    m[cfg + c_chunks()] = kc;
+    m[cfg + 23] = fl;
+    m[cfg + 24] = k;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Starting again, on the CPU session: the carried parameters as they were when the session was opened
+// ---------------------------------------------------------------------
+
+// What the session's carried parameters hold now, kept: a list of (where a parameter's floats are, how many, where their copy is), or -1 with a refusal. Asked once, when
+// the session is opened and has run nothing.
+pub fn carried[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int) -> [] int {
+    let progs = m[sess + session.s_progs()];
+    let carries = m[sess + session.s_carries()];
+    let out = mem.list(m);
+    var k = 0;
+    while k < mem.size(m, carries) {
+        let c = mem.get(m, carries, k);
+        let gd = mem.get(m, m[mem.get(m, progs, m[c + 2]) + 2], m[c + 3]);
+        let top = m[mem.float_slot()];
+        if m[gd + 3] > len(fm) - top {
+            return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the float pool cannot hold a copy of the session's carried states"));
+        }
+        var e = 0;
+        while e < m[gd + 3] {
+            fm[top + e] = fm[m[gd + 2] + e];
+            e = e + 1;
+        }
+        m[mem.float_slot()] = top + m[gd + 3];
+        mem.push(m, out, mem.rec3(m, m[gd + 2], m[gd + 3], top));
+        k = k + 1;
+    }
+    return out;
+}
+
+// The carried parameters as `carried` kept them.
+pub fn uncarry[&m, &x](m: &!m [int], fm: &!x [float], kept: int) -> [] int {
+    var k = 0;
+    while k < mem.size(m, kept) {
+        let r = mem.get(m, kept, k);
+        var e = 0;
+        while e < m[r + 1] {
+            fm[m[r] + e] = fm[m[r + 2] + e];
+            e = e + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// A request's JSON
+// ---------------------------------------------------------------------
+
+fn bad[&m, &t](m: &!m [int], t: &!t [byte], msg: &static [byte]) -> [] int {
+    return err.fail(m, t, "qwen4-request", text.lit(m, t, msg));
+}
+
+// The words a request may leave free and still go on.
+fn reserve() -> [] int {
+    return 1048576;
+}
+
+// Whether the pools have `words` words and `bytes` bytes beside the reserve: else false, with the refusal. Asked before every allocation that grows with the request, so that a
+// request the server has no memory for is refused and never a trap.
+fn fits[&m, &t](m: &!m [int], t: &!t [byte], words: int, bytes: int) -> [] bool {
+    if mem.room(m) - reserve() >= words && len(t) - m[mem.text_slot()] - reserve() >= bytes {
+        return true;
+    }
+    let r = err.fail(m, t, "qwen4-memory", text.lit(m, t, "the request needs more memory than the server has left: send a smaller one"));
+    return false;
+}
+
+fn node_text[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, i: int) -> [] int {
+    let (s, l) = chat.node_text(m, t, tape, hs, i);
+    return text.handle(s, l);
+}
+
+// The text of member `key` of object `obj`: -1 when it is not there or null, -2 with a refusal when it is not a string.
+fn member_text[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, obj: int, key: &static [byte]) -> [] int {
+    let words = m[tape - 1];
+    let v = json.get(t[hs..hs + n], m[tape..tape + words], obj, key);
+    if v < 0 || json.is_null(m[tape..tape + words], v) {
+        return 0 - 1;
+    }
+    if !json.is_string(m[tape..tape + words], v) {
+        let r = err.fail(m, t, "qwen4-request", text.f1(m, t, "`$` must be a string", text.lit(m, t, key)));
+        return 0 - 2;
+    }
+    return node_text(m, t, tape, hs, v);
+}
+
+// The number of member `key` of object `obj`, `dflt` when it is not there or null; a refusal is recorded when it is something else.
+fn member_float[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, obj: int, key: &static [byte], dflt: float) -> [] float {
+    let words = m[tape - 1];
+    let v = json.get(t[hs..hs + n], m[tape..tape + words], obj, key);
+    if v < 0 || json.is_null(m[tape..tape + words], v) {
+        return dflt;
+    }
+    if json.is_number(m[tape..tape + words], v) {
+        return json.to_float(t[hs..hs + n], m[tape..tape + words], v);
+    }
+    let r = err.fail(m, t, "qwen4-request", text.f1(m, t, "`$` must be a number", text.lit(m, t, key)));
+    return dflt;
+}
+
+// The whole number of member `key` of object `obj`, `dflt` when it is not there; a refusal is recorded when it is something else.
+fn member_int[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, obj: int, key: &static [byte], dflt: int) -> [] int {
+    let words = m[tape - 1];
+    let v = json.get(t[hs..hs + n], m[tape..tape + words], obj, key);
+    if v < 0 || json.is_null(m[tape..tape + words], v) {
+        return dflt;
+    }
+    if json.is_int(m[tape..tape + words], v) && json.fits_int(t[hs..hs + n], m[tape..tape + words], v) {
+        return json.to_int(t[hs..hs + n], m[tape..tape + words], v);
+    }
+    let r = err.fail(m, t, "qwen4-request", text.f1(m, t, "`$` must be a whole number", text.lit(m, t, key)));
+    return dflt;
+}
+
+// A message's content: a string, or an array of parts of type text, their texts one after another. -1 with a refusal.
+fn content_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, node: int) -> [] int {
+    let words = m[tape - 1];
+    if node < 0 || json.is_null(m[tape..tape + words], node) {
+        return text.empty();
+    }
+    if json.is_string(m[tape..tape + words], node) {
+        return node_text(m, t, tape, hs, node);
+    }
+    if !json.is_array(m[tape..tape + words], node) {
+        return bad(m, t, "a message's content must be a string or an array of text parts");
+    }
+    let parts = mem.list(m);
+    let k = json.count(m[tape..tape + words], node);
+    var j = 0;
+    var item = json.at(m[tape..tape + words], node, 0);
+    while j < k {
+        if !json.is_object(m[tape..tape + words], item) {
+            return bad(m, t, "a content part must be an object");
+        }
+        let tx = json.get(t[hs..hs + n], m[tape..tape + words], item, "text");
+        if tx < 0 || !json.is_string(m[tape..tape + words], tx) {
+            return bad(m, t, "a content part must be a text: images, video and audio are not taken");
+        }
+        mem.push(m, parts, node_text(m, t, tape, hs, tx));
+        item = json.skip(m[tape..tape + words], item);
+        j = j + 1;
+    }
+    return text.joined(m, t, parts, "");
+}
+
+// The effort a request asks for: `enable_thinking` (true or false), `think` (true, false or a word), `reasoning_effort` (a word), the later over the earlier; none of them:
+// off. -1 with a refusal.
+fn effort_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) -> [] int {
+    let words = m[tape - 1];
+    var effort = 0;
+    let et = json.get(t[hs..hs + n], m[tape..tape + words], 0, "enable_thinking");
+    if et >= 0 && json.is_bool(m[tape..tape + words], et) && json.to_bool(m[tape..tape + words], et) {
+        effort = 2;
+    }
+    let th = json.get(t[hs..hs + n], m[tape..tape + words], 0, "think");
+    if th >= 0 && json.is_bool(m[tape..tape + words], th) {
+        effort = 0;
+        if json.to_bool(m[tape..tape + words], th) {
+            effort = 2;
+        }
+    } else if th >= 0 && json.is_string(m[tape..tape + words], th) {
+        effort = qchat.effort_of(t, node_text(m, t, tape, hs, th));
+    }
+    let re = json.get(t[hs..hs + n], m[tape..tape + words], 0, "reasoning_effort");
+    if re >= 0 && json.is_string(m[tape..tape + words], re) {
+        effort = qchat.effort_of(t, node_text(m, t, tape, hs, re));
+    }
+    if effort < 0 {
+        return bad(m, t, "the effort is off, none, low, medium or high");
+    }
+    return effort;
+}
+
+// The messages of an OpenAI request as qchat's records, or -1 with a refusal.
+fn messages_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) -> [] int {
+    let words = m[tape - 1];
+    let list = json.get(t[hs..hs + n], m[tape..tape + words], 0, "messages");
+    if list < 0 || !json.is_array(m[tape..tape + words], list) || json.count(m[tape..tape + words], list) == 0 {
+        return bad(m, t, "`messages` must be an array that is not empty");
+    }
+    let out = mem.list(m);
+    let total = json.count(m[tape..tape + words], list);
+    var i = 0;
+    var msg = json.at(m[tape..tape + words], list, 0);
+    while i < total {
+        if !json.is_object(m[tape..tape + words], msg) {
+            return bad(m, t, "a message must be an object");
+        }
+        // a message is a record and a copy of its content, no more than the body
+        if !fits(m, t, 0, n) {
+            return 0 - 1;
+        }
+        let rn = json.get(t[hs..hs + n], m[tape..tape + words], msg, "role");
+        if rn < 0 || !json.is_string(m[tape..tape + words], rn) {
+            return bad(m, t, "every message needs a role");
+        }
+        var role = 0 - 1;
+        if json.string_equals(t[hs..hs + n], m[tape..tape + words], rn, "system") || json.string_equals(t[hs..hs + n], m[tape..tape + words], rn, "developer") {
+            role = qchat.system();
+        } else if json.string_equals(t[hs..hs + n], m[tape..tape + words], rn, "user") {
+            role = qchat.user();
+        } else if json.string_equals(t[hs..hs + n], m[tape..tape + words], rn, "assistant") {
+            role = qchat.assistant();
+        } else {
+            return bad(m, t, "a message's role is system, user or assistant: tools are not built");
+        }
+        let calls = json.get(t[hs..hs + n], m[tape..tape + words], msg, "tool_calls");
+        if calls >= 0 && !json.is_null(m[tape..tape + words], calls) {
+            return bad(m, t, "a message has `tool_calls`: tools are not built");
+        }
+        let content = content_of(m, t, tape, hs, n, json.get(t[hs..hs + n], m[tape..tape + words], msg, "content"));
+        if content < 0 {
+            return 0 - 1;
+        }
+        var reasoning = 0 - 1;
+        if role == qchat.assistant() {
+            reasoning = member_text(m, t, tape, hs, n, msg, "reasoning");
+            if reasoning == 0 - 1 {
+                reasoning = member_text(m, t, tape, hs, n, msg, "reasoning_content");
+            }
+            if reasoning == 0 - 1 {
+                reasoning = member_text(m, t, tape, hs, n, msg, "thinking");
+            }
+            if reasoning == 0 - 2 {
+                return 0 - 1;
+            }
+        }
+        mem.push(m, out, qchat.message(m, role, content, reasoning));
+        msg = json.skip(m[tape..tape + words], msg);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------
+// A job: one request the model answers
+// ---------------------------------------------------------------------
+//
+// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
+// 4 what is awaited (0 nothing, 1 a restart's answer, 2 a step's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
+// 9 whether the session starts again first, 10 whether the answer opens with the model's reasoning, 11 the model's name as the request gave it (or the server's), 12 when it
+// was made (seconds), 13 the serial, 14 the k of a request that draws (0: the arg max), 15 the state of its generator. A request that draws has its temperature and its
+// top_p in the server's floats.
+
+pub fn j_start() -> [] int {
+    return 2;
+}
+
+// The job of the request whose body is t[hs..hs + n], on route 1 or 2, or -1 with a refusal (an answer of status 400, or 413).
+pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, route: int, hs: int, n: int, now: int) -> [] int {
+    let words = 3 * jstr.node_bound(t, hs, hs + n) + 3;
+    if !fits(m, t, words + 1, 4 * n) {
+        return 0 - 1;
+    }
+    let tape = mem.grab(m, words + 1) + 1;
+    m[tape - 1] = words;
+    let nodes = json.parse(t[hs..hs + n], m[tape..tape + words]);
+    if nodes < 0 {
+        return err.fail(m, t, "qwen4-request", text.f1(m, t, "the body is not JSON: $", text.from_bytes(m, t, json.error_message(json.error_code(nodes)))));
+    }
+    if !json.is_object(m[tape..tape + words], 0) {
+        return bad(m, t, "the body must be a JSON object");
+    }
+    let effort = effort_of(m, t, tape, hs, n);
+    if effort < 0 {
+        return 0 - 1;
+    }
+    var prompt = 0 - 1;
+    var most = m[cfg + 11];
+    var thinks = 0;
+    if effort > 0 {
+        thinks = 1;
+    }
+    if route == 1 {
+        let p = member_text(m, t, tape, hs, n, 0, "prompt");
+        if p < 0 {
+            if p == 0 - 1 {
+                return bad(m, t, "`prompt` is missing");
+            }
+            return 0 - 1;
+        }
+        let sys = member_text(m, t, tape, hs, n, 0, "system");
+        if sys == 0 - 2 {
+            return 0 - 1;
+        }
+        let raw = json.get(t[hs..hs + n], m[tape..tape + words], 0, "raw");
+        if raw >= 0 && json.is_bool(m[tape..tape + words], raw) && json.to_bool(m[tape..tape + words], raw) {
+            prompt = p;
+            thinks = 0;
+        } else {
+            let msgs = mem.list(m);
+            if sys >= 0 {
+                mem.push(m, msgs, qchat.message(m, qchat.system(), sys, 0 - 1));
+            }
+            mem.push(m, msgs, qchat.message(m, qchat.user(), p, 0 - 1));
+            prompt = qchat.render(m, t, msgs, effort);
+        }
+        let opts = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
+        if opts >= 0 && json.is_object(m[tape..tape + words], opts) {
+            most = member_int(m, t, tape, hs, n, opts, "num_predict", most);
+            // Ollama's -1 and -2: as many as there is room for
+            if most < 0 {
+                most = m[cfg + c_ctx()];
+            }
+        }
+    } else {
+        let st = json.get(t[hs..hs + n], m[tape..tape + words], 0, "stream");
+        if st >= 0 && json.is_bool(m[tape..tape + words], st) && json.to_bool(m[tape..tape + words], st) {
+            return bad(m, t, "a stream is not built: send `stream: false`");
+        }
+        let nc = member_int(m, t, tape, hs, n, 0, "n", 1);
+        if nc != 1 {
+            return bad(m, t, "only n = 1 is taken");
+        }
+        let tools = json.get(t[hs..hs + n], m[tape..tape + words], 0, "tools");
+        if tools >= 0 && !json.is_null(m[tape..tape + words], tools) && !(json.is_array(m[tape..tape + words], tools) && json.count(m[tape..tape + words], tools) == 0) {
+            return bad(m, t, "`tools` are not built for this model here: send none");
+        }
+        let msgs = messages_of(m, t, tape, hs, n);
+        if msgs < 0 {
+            return 0 - 1;
+        }
+        // twice the body: a message's bytes, and the marks around it
+        if !fits(m, t, 0, 2 * n + 4096) {
+            return 0 - 1;
+        }
+        prompt = qchat.render(m, t, msgs, effort);
+        if qchat.prefilled(m, msgs) {
+            thinks = 0;
+        }
+        most = member_int(m, t, tape, hs, n, 0, "max_tokens", most);
+        most = member_int(m, t, tape, hs, n, 0, "max_completion_tokens", most);
+    }
+    // the sampler's settings (section 15), where the session gathers candidates: in `options` for /api/generate, at the top of a chat request
+    var draws = 0;
+    var seed = 0 - 1;
+    if m[cfg + c_chunks()] > 0 {
+        var obj = 0;
+        if route == 1 {
+            obj = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
+            if obj >= 0 && !json.is_object(m[tape..tape + words], obj) {
+                obj = 0 - 1;
+            }
+        }
+        let fl = m[cfg + 23];
+        var temp = fm[fl];
+        var topp = fm[fl + 1];
+        draws = m[cfg + 24];
+        if obj >= 0 {
+            temp = member_float(m, t, tape, hs, n, obj, "temperature", temp);
+            topp = member_float(m, t, tape, hs, n, obj, "top_p", topp);
+            draws = member_int(m, t, tape, hs, n, obj, "top_k", draws);
+            seed = member_int(m, t, tape, hs, n, obj, "seed", seed);
+        }
+        fm[fl + 2] = temp;
+        fm[fl + 3] = topp;
+        if err.failed(m) {
+            return 0 - 1;
+        }
+        if !(fm[fl + 2] >= 0.0 && fm[fl + 2] <= 1000.0) {
+            return bad(m, t, "`temperature` must be 0 to 1000");
+        }
+        if !(fm[fl + 3] > 0.0 && fm[fl + 3] <= 1.0) {
+            return bad(m, t, "`top_p` must be over 0 and at most 1");
+        }
+        if draws < 1 || draws > m[cfg + c_chunks()] {
+            return err.fail(m, t, "qwen4-request", text.n1(m, t, "`top_k` must be 1 to $, the chunks of logits the session gathers a step", m[cfg + c_chunks()]));
+        }
+        // a temperature of 0, or the one largest: the arg max, which the session has taken
+        if fm[fl + 2] == 0.0 || draws == 1 {
+            draws = 0;
+        }
+        // no seed: the request's own, from the second it came in and its number
+        if seed < 0 {
+            seed = now * 1000003 + m[cfg + c_serial()];
+        }
+        seed = seed % 2147483648;
+    }
+    if err.failed(m) {
+        return 0 - 1;
+    }
+    if most < 1 {
+        return bad(m, t, "the most new tokens must be 1 or more");
+    }
+    var name = member_text(m, t, tape, hs, n, 0, "model");
+    if name == 0 - 2 {
+        return 0 - 1;
+    }
+    if name < 0 {
+        name = m[cfg + c_name()];
+    }
+    if !fits(m, t, kserve.encode_words(text.size(prompt)), 8 * text.size(prompt)) {
+        return 0 - 1;
+    }
+    let ids = bpe.encode(m, t, m[cfg + 12], text.start(prompt), text.start(prompt) + text.size(prompt));
+    if ids < 0 {
+        return 0 - 1;
+    }
+    let np = mem.size(m, ids);
+    let ctx = m[cfg + c_ctx()];
+    if np < 1 {
+        return bad(m, t, "the prompt has no tokens");
+    }
+    if np > ctx {
+        return err.fail(m, t, "qwen4-context", text.n2(m, t, "the prompt is $ tokens, more than the $ positions the model holds here", np, ctx));
+    }
+    // step np - 1 chooses the first new token, and the last step is ctx - 1
+    if most > ctx - np + 1 {
+        most = ctx - np + 1;
+    }
+    // the session goes on only when the prompt begins with every id it ran, and has one more for the step that chooses: it cannot go back
+    let have = m[cfg + 13];
+    let run = m[cfg + 14];
+    var same = 0;
+    while same < np && same < run && m[have + same] == mem.get(m, ids, same) {
+        same = same + 1;
+    }
+    var start = run;
+    var again = 0;
+    if run > 0 && (same < run || run > np - 1) {
+        start = 0;
+        again = 1;
+    }
+    if !fits(m, t, most + 16, 0) {
+        return 0 - 1;
+    }
+    let j = mem.grab(m, 16);
+    m[j] = route;
+    m[j + 1] = ids;
+    m[j + 2] = start;
+    m[j + 3] = start;
+    m[j + 4] = 0;
+    m[j + 5] = mem.grab(m, most);
+    m[j + 6] = 0;
+    m[j + 7] = most;
+    m[j + 8] = 0;
+    m[j + 9] = again;
+    m[j + 10] = thinks;
+    m[j + 11] = name;
+    m[j + 12] = now;
+    m[j + 13] = m[cfg + c_serial()];
+    m[j + 14] = draws;
+    m[j + 15] = seed;
+    return j;
+}
+
+// The next line for the session: -1 when the answer is whole, -2 with a refusal when the store could not be read. The line `restart` is the engine's own (the carried
+// states as their files have them, then `seek 0`), answered 0.
+pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j: int) -> [fs_read(""), file_read] int {
+    if m[j + 8] != 0 {
+        return 0 - 1;
+    }
+    if m[j + 9] == 1 {
+        m[j + 4] = 1;
+        return text.lit(m, t, "restart");
+    }
+    let k = m[j + 3];
+    let np = mem.size(m, m[j + 1]);
+    var id = 0;
+    if k < np {
+        id = mem.get(m, m[j + 1], k);
+    } else {
+        id = m[m[j + 5] + k - np];
+    }
+    // the two ids before, which the session has run; the id before a text's start (the config's end token) where there is none, and after one
+    let have = m[cfg + 13];
+    let eos = m[cfg + 17];
+    var id1 = eos;
+    var id2 = eos;
+    if k >= 1 {
+        id1 = m[have + k - 1];
+    }
+    if k >= 2 && id1 != eos {
+        id2 = m[have + k - 2];
+    }
+    if qstore.ple_row(m, t, fs, m[cfg + 15], m[cfg + 16], id, id1, id2) < 0 {
+        return 0 - 2;
+    }
+    let row = m[m[cfg + 15] + 4] + 2 * qstore.in_cap();
+    let line = m[cfg + 21];
+    t[line] = byte_of(49);
+    t[line + 1] = byte_of(32);
+    var at = line + 2 + qstore.put_int(t, line + 2, id);
+    var c = 0;
+    while c < m[cfg + c_row()] {
+        t[at] = byte_of(32);
+        at = at + 1 + fmt.float_into(t[at + 1..at + 28], f32.from_bits32(qstore.get32(t, row + 4 * c)));
+        c = c + 1;
+    }
+    m[j + 4] = 2;
+    return text.handle(line, at - line);
+}
+
+// The answer of the line `next` gave. 0, or -1 with a refusal: the session answered what it cannot have.
+pub fn took[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, j: int, sess: int, v: float) -> [] int {
+    if m[j + 4] == 1 {
+        if v != 0.0 {
+            return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session did not start again"));
+        }
+        m[cfg + 14] = 0;
+        m[j + 9] = 0;
+        m[j + 4] = 0;
+        return 0;
+    }
+    let k = m[j + 3];
+    let np = mem.size(m, m[j + 1]);
+    // the id this step ran on is now the session's at position k
+    if k < np {
+        m[m[cfg + 13] + k] = mem.get(m, m[j + 1], k);
+    } else {
+        m[m[cfg + 13] + k] = m[m[j + 5] + k - np];
+    }
+    m[cfg + 14] = k + 1;
+    m[j + 3] = k + 1;
+    m[j + 4] = 0;
+    if k < np - 1 {
+        return 0;
+    }
+    if !(v >= 0.0 && v < float_of(m[cfg + 19]) && float_of(truncate(v)) == v) {
+        return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session answered what is no id of the vocabulary"));
+    }
+    var id = truncate(v);
+    if m[j + 14] > 0 {
+        // a request that draws: one uniform number a step that chooses, and the draw from the candidates the step gathered
+        m[j + 15] = qdraw.advance(m[j + 15]);
+        let fl = m[cfg + 23];
+        id = qdraw.pick(m, t, fm, sess, fm[fl + 2], m[j + 14], fm[fl + 3], qdraw.uniform(m[j + 15]));
+        if id < 0 || id >= m[cfg + 19] {
+            return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session's candidates name what is no id of the vocabulary"));
+        }
+    }
+    // an id the tokenizer has no text for ends the answer as an end token does: the vocabulary has more rows than the tokenizer has ids
+    var ended = id >= m[m[cfg + 12] + bpe.f_ids()];
+    var e = 0;
+    while e < mem.size(m, m[cfg + 18]) {
+        if id == mem.get(m, m[cfg + 18], e) {
+            ended = true;
+        }
+        e = e + 1;
+    }
+    if ended {
+        m[j + 8] = 1;
+        return 0;
+    }
+    m[m[j + 5] + m[j + 6]] = id;
+    m[j + 6] = m[j + 6] + 1;
+    if m[j + 6] >= m[j + 7] {
+        m[j + 8] = 2;
+    }
+    return 0;
+}
+
+// The answer's JSON, when `next` has said the job is done.
+pub fn body[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
+    let ids = mem.list(m);
+    var k = 0;
+    while k < m[j + 6] {
+        mem.push(m, ids, m[m[j + 5] + k]);
+        k = k + 1;
+    }
+    let (s, l) = bpe.decode(m, t, m[cfg + 12], ids);
+    // an answer cut by the limit may end inside a character
+    let all = text.handle(s, chat.utf8_prefix(t, s, l));
+    var reasoning = 0 - 1;
+    var content = all;
+    if m[j + 10] == 1 {
+        let (r, c) = qchat.split_answer(t, all);
+        reasoning = r;
+        content = c;
+    }
+    let np = mem.size(m, m[j + 1]);
+    var finish = "stop";
+    if m[j + 8] == 2 {
+        finish = "length";
+    }
+    if m[j] == 1 {
+        var think = text.empty();
+        if reasoning >= 0 {
+            think = text.f1(m, t, ",\"thinking\":\"$\"", chat.escape(m, t, reasoning));
+        }
+        return text.f6(m, t, "{\"model\":\"$\",\"response\":\"$\"$,\"done\":true,\"done_reason\":\"$\",\"prompt_eval_count\":$,\"eval_count\":$}", chat.escape(m, t, m[j + 11]), chat.escape(m, t, content), think, text.lit(m, t, finish), text.num(m, t, np), text.num(m, t, m[j + 6]));
+    }
+    return chat.completion_json(m, t, text.n1(m, t, "chatcmpl-$", m[j + 13]), m[j + 12], m[j + 11], reasoning, content, text.lit(m, t, finish), np, m[j + 6], m[j + 2]);
+}
+
+// ---------------------------------------------------------------------
+// A request, before the model
+// ---------------------------------------------------------------------
+
+// What to do with the request whose head is t[from..he) and whose body is the `blen` bytes after it: `(0, a job)` for the model; `(code, a JSON body)` for an answer at once.
+pub fn open[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, from: int, he: int, blen: int, now: int) -> [] (int, int) {
+    m[cfg + c_serial()] = m[cfg + c_serial()] + 1;
+    var a = from;
+    while a < he && t[a] != byte_of(32) {
+        a = a + 1;
+    }
+    let method = text.handle(from, a - from);
+    var b = a + 1;
+    while b < he && t[b] != byte_of(32) && t[b] != byte_of(13) && t[b] != byte_of(63) {
+        b = b + 1;
+    }
+    var path = text.empty();
+    if a < he {
+        path = text.handle(a + 1, b - a - 1);
+    }
+    let get = text.is(t, method, "GET");
+    let post = text.is(t, method, "POST");
+    if get && text.is(t, path, "/health") {
+        return (200, text.lit(m, t, "{\"status\":\"ok\"}"));
+    }
+    if m[cfg + c_key()] >= 0 {
+        let auth = kserve.header(t, from, he, "authorization");
+        if auth < 0 || !text.eq(t, auth, text.f1(m, t, "Bearer $", m[cfg + c_key()])) {
+            return (401, chat.error_json(m, t, text.lit(m, t, "a key is needed: Authorization: Bearer <key>"), "invalid_api_key"));
+        }
+    }
+    let name = chat.escape(m, t, m[cfg + c_name()]);
+    if text.is(t, path, "/v1/models") {
+        if !get {
+            return (405, chat.error_json(m, t, text.lit(m, t, "GET /v1/models"), "invalid_request_error"));
+        }
+        return (200, text.f2(m, t, "{\"object\":\"list\",\"data\":[{\"id\":\"$\",\"object\":\"model\",\"created\":$,\"owned_by\":\"cancho-gpu\"}]}", name, text.num(m, t, now)));
+    }
+    if text.is(t, path, "/api/tags") {
+        if !get {
+            return (405, chat.error_json(m, t, text.lit(m, t, "GET /api/tags"), "invalid_request_error"));
+        }
+        return (200, text.f2(m, t, "{\"models\":[{\"name\":\"$\",\"model\":\"$\"}]}", name, name));
+    }
+    var route = 0;
+    if text.is(t, path, "/api/generate") {
+        route = 1;
+    } else if text.is(t, path, "/v1/chat/completions") {
+        route = 2;
+    }
+    if route == 0 {
+        return (404, chat.error_json(m, t, text.lit(m, t, "no such route: POST /api/generate, POST /v1/chat/completions, GET /v1/models, GET /api/tags, GET /health"), "invalid_request_error"));
+    }
+    if !post {
+        return (405, chat.error_json(m, t, text.lit(m, t, "this route takes POST"), "invalid_request_error"));
+    }
+    let j = job(m, t, fm, cfg, route, he + 4, blen, now);
+    if j < 0 {
+        // a request the server has no memory for is too large, not wrong
+        var status = 400;
+        if err.count(m) > 0 {
+            let (rule, message) = err.nth(m, err.count(m) - 1);
+            if text.is(t, rule, "qwen4-memory") || text.is(t, rule, "kolibri-memory") {
+                status = 413;
+            }
+        }
+        return (status, chat.error_json(m, t, kserve.last_error(m, t), "invalid_request_error"));
+    }
+    return (0, j);
+}
+
+// The line a program writes for a request it has answered.
+pub fn log_line[&m, &t](m: &!m [int], t: &!t [byte], from: int, he: int, code: int, j: int, ms: int) -> [] int {
+    var e = from;
+    while e < he && t[e] != byte_of(13) && t[e] != byte_of(10) {
+        e = e + 1;
+    }
+    let first = text.handle(from, e - from);
+    if j < 0 {
+        return text.f3(m, t, "$ -> $ in $ ms\n", first, text.num(m, t, code), text.num(m, t, ms));
+    }
+    return text.f6(m, t, "$ -> $: a prompt of $ tokens, $ of them kept, $ new, in $ ms\n", first, text.num(m, t, code), text.num(m, t, mem.size(m, m[j + 1])), text.num(m, t, m[j + 2]), text.num(m, t, m[j + 6]), text.num(m, t, ms));
+}
