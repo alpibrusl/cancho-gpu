@@ -33,7 +33,7 @@ edition 5;
 // m<i>.<name>, the PLE's as ple.<name>, the mixer's hyper-connection as mix.<name> and the head as head.f16. `run` writes a run's tables from its ids: x0.f32 (each id's
 // embedding row, four times), ple.f32 (the n-gram rows the PLE's hash of the last three ids names, decoded: a row a step) and `tables`' three.
 //
-// `layers` also writes what the step that generates reads (GEN=1, docs/qwen4.md section 13): emb.f16 (the embedding matrix), rank.f32 and zmk.f32 (the arg max's). `drive` is
+// `layers` also writes what the step that generates reads (GEN=1, docs/qwen4.md section 13): emb.f16 (the embedding matrix), rank.f32 and zmk.f32 (the arg max's). `tables` also writes ciota.f32 and cslot.f32, the numbers of the vocabulary's chunks of 64 and of the 64 the sampler's gather takes (section 15). `drive` is
 // the host between that step's tokens: it writes a session's requests on its standard output (an id and its n-gram rows a step) and reads the session's answers on its standard
 // input (the id the step chose), from the ids given until `new` ids were answered or one is the end token; the new ids go to the file `out`.
 //
@@ -931,6 +931,23 @@ fn tables[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
     if angles(m, t, fs, store, dir, steps, positions, qd, theta) < 0 {
         return 0 - 1;
     }
+    // what the gather of the sampler's candidates reads (section 15): the chunks' numbers, and the places of the chunks it gathers (64, or all of a smaller vocabulary's).
+    // A config that names no vocabulary is a part of the model's (tests/qwen4_attn.sh's layers), which has no sampler: nothing is written for it.
+    let vocab = qstore.config_int(m, t, fs, store, "vocab_size");
+    if vocab < 0 {
+        let cleared = err.clear(m);
+    } else {
+        if vocab < 64 || vocab % 64 != 0 {
+            return err.fail(m, t, "qwen4-config", text.lit(m, t, "the vocabulary is not a multiple of 64"));
+        }
+        var kc = vocab / 64;
+        if kc > 64 {
+            kc = 64;
+        }
+        if iota(m, t, fs, store, dir, "ciota.f32", vocab / 64) < 0 || iota(m, t, fs, store, dir, "cslot.f32", kc) < 0 {
+            return 0 - 1;
+        }
+    }
     io.write_all(io, text.bytes(t, text.n3(m, t, "$ steps of $ angles, a mask of $ positions\n", steps, qd / 8, positions)));
     return 0;
 }
@@ -1016,6 +1033,20 @@ fn layers[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
     io.write_all(io, text.bytes(t, text.n3(m, t, "$ layers, the PLE before layer $, a head of $ rows; ", nl, p, vocab)));
     io.write_all(io, text.bytes(t, text.n1(m, t, "$ values of the PLE, the mixer, the head and the embedding rounded to f16\n", rounded + x + y + z)));
     return 0;
+}
+
+// `name` of `dir`: 0 .. n - 1 as f32. 0, or -1 with a refusal.
+fn iota[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, name: &static [byte], n: int) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    if 4 * n > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-table", text.n1(m, t, "a table of $ numbers is more than the buffer holds", n));
+    }
+    var i = 0;
+    while i < n {
+        qstore.put32(t, buf + 4 * i, f32.bits32(float_of(i)));
+        i = i + 1;
+    }
+    return put(m, t, fs, text.cat(m, t, dir, text.lit(m, t, name)), true, buf, 4 * n);
 }
 
 // rank.f32 of `dir` (amax_cand.chx's table): `vocab - j` at column `j`, so that the first of equal maxima has the largest rank. 0, or -1 with a refusal.

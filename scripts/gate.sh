@@ -95,6 +95,7 @@ CANCHO="$CANCHO" tests/qwen4_mlp.sh build/cancho-gpu-session
 CANCHO="$CANCHO" tests/qwen4_attn.sh build/cancho-gpu-session
 CANCHO="$CANCHO" tests/qwen4_step.sh build/cancho-gpu-session
 CANCHO="$CANCHO" tests/qwen4_serve.sh
+CANCHO="$CANCHO" tests/qwen4_draw.sh
 tests/kstep.sh build/cancho-gpu-session
 sh tests/model.sh build/cancho-gpu-session
 python3 tests/samp_dev.py build/cancho-gpu-session

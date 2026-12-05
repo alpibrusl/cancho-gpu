@@ -15,7 +15,9 @@
 #     of a session that ran nothing before;
 #  6. the reasoning: with a session that answers a table's ids by position, so that an answer is any text: what is before `</think>` and what is after, in both routes;
 #  7. a session that answers what is no id stops the server, and the body says so; an id the tokenizer has no text for ends the answer;
-#  8. what the server refuses to start on, each with its rule.
+#  8. what the server refuses to start on, each with its rule;
+#  9. the sampler (section 15): the session also answers four chunks of 64 candidates a step, from a table, and awk draws beside the server, id by id: a seed, the
+#     temperature, the k largest with the ties of the k-th, top-p, the file's own settings, both routes; the refusals; what a sampling server does not start on.
 # What the model answers is not here: that is by hand, on the Metal GPU.
 # QSERVE=<binary> tests another build of the server and builds nothing (build/qwen4_gpu and build/httpc are then there already): the mutants, by hand.
 cd "$(dirname "$0")/.."
@@ -64,6 +66,10 @@ const V = 864
 const NS = 256
 const PE = 64
 const SCRIPT = 0
+const CAND = 0
+const KC = 4
+const KB = 4
+text CBF = cbase.txt
 program cur $CHX/copy_rows.chx n=1 d=1
 input cur.x
 program pe $CHX/copy_rows.chx n=1 d=$PE
@@ -82,8 +88,19 @@ table nx.w $X/pos.txt $NS
 program an $CHX/step_add.chx n=1
 link nx.wo -> an.d
 link cn.wo -> an.w
+if CAND
+    # the sampler's candidates of the step, as models/qwen4_step.model gathers them: KC chunks' first ids less one, and their 64 logits each, here rows of two tables
+    program cb $CHX/copy_rows.chx n=1 d=$KB
+    table cb.x $X/$CBF $V by an.wo 0
+    program cc $CHX/copy_rows.chx n=1 d=${KC * 64}
+    table cc.x $X/cand.txt $V by an.wo 0
+end
 steps
 answer an.wo
+if CAND
+    answer cb.y
+    answer cc.y
+end
 EOM
 # the carried sum starts at 3 and not at 0: a restart that puts back nothing, or zeros, then changes every answer
 echo 0 > "$T/x/zero.txt"; echo 1 > "$T/x/one.txt"; echo 3 > "$T/x/base.txt"
@@ -138,6 +155,7 @@ G=/api/generate; O=/v1/chat/completions
 # --- 1. the routes
 start --max-new 7 || exit 1
 ask GET /health; is "GET /health" "$code $(cat "$T/body")" '200 {"status":"ok"}'
+if grep -q "^the arg max of every step: the session file gathers no candidates" "$T/err" && ! grep -q "^sampling" "$T/err"; then echo "ok   a session that answers an id alone: the server says it takes the arg max"; else echo "FAIL the greedy server's line: $(head -3 "$T/err")"; fail=1; fi
 ask GET /v1/models; is "GET /v1/models" "$code $(field id)" "200 qwen4:35b-a3b"
 ask GET /api/tags; is "GET /api/tags" "$code $(field name)" "200 qwen4:35b-a3b"
 ask GET "/health?x=1"; is "a query after the path is not part of it" "$code" 200
@@ -435,4 +453,91 @@ for p in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
   break
 done
 stop
+
+# --- 9. the sampler: a session that also answers candidates, and awk's draw beside the server's
+# The candidates of a step whose arg max is `an`: its chunk of 64 ids and three of chunks 1 to 4 (the letters are in chunk 1). A letter's logit is one of 29 multiples of
+# 0.0625 under 2 (so some are equal, and a k-th now and then has a tie), `an` itself 3, anything else -1000: a drawn id is a letter or `an`, and where `an` is an end token the draw may pass it by.
+DRAW='function lg(id, an) { if (id == an) return 3; if ((id >= 65 && id <= 90) || (id >= 97 && id <= 122)) return ((id * 7 + an) % 29) * 0.0625; return -1000 }
+function chunk(an, r,  c0, c, n) { c0 = int(an / 64); if (r == 0) return c0; n = 0; for (c = 1; c <= 4; c++) if (c != c0 && ++n == r) return c }
+function lcg(x,  xh, xl) { xh = int(x / 65536); xl = x % 65536; return (((1103515245 * xh) % 2147483648) * 65536 + 1103515245 * xl + 12345) % 2147483648 }
+function draw(an, temp, k, p, u,  n, r, j, i, b, t, ids, ys, kept, total, mass, cut, run) {
+  n = 0; for (r = 0; r < 4; r++) for (j = 0; j < 64; j++) { ids[n] = 64 * chunk(an, r) + j; ys[n] = lg(ids[n], an) / temp; n++ }
+  for (i = 0; i < n; i++) { b = i; for (j = i + 1; j < n; j++) if (ys[j] > ys[b] || (ys[j] == ys[b] && ids[j] < ids[b])) b = j
+    t = ys[i]; ys[i] = ys[b]; ys[b] = t; t = ids[i]; ids[i] = ids[b]; ids[b] = t }
+  kept = k; while (kept < n && ys[kept] == ys[k - 1]) kept++
+  total = 0; for (i = 0; i < kept; i++) total += exp(ys[i] - ys[0])
+  cut = 0; mass = 0; while (cut < kept && mass < p * total) { mass += exp(ys[cut] - ys[0]); cut++ }
+  run = 0; for (i = 0; i < cut; i++) { run += exp(ys[i] - ys[0]); if (run > u * mass) return ids[i] }
+  return ids[cut - 1]
+}'
+awk "$DRAW"' BEGIN { for (a = 0; a < 864; a++) for (r = 0; r < 4; r++) print 64 * chunk(a, r) - 1 }' > "$T/x/cbase.txt"
+awk "$DRAW"' BEGIN { for (a = 0; a < 864; a++) for (r = 0; r < 4; r++) for (j = 0; j < 64; j++) print lg(64 * chunk(a, r) + j, a) }' > "$T/x/cand.txt"
+# awk's answer to a prompt's ids (a file) with at most $2 new ids, temperature $3, the $4 largest, top-p $5 and seed $6: a line `letters count reason`
+simd() { awk "$NEXT $DRAW"' { q[n++] = $1 } END { id = q[n - 1]; s = n - 1; why = "length"; out = ""; c = 0; x = seed % 2147483648; while (c < max) { an = nx(id) + s % 2; x = lcg(x); a = draw(an, temp, k, p, int(x / 128) / 16777216); if (a == 410 || a == 411) { why = "stop"; break } out = out sprintf("%c", a); c++; id = a; s++ } print out, c, why }' max="$2" temp="$3" k="$4" p="$5" seed="$6" "$1"; }
+printf '{"eos_token_id":[%s,%s],"temperature":0.5,"top_k":3,"top_p":0.9}' $END1 $END2 > "$T/blobs/sha256-e7"; store c0 e7 e1 > "$T/m9"
+printf 'the quick' > "$T/p.txt"; ids_of "$T/p.txt" > "$T/p_ids.txt"
+gen() { body "{\"prompt\":\"the quick\",\"raw\":true,\"options\":{\"num_predict\":12$1}}"; ask POST $G "$T/b.json"; }
+drawn() { # name, the options after num_predict, then awk's temperature, k, top-p and seed
+  gen "$2"; set -- "$1" $(simd "$T/p_ids.txt" 12 "$3" "$4" "$5" "$6")
+  is "$1" "$code $(text_of response) $(field eval_count) $(field done_reason)" "200 $2 $3 $4"
+}
+start --max-new 12 CAND=1 || exit 1
+if grep -q "^sampling: 4 chunks of 64 logits gathered a step; a request's top_k is 1 to that, and the file's own is 4" "$T/err"; then echo "ok   a session with candidates: the server says it samples, and with what"; else echo "FAIL the sampling server's line: $(head -3 "$T/err")"; fail=1; fi
+set -- $(sim "$T/p_ids.txt" 12); greedy=$1
+gen ',"temperature":0,"seed":5'; is "temperature 0 is the arg max, whatever the seed" "$(text_of response)" "$greedy"
+gen ',"top_k":1,"seed":5'; is "the one largest is the arg max" "$(text_of response)" "$greedy"
+drawn "a seeded request is awk's draw, id by id (the file gives a temperature of 1 and no k: the 4 chunks', no top-p)" ',"seed":1000003' 1 4 1 1000003
+first=$(text_of response)
+[ "$first" != "$greedy" ] && [ -n "$first" ] || { echo "FAIL the seeded answer is the arg max's: the test draws nothing"; fail=1; }
+gen ',"seed":1000003'; is "the same seed, the same answer" "$(text_of response)" "$first"
+drawn "another seed" ',"seed":424242' 1 4 1 424242
+[ "$(text_of response)" != "$first" ] || { echo "FAIL two seeds, one answer: the test tells no seeds apart"; fail=1; }
+drawn "a seed past 2^31 is taken modulo it" ',"seed":2148483651' 1 4 1 1000003
+drawn "a low temperature" ',"seed":99,"temperature":0.25' 0.25 4 1 99
+drawn "a high temperature" ',"seed":99,"temperature":2.5' 2.5 4 1 99
+drawn "the 2 largest, and those equal to the second" ',"seed":31337,"top_k":2,"temperature":4' 4 2 1 31337
+drawn "the 3 largest" ',"seed":31337,"top_k":3,"temperature":4' 4 3 1 31337
+two=$(text_of response)
+drawn "the 4 largest" ',"seed":31337,"top_k":4,"temperature":4' 4 4 1 31337
+[ "$(text_of response)" != "$two" ] || { echo "FAIL 3 and 4 largest, one answer: the test tells no k apart"; fail=1; }
+drawn "top-p 0.5" ',"seed":5550123,"top_p":0.5,"temperature":2' 2 4 0.5 5550123
+half=$(text_of response)
+drawn "top-p 0.9" ',"seed":5550123,"top_p":0.9,"temperature":2' 2 4 0.9 5550123
+[ "$(text_of response)" != "$half" ] || { echo "FAIL top-p 0.5 and 0.9, one answer: the test tells no top-p apart"; fail=1; }
+drawn "all three" ',"seed":271828,"top_p":0.8,"top_k":3,"temperature":1.5' 1.5 3 0.8 271828
+gen ''; a=$code; gen ''; is "no seed: answered, each time" "$a $code" "200 200"
+ids_of golden/qwen4_chat/hello_off.txt > "$T/c_ids.txt"
+body '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":12,"seed":161803,"temperature":2,"top_k":3,"top_p":0.9}'; ask POST $O "$T/b.json"; set -- $(simd "$T/c_ids.txt" 12 2 3 0.9 161803)
+is "the chat route takes them at the top of the request" "$code $(text_of content) $(field completion_tokens)" "200 $1 $2"
+body '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":12,"seed":161803,"options":{"temperature":0}}'; ask POST $O "$T/b.json"; set -- $(simd "$T/c_ids.txt" 12 1 4 1 161803)
+is "and not in options" "$code $(text_of content)" "200 $1"
+body '{"prompt":"the quick","raw":true,"temperature":0,"options":{"num_predict":12,"seed":1000003}}'; ask POST $G "$T/b.json"; is "/api/generate takes them in options, and not at the top" "$(text_of response)" "$first"
+refuse "a negative temperature" $G '{"prompt":"a","options":{"temperature":-0.5}}' "temperature. must be 0 to 1000"
+refuse "a temperature that is a word" $G '{"prompt":"a","options":{"temperature":"hot"}}' "temperature. must be a number"
+refuse "top_p 0" $G '{"prompt":"a","options":{"top_p":0}}' "top_p. must be over 0"
+refuse "top_p over 1" $O '{"messages":['"$U"'],"top_p":1.5}' "top_p. must be over 0"
+refuse "top_k 0" $G '{"prompt":"a","options":{"top_k":0}}' "top_k. must be 1 to 4"
+refuse "top_k over the chunks gathered" $O '{"messages":['"$U"'],"top_k":5}' "top_k. must be 1 to 4"
+refuse "top_k that is a fraction" $G '{"prompt":"a","options":{"top_k":2.5}}' "must be a whole number"
+refuse "a seed that is a word" $G '{"prompt":"a","options":{"seed":"x"}}' "must be a whole number"
+# the file's own settings
+MAN="$T/m9"; start --max-new 12 CAND=1 || exit 1; MAN="$T/m"
+if grep -q "the file's own is 3" "$T/err"; then echo "ok   the file's own k is said"; else echo "FAIL the file's k: $(head -3 "$T/err")"; fail=1; fi
+drawn "what a request does not give is the file's (temperature 0.5, the 3 largest, top-p 0.9)" ',"seed":141421' 0.5 3 0.9 141421
+own=$(text_of response)
+drawn "and what it gives is its own" ',"seed":141421,"temperature":3,"top_p":1' 3 3 1 141421
+drawn "and its own top_p alone" ',"seed":141421,"temperature":3,"top_p":0.3' 3 3 0.3 141421
+tight=$(text_of response)
+drawn "which the next request does not have: the file's again" ',"seed":141421' 0.5 3 0.9 141421
+[ "$(text_of response)" = "$own" ] || { echo "FAIL the file's settings twice, two answers"; fail=1; }
+drawn "nor its top_p: the file's, at the last request's temperature" ',"seed":141421,"temperature":3' 3 3 0.9 141421
+[ "$(text_of response)" != "$tight" ] || { echo "FAIL top-p 0.3 and 0.9 at temperature 3, one answer: the test tells no top-p apart"; fail=1; }
+stop
+SDEFS="$DEFS CAND=1"
+awk 'BEGIN { for (a = 0; a < 864; a++) { print 63; print 127 } }' > "$T/x/cbase2.txt"
+printf '{"eos_token_id":410,"top_k":5}' > "$T/blobs/sha256-e8"; store c0 e8 e1 > "$T/m10"; nostart "a file's top_k over the chunks gathered" "error\[qwen4-config\]" 1 "a sampler this server has none of" "$T" "$T/m10" "$T/toy.model" --port $port $SDEFS
+printf '{"eos_token_id":410,"temperature":"warm"}' > "$T/blobs/sha256-e9"; store c0 e9 e1 > "$T/m11"; nostart "a file's temperature that is a word" "error\[qwen4-config\]" 1 "temperature. of the model's generation_config.json is not a number" "$T" "$T/m11" "$T/toy.model" --port $port $SDEFS
+printf '{"eos_token_id":410,"temperature":true}' > "$T/blobs/sha256-eb"; store c0 eb e1 > "$T/m13"; nostart "a file's temperature that is true" "error\[qwen4-config\]" 1 "temperature. of the model's generation_config.json is not a number" "$T" "$T/m13" "$T/toy.model" --port $port $SDEFS
+printf '{"eos_token_id":410,"top_p":0}' > "$T/blobs/sha256-ea"; store c0 ea e1 > "$T/m12"; nostart "a file's top_p of 0" "error\[qwen4-config\]" 1 "a sampler this server has none of" "$T" "$T/m12" "$T/toy.model" --port $port $SDEFS
+nostart "candidates that are not 64 for each chunk's base" "error\[qwen4-session\]" 1 "second and third answers" "$T" "$T/m" "$T/toy.model" --port $port $SDEFS KB=2 CBF=cbase2.txt
 if [ $fail -eq 0 ]; then echo "qwen4_serve: ok"; else echo "qwen4_serve: FAILED"; exit 1; fi

@@ -348,24 +348,61 @@ pub fn blob_path[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: &static 
     return text.f2(m, t, "$/blobs/sha256-$", m[store], text.sub(digest, 7, text.size(digest)));
 }
 
-// The ids that end an answer: `eos_token_id` of the store's `generation_config.json`, a whole number or a list of 1 to 8 of them, each under `vocab`. A list, or -1 with a
-// refusal.
-pub fn ends[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, vocab: int) -> [fs_read(""), file_read] int {
+// The model's generation_config.json read and parsed: where its bytes are, how many, its tape and the tape's words; `(-1, 0, 0, 0)` with a refusal.
+fn gen_config[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int) -> [fs_read(""), file_read] (int, int, int, int) {
     let path = blob_path(m, t, store, "generation_config.json");
     if path < 0 {
-        return 0 - 1;
+        return (0 - 1, 0, 0, 0);
     }
     let (hs, n, size) = fileio.prefix(m, t, fs, text.bytes(t, path), 1048576);
     if hs < 0 || size > n {
-        return err.fail(m, t, "qwen4-read", text.f1(m, t, "cannot read the model's generation_config.json, $ (1 MiB at most)", path));
+        let e = err.fail(m, t, "qwen4-read", text.f1(m, t, "cannot read the model's generation_config.json, $ (1 MiB at most)", path));
+        return (0 - 1, 0, 0, 0);
     }
     let words_ = json.tape_len(t[hs..hs + n]);
     if words_ > mem.room(m) - 1000000 {
-        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json has more values than this program takes"));
+        let e = err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json has more values than this program takes"));
+        return (0 - 1, 0, 0, 0);
     }
     let tape = mem.grab(m, words_);
     if json.parse(t[hs..hs + n], m[tape..tape + words_]) < 0 || !json.is_object(m[tape..tape + words_], 0) {
-        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json is not a JSON object"));
+        let e = err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json is not a JSON object"));
+        return (0 - 1, 0, 0, 0);
+    }
+    return (hs, n, tape, words_);
+}
+
+// The number `key` of the model's generation_config.json: `(1, it)`, `(0, 0.0)` when the file does not give it, `(-1, 0.0)` with a refusal when it is no number.
+pub fn gen_number[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, key: &static [byte]) -> [fs_read(""), file_read] (int, float) {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let (hs, n, tape, words_) = gen_config(m, t, fs, store);
+    if hs < 0 {
+        return (0 - 1, 0.0);
+    }
+    let v = json.get(t[hs..hs + n], m[tape..tape + words_], 0, key);
+    var out = (0, 0.0);
+    if v >= 0 && !json.is_null(m[tape..tape + words_], v) {
+        if json.is_number(m[tape..tape + words_], v) {
+            out = (1, json.to_float(t[hs..hs + n], m[tape..tape + words_], v));
+        } else {
+            let e = err.fail(m, t, "qwen4-config", text.f1(m, t, "`$` of the model's generation_config.json is not a number", text.lit(m, t, key)));
+            out = (0 - 1, 0.0);
+        }
+    }
+    if out.0 >= 0 {
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
+    }
+    return out;
+}
+
+// The ids that end an answer: `eos_token_id` of the store's `generation_config.json`, a whole number or a list of 1 to 8 of them, each under `vocab`. A list, or -1 with a
+// refusal.
+pub fn ends[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, vocab: int) -> [fs_read(""), file_read] int {
+    let (hs, n, tape, words_) = gen_config(m, t, fs, store);
+    if hs < 0 {
+        return 0 - 1;
     }
     let v = json.get(t[hs..hs + n], m[tape..tape + words_], 0, "eos_token_id");
     let out = mem.list(m);
