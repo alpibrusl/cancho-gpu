@@ -786,6 +786,10 @@ tests/chx/dq_i8.chx n=8 k=64 bn=4 --run
 tests/chx/matvec_mx8_rows.chx n=1024 k=2048
 tests/chx/matvec_mx8_rows.chx n=16 k=64 --run
 tests/chx/matvec_mx8_rows.chx n=8 k=32 --run
+# P4a (docs/qwen4.md section 17): matmul_mx8_pass, a pass's rows with MXFP8 weights, 4 a threadgroup as measured; the byte codes' form for several rows (a code decoded once for them).
+tests/chx/matmul_mx8_pass.chx m=16 n=1024 k=2048 bm=4
+tests/chx/matmul_mx8_pass.chx m=4 n=32 k=64 bm=2 --run
+tests/chx/matmul_mx8_pass.chx m=4 n=16 k=64 bm=4 --run
 # S11 (docs/kolibri.md section 26): `pick`, an index a kernel reads from a parameter. pick_block: two blocks of a table by two numbers. The expert kernels above pick their
 # experts so (ne experts resident).
 tests/chx/pick_block.chx ne=384 n=512 k=64

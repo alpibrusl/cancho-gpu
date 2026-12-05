@@ -425,6 +425,17 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 * **In the gate**: `tests/qwen4_step.sh` with `PB=4` on the toy model: 5 tokens as steps, and the same through every split into passes and steps; the streams after the last layer and the logits of every step after a pass against the steps', and the ids. Mutants of the kernels (a pass's row read from row 0, a recurrence out of order) and of the model file. Each new kernel with cases, goldens and the emulators.
 * **By hand, on the Metal GPU**: the lighthouse prompt through passes and through steps, the next 64 ids greedy; a prompt's token's time at 2,000 positions.
 
+### 17.2a `matmul_mx8_pass` measured **[2026-12-05, M4 Max; eight products of 8,192 x 2,048 in one request, the command buffer's clock, the fastest tenth of 400]**
+
+| | eight products | a token |
+|---|---|---|
+| one row each (`matvec_mx8_rows`) | 0.303 ms | 0.303 ms |
+| 16 rows, `bm` 1, 2, 4, 8, 16 rows a threadgroup | 2.59, 1.96, **1.75**, 3.21, 6.36 ms | 0.162, 0.123, **0.109**, 0.201, 0.397 ms |
+
+* **The first form decoded a weight again for each row**: the byte codes had no form for several rows (`docs/kolibri.md` section 25 needed none), and the lazy expression, scales and all, ran once a row and a weight. The several-row form of `src/matmul.cho` now takes byte codes as it takes Q4_0's: a code decoded once for the rows (`code_of`), its group's scale, with MXFP8's 256, once a group. Before it, 16 rows at `bm` 8 took 3.26 ms; the form changed that little at 8 rows and made 4 rows the best.
+* **2.8 times cheaper a token, where 17.1 reckoned 8.** Kolibri's Q4_0 pass took 8 rows at twice a row's cost; this one takes 4 rows at about 1.4 times and 8 at 2.6. A row of x is read a float at a time at every code, which Q4_0's form also does; with that, 17.1's shared products are about 3 ms a token, not 1, and a pass's token about 8 ms (about 125 tokens a second). Loading x four floats at a time and the codes four bytes at a time is the next thing to try in this form.
+* Correct on this GPU with every E4M3 code against the interpreter (3.8e-6 of the peak, `cancho-gpu-metal-device run --in`), and on both emulators (`tests/given_emu.sh` section 5).
+
 ### 17.3 Slices
 
 * **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.
