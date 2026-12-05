@@ -1,0 +1,48 @@
+// conv_step.chx with its four taps three steps apart: the convolution of Qwen4's PLE (docs/qwen4.md section 12), for one token. cs holds the nine previous inputs (rows 0 to 8,
+// oldest first) and is rewritten as the last nine including this one; the taps read rows 0, 3 and 6 and this input; cw holds the four taps a channel, tap-major. Then silu.
+algo conv_step_d3(c)
+  in  x:  f32[1, c]
+  in  cs: f32[9, c]
+  in  cw: f32[4, c]
+  out y:  f32[1, c]
+  out ns: f32[9, c]
+  tile bc
+{
+  grid i over c / bc
+  let r0 = load cs[0, i * bc ; 1, bc]
+  let r1 = load cs[1, i * bc ; 1, bc]
+  let r2 = load cs[2, i * bc ; 1, bc]
+  let r3 = load cs[3, i * bc ; 1, bc]
+  let r4 = load cs[4, i * bc ; 1, bc]
+  let r5 = load cs[5, i * bc ; 1, bc]
+  let r6 = load cs[6, i * bc ; 1, bc]
+  let r7 = load cs[7, i * bc ; 1, bc]
+  let r8 = load cs[8, i * bc ; 1, bc]
+  let xt = load x[0, i * bc ; 1, bc]
+  let w0 = load cw[0, i * bc ; 1, bc]
+  let w1 = load cw[1, i * bc ; 1, bc]
+  let w2 = load cw[2, i * bc ; 1, bc]
+  let w3 = load cw[3, i * bc ; 1, bc]
+  let a  = r0 * w0
+  let b  = &r3 * w1
+  let d  = &r6 * w2
+  let e  = &xt * w3
+  let ab = a + b
+  let de = d + e
+  let t  = ab + de
+  let sg = sigmoid &t
+  store t * sg -> y[0, i * bc]
+  store r1 -> ns[0, i * bc]
+  store r2 -> ns[1, i * bc]
+  store r3 -> ns[2, i * bc]
+  store r4 -> ns[3, i * bc]
+  store r5 -> ns[4, i * bc]
+  store r6 -> ns[5, i * bc]
+  store r7 -> ns[6, i * bc]
+  store r8 -> ns[7, i * bc]
+  store xt -> ns[8, i * bc]
+}
+
+schedule conv_step_d3 for apple-m-series { threads 256 bc 256 }
+schedule conv_step_d3 for nvidia-ada     { threads 256 bc 256 }
+schedule conv_step_d3 for amd-cdna3      { threads 256 bc 256 }
