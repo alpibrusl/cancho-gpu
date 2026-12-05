@@ -920,6 +920,13 @@ tests/chx/attention_scores_pbs.chx r=3 nkv=2 g=2 t=8 ts=4 d=64 scale=0.125 --run
 tests/chx/attention_pvl_pb.chx r=3 nkv=2 g=2 t=16 cs=4 dw=16 d=64 --run
 tests/chx/matvec_few_f16_b.chx r=3 n=4 k=256 --run
 tests/chx/matvec_few_f16_b.chx r=3 n=1 k=64 --run
+# the recurrences over a pass's tokens (docs/qwen4.md section 17.2b), written by scripts/gen-qwen4-kernels.sh: the model's sizes at 16 tokens, and small runs at the toy's 4
+tests/chx/conv_step_r16.chx c=8192
+tests/chx/conv_step_d3_r16.chx c=8192
+tests/chx/delta_step1_r16.chx nk=32
+tests/chx/conv_step_r4.chx c=512 --run
+tests/chx/conv_step_d3_r4.chx c=512 --run
+tests/chx/delta_step1_r4.chx nk=2 --run
 # Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
 tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8

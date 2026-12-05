@@ -444,6 +444,8 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 
 **The kernels**: one launch a layer for each of the three, over the pass's `PB` tokens in order, written for `PB` = 4 (the toy's) and 16 by `scripts/gen-qwen4-kernels.sh`: a token's output rows are the step's kernel's for that token, the state after the last token written once. The recurrence is the step's arithmetic in the step's order, so on the CPU session a pass's state is the steps' to the bit; on the GPU too, as the step's kernel's sums are per token.
 
+**Built** `[2026-12-05]`: `share` in both sessions (`docs/resident.md` section 35.1) and `conv_step_rR`, `conv_step_d3_rR`, `delta_step1_rR` for R = 4 and 16. `tests/qwen4_rec.sh` (in the gate): 8 tokens through steps, through two passes, a pass then steps and steps then a pass, each kernel's every answer the same text as the steps' **on the CPU session and, by hand, on the Metal session**; four mutants of the generated kernels (a token's key read from the token before, the state written from the token before the last, a window one row early, a tap a row early) are killed. The model sizes' forms are cases with goldens, the R = 4 forms run on both emulators.
+
 ### 17.3 Slices
 
 * **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.

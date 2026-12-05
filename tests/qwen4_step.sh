@@ -136,7 +136,7 @@ gmutant() { # name, a kernel's file or `model`, the text, what replaces it
 # the experts picked in the kernels (section 16, P1): the files are the generator's, and four mutants of them
 mkdir "$T/gen"; sh scripts/gen-qwen4-kernels.sh "$T/gen"; genbad=""
 for f in "$T"/gen/*.chx; do cmp -s "$f" "tests/chx/$(basename "$f")" || genbad="$genbad $(basename "$f")"; done
-if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 4 ]; then echo "ok   the 4 kernels of scripts/gen-qwen4-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-qwen4-kernels.sh writes:$genbad"; fail=1; fi
+if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 10 ]; then echo "ok   the 10 kernels of scripts/gen-qwen4-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-qwen4-kernels.sh writes:$genbad"; fail=1; fi
 gmutant "every expert's gate and up from slot 0's choice" expert8_gu_fp4.chx 'from sel\[3\]' 'from sel[0]'
 gmutant "an expert's up rows where its gate rows are" expert8_gu_fp4.chx 'let d2 = load q\[p2 \* 2 \* n + n + i' 'let d2 = load q[p2 * 2 * n + 0 + i'
 gmutant "an expert's down product from slot 0's choice" expert8_down_fp4.chx 'pick p5 under ne from sel\[5\]' 'pick p5 under ne from sel[0]'
