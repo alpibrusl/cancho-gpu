@@ -829,3 +829,31 @@ tests/chx/matvec_few_f16.chx n=1 k=64 --run
 tests/chx/moe_soft.chx n=128 k=8 --run
 tests/chx/swiglu_halves.chx n=32 --run
 tests/chx/axpy_gate.chx n=64 bn=16 --run
+# Q3 (docs/qwen4.md section 11): the attention half of a Qwen4-35B-A3B layer of each kind. qkv_split2: a gated-delta layer's queries, keys and values from its convolution, a key head to two value heads;
+# gated_norm_sig: its norm under a sigmoid gate; attention_scores_ps: the scores of a full-attention layer over a roll, the scale a parameter (its heads are 256 wide); and the kernels the layers share
+# with other models at this model's shapes. Held as a layer of each kind over six steps to awk's double arithmetic by tests/qwen4_attn.sh, with mutants.
+tests/chx/qkv_split2.chx nk=16
+tests/chx/gated_norm_sig.chx h=32 n=128 eps=0.000001
+tests/chx/attention_scores_ps.chx nkv=2 g=8 t=2112 ts=64 d=256 scale=0.0625
+tests/chx/attention_scores_ps.chx nkv=2 g=8 t=64 ts=64 d=256 scale=0.0625
+tests/chx/attention_stats.chx nkv=2 g=8 t=2112 cs=64
+tests/chx/attention_pvl_p.chx nkv=2 g=8 t=2112 cs=64 dw=16 d=256
+tests/chx/attention_stats.chx nkv=2 g=8 t=64 cs=64
+tests/chx/attention_pvl_p.chx nkv=2 g=8 t=64 cs=64 dw=16 d=256
+tests/chx/matvec_rows_f16.chx n=8192 k=2048
+tests/chx/matvec_rows_f16.chx n=4096 k=2048
+tests/chx/matvec_rows_f16.chx n=2048 k=4096
+tests/chx/matvec_rows.chx n=32 k=2048
+tests/chx/matvec_rows.chx n=8192 k=2048
+tests/chx/matvec_rows.chx n=512 k=2048
+tests/chx/conv_step.chx c=8192
+tests/chx/gates.chx h=32
+tests/chx/delta_step1.chx nk=32
+tests/chx/qnorm.chx r=16 n=256 eps=0.000001
+tests/chx/rope.chx r=16 h=32 p=192
+tests/chx/rope.chx r=2 h=32 p=192
+tests/chx/rmsnorm_rows.chx r=2 n=256 eps=0.000001
+tests/chx/attn_gate_q.chx r=16 n=256
+tests/chx/qkv_split2.chx nk=2 --run
+tests/chx/gated_norm_sig.chx h=4 n=128 eps=0.000001 --run
+tests/chx/attention_scores_ps.chx nkv=2 g=2 t=8 ts=4 d=64 scale=0.125 --run

@@ -1,0 +1,30 @@
+// What a Qwen4 gated-delta layer reads from its convolution's output (docs/qwen4.md section 11): c is nk query heads of 128, nk key heads and 2 nk value heads, and a key head is
+// shared by two value heads, so head h of 2 nk reads query and key h / 2. The queries and keys are written twice, a row a value head, normalised as qk_l2norm.chx does (each times
+// rsqrt(sum of squares + 1e-6), the queries then scaled by 128^-1/2); the values are passed through. So the delta rule after it is delta_step1.chx's, one value head a key row.
+algo qkv_split2(nk)
+  in  c:  f32[4 * nk, 128]
+  out qn: f32[2 * nk, 128]
+  out kn: f32[2 * nk, 128]
+  out v:  f32[2 * nk, 128]
+{
+  grid i over nk, j over 2
+  let q  = load c[i, 0 ; 1, 128]
+  let qq = &q * &q
+  let qs = rowsum qq
+  let qe = qs + 0.000001
+  let qr = rsqrt qe
+  let qx = q * qr
+  store qx * 0.08838834764831845 -> qn[2 * i + j, 0]
+  let k  = load c[nk + i, 0 ; 1, 128]
+  let kk = &k * &k
+  let ks = rowsum kk
+  let ke = ks + 0.000001
+  let kr = rsqrt ke
+  store k * kr -> kn[2 * i + j, 0]
+  let vt = load c[2 * nk + 2 * i + j, 0 ; 1, 128]
+  store vt -> v[2 * i + j, 0]
+}
+
+schedule qkv_split2 for apple-m-series { threads 128 }
+schedule qkv_split2 for nvidia-ada     { threads 128 }
+schedule qkv_split2 for amd-cdna3      { threads 128 }

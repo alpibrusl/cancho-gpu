@@ -7,6 +7,8 @@ edition 5;
 //     qwen4_gpu expert <store> <manifest> <name> <index> <out>
 //     qwen4_gpu scan   <store> <manifest>
 //     qwen4_gpu mlp    <store> <manifest> <layer> <dir>
+//     qwen4_gpu attn   <store> <manifest> <layer> <dir>
+//     qwen4_gpu tables <store> <manifest> <steps> <positions> <dir>
 //
 // `store` is the directory that holds `blobs/`; `manifest` the manifest's file. `tensor` writes one tensor to `out`: an MXFP8 one (U32 words of four E4M3 bytes, a U8 scale to
 // every 32 values along a row, value `e4m3(code) * 2^(scale - 127)`) as f16, a row after another, each value exactly, but for one under f16's smallest step, which is written as the nearest f16 and counted (13 of the model's 2,088,239,104; docs/qwen4.md section 9);
@@ -20,7 +22,12 @@ edition 5;
 // its gate's row, BF16 in the file, as f16 (sh.gate1.f16); the experts' two tensors whole as codes, scales and a scale a row (ex.gu, ex.down: .q4, .s, .g); and three tables the
 // step reads (ar.f32, sl.f32, zero_d.f32). The sizes are the model's config.json's; ones the step does not take are a refusal.
 //
-// Exit 0; 1 with every refusal as `error[<rule>]: <message>` (qwen4-store, qwen4-read, qwen4-tensor, qwen4-code, qwen4-f16, qwen4-config, qwen4-write, or the safetensors reader's own `st-`
+// `attn` writes the files of the attention half of a layer (models/qwen4_attn.model, docs/qwen4.md section 11), which lists them: a gated-delta layer's (la.*: its MXFP8 matrices as
+// f16, its BF16 ones as f32, the convolution turned to a row a tap, exp(A_log), and the zeros its carried states start from) when the manifest has the layer's `linear_attn`
+// tensors, else a full-attention layer's (fa.*: the three BF16 projections as f32, the two norms' weights with their 1 added, o_proj as f16); and the layer's attention
+// hyper-connection (hc.*) with either. `tables` writes a run's cos.f32, sin.f32 and mask.f32 into `dir`: the angles of `steps` positions and the mask of a cache of `positions`.
+//
+// Exit 0; 1 with every refusal as `error[<rule>]: <message>` (qwen4-store, qwen4-read, qwen4-tensor, qwen4-code, qwen4-f16, qwen4-config, qwen4-table, qwen4-write, or the safetensors reader's own `st-`
 // rules: a byte range that is not its shape's, a blob shorter or longer than its header says); 2 for a usage mistake (`error[qwen4-usage]`). No file reaches a trap: a length is
 // checked against the bytes read before it is used, and a short read is a refusal.
 //
@@ -424,7 +431,8 @@ fn fp8_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, b
     return rounded;
 }
 
-// A BF16 tensor to `path`: as f32 (`op` 0), as f32 with 1 added (1: a norm's weights, which the file keeps as what they differ from 1 by), or as f16 (2). How many values
+// A BF16 tensor to `path`: as f32 (`op` 0), as f32 with 1 added (1: a norm's weights, which the file keeps as what they differ from 1 by), as f16 (2), or as the f32 nearest
+// its exponential (3: a gated-delta layer's A_log). How many values
 // are not exactly the f16 written (0 for `op` 0 and 1), or -1 with a refusal.
 fn bf16_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int, op: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
     let total = m[r + 4] - m[r + 3];
@@ -461,6 +469,8 @@ fn bf16_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, 
                 t[out + 2 * i + 1] = byte_of(h >> 8 & 255);
             } else if op == 1 {
                 put32(t, out + 4 * i, f32.bits32(f32.add(f32.from_bits32(b << 16), 1.0)));
+            } else if op == 3 {
+                put32(t, out + 4 * i, f32.bits32(f32.round(math.exp(f32.from_bits32(b << 16)))));
             } else {
                 put32(t, out + 4 * i, b << 16);
             }
@@ -691,6 +701,14 @@ fn scan[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs("
 
 // A whole number of the model's `config.json` (a layer of the manifest), under `text_config`: the number, or -1 with a refusal.
 fn config_int[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, key: &static [byte]) -> [fs_read(""), file_read] int {
+    return config_num(m, t, fs, store, "", key, 1000000);
+}
+
+// `key` of the object `parent` of the config's `text_config` (of `text_config` itself when `parent` is empty), a whole number from 0 to `max`, or -1 with a refusal. What it allocates is given back (a
+// command asks for a dozen of them, and each reads the file).
+fn config_num[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, parent: &static [byte], key: &static [byte], max: int) -> [fs_read(""), file_read] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
     let at = layer_of(m, t, store, text.lit(m, t, "config.json"));
     if at < 0 {
         return 0 - 1;
@@ -713,13 +731,25 @@ fn config_int[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int
     if tc < 0 || !json.is_object(m[tape..tape + words_], tc) {
         return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's config.json has no `text_config`"));
     }
-    let v = json.get(t[hs..hs + n], m[tape..tape + words_], tc, key);
+    var node = tc;
+    if len(parent) > 0 {
+        node = json.get(t[hs..hs + n], m[tape..tape + words_], tc, parent);
+        if node < 0 || !json.is_object(m[tape..tape + words_], node) {
+            return err.fail(m, t, "qwen4-config", text.f1(m, t, "the model's config.json has no object `$`", text.lit(m, t, parent)));
+        }
+    }
+    let v = json.get(t[hs..hs + n], m[tape..tape + words_], node, key);
     if v < 0 || !json.is_int(m[tape..tape + words_], v) || !json.fits_int(t[hs..hs + n], m[tape..tape + words_], v) {
         return err.fail(m, t, "qwen4-config", text.f1(m, t, "the model's config.json has no whole number `$`", text.lit(m, t, key)));
     }
     let x = json.to_int(t[hs..hs + n], m[tape..tape + words_], v);
-    if x < 0 || x > 1000000 {
+    if x < 0 || x > max {
         return err.fail(m, t, "qwen4-config", text.f1(m, t, "`$` of the model's config.json is not a count", text.lit(m, t, key)));
+    }
+    // not after a refusal: giving back forgets the refusals recorded so far, and a key read after a missing one would lose its message
+    if !err.failed(m) {
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
     }
     return x;
 }
@@ -936,6 +966,270 @@ fn mlp[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""
     return 0;
 }
 
+// Whether the manifest has a layer named `name` (no refusal).
+fn has_layer[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: int) -> [] bool {
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.eq(t, mem.get(m, m[store + 1], i), name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// A gated-delta layer's convolution, BF16 `[channels, 1, 4]`, to `dir`/la.conv.f32 as f32, turned: four rows of `c`, row j the tap j of every channel (what conv_step.chx
+// reads). 0, or -1 with a refusal. What it allocates is given back.
+fn conv[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, dir: int, c: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let n = lookup(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "linear_attn.conv1d.weight")));
+    if n < 0 {
+        return 0 - 1;
+    }
+    let r = m[n + 3];
+    if m[n + 4] != k_bf16() || dims(m, r) != 3 || dim(m, r, 0) != c || dim(m, r, 1) != 1 || dim(m, r, 2) != 4 || 8 * c > in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "`$` is not a BF16 convolution of $ channels of 4 taps", m[n + 2], text.num(m, t, c)));
+    }
+    let raw = m[store + 4];
+    let out = raw + 2 * in_cap();
+    if fetch(m, t, fs, m[n + 1], m[r + 3], raw, 8 * c, m[n + 2]) < 0 {
+        return 0 - 1;
+    }
+    var ch = 0;
+    while ch < c {
+        var j = 0;
+        while j < 4 {
+            let b = int_of(t[raw + 8 * ch + 2 * j]) | int_of(t[raw + 8 * ch + 2 * j + 1]) << 8;
+            put32(t, out + 4 * (j * c + ch), b << 16);
+            j = j + 1;
+        }
+        ch = ch + 1;
+    }
+    if put(m, t, fs, text.f1(m, t, "$/la.conv.f32", dir), true, out, 16 * c) < 0 {
+        return 0 - 1;
+    }
+    mem.release_to(m, mark);
+    m[mem.text_slot()] = tmark;
+    return 0;
+}
+
+// `n` zero f32 to `dir`/`file`, a chunk at a time: 0, or -1 with a refusal.
+fn zeros[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, dir: int, file: &static [byte], n: int) -> [fs_write(""), file_write] int {
+    let buf = m[store + 4];
+    var i = 0;
+    while i < in_cap() {
+        t[buf + i] = byte_of(0);
+        i = i + 1;
+    }
+    let path = text.f2(m, t, "$/$", dir, text.lit(m, t, file));
+    var done = 0;
+    var first = true;
+    while done < 4 * n || first {
+        var k = 4 * n - done;
+        if k > in_cap() {
+            k = in_cap();
+        }
+        if put(m, t, fs, path, first, buf, k) < 0 {
+            return 0 - 1;
+        }
+        first = false;
+        done = done + k;
+    }
+    return 0;
+}
+
+// The four tensors of a layer's attention hyper-connection to `dir`: hc.norm.f32, hc.down.f16, hc.up.f16, hc.inject.f16. How many values were rounded, or -1.
+fn hyper[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, dir: int, md: int, d: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    var x = one(m, t, fs, store, pre, "attn_hyper_connection.hc_norm.weight", dir, "hc.norm.f32", k_bf16(), 1, 1, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    var rounded = 0;
+    x = one(m, t, fs, store, pre, "attn_hyper_connection.input_mix_weight_down.weight", dir, "hc.down.f16", k_fp8(), 0, md, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "attn_hyper_connection.input_mix_weight_up.weight", dir, "hc.up.f16", k_fp8(), 0, 4 * d, md);
+    if x < 0 {
+        return 0 - 1;
+    }
+    rounded = rounded + x;
+    x = one(m, t, fs, store, pre, "attn_hyper_connection.block_inject_weight.weight", dir, "hc.inject.f16", k_fp8(), 0, 4, 4 * d);
+    if x < 0 {
+        return 0 - 1;
+    }
+    return rounded + x;
+}
+
+// The files of the attention half of a layer (models/qwen4_attn.model, docs/qwen4.md section 11): a gated-delta layer's when the manifest has its `linear_attn` tensors, else a
+// full-attention layer's.
+fn attn[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let layer = count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    if layer < 0 {
+        return 0 - 2;
+    }
+    let store = open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let dir = text.from_bytes(m, t, arg(args, 5));
+    let d = config_int(m, t, fs, store, "hidden_size");
+    let hc = config_int(m, t, fs, store, "hc_count");
+    let md = config_int(m, t, fs, store, "hc_lowrank");
+    let nk = config_int(m, t, fs, store, "linear_num_key_heads");
+    let nv = config_int(m, t, fs, store, "linear_num_value_heads");
+    let kd = config_int(m, t, fs, store, "linear_key_head_dim");
+    let vd = config_int(m, t, fs, store, "linear_value_head_dim");
+    let taps = config_int(m, t, fs, store, "linear_conv_kernel_dim");
+    let nq = config_int(m, t, fs, store, "num_attention_heads");
+    let nkv = config_int(m, t, fs, store, "num_key_value_heads");
+    let qd = config_int(m, t, fs, store, "head_dim");
+    if d < 0 || hc < 0 || md < 0 || nk < 0 || nv < 0 || kd < 0 || vd < 0 || taps < 0 || nq < 0 || nkv < 0 || qd < 0 {
+        return 0 - 1;
+    }
+    if hc != 4 || d < 64 || d % 64 != 0 || d > 65536 || md < 8 || md % 8 != 0 || md > 65536 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's sizes are not ones this program's step takes (4 streams; widths that are multiples of 64 and 8)"));
+    }
+    if nk < 1 || nk > 64 || nv != 2 * nk || kd != 128 || vd != 128 || taps != 4 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's gated-delta layers are not ones this program's step takes (heads of 128, two value heads to a key head, a convolution of 4 taps)"));
+    }
+    if nkv < 1 || nkv > 64 || nq < nkv || nq > 1024 || nq % nkv != 0 || qd < 64 || qd % 64 != 0 || qd > 4096 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's attention layers are not ones this program's step takes (query heads a multiple of the key heads, a head a multiple of 64 wide)"));
+    }
+    let pre = text.n1(m, t, "model.language_model.layers.$.", layer);
+    var rounded = hyper(m, t, fs, store, pre, dir, md, d);
+    if rounded < 0 {
+        return 0 - 1;
+    }
+    let c = 4 * nk * 128;
+    var x = 0;
+    if has_layer(m, t, store, text.cat(m, t, pre, text.lit(m, t, "linear_attn.in_proj_qkv.weight"))) {
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_qkv.weight", dir, "la.qkv.f16", k_fp8(), 0, c, d);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_z.weight", dir, "la.z.f16", k_fp8(), 0, c / 2, d);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        x = one(m, t, fs, store, pre, "linear_attn.out_proj.weight", dir, "la.out.f16", k_fp8(), 0, d, c / 2);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        if one(m, t, fs, store, pre, "linear_attn.in_proj_a.weight", dir, "la.a.f32", k_bf16(), 0, nv, d) < 0 || one(m, t, fs, store, pre, "linear_attn.in_proj_b.weight", dir, "la.b.f32", k_bf16(), 0, nv, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "linear_attn.A_log", dir, "la.aexp.f32", k_bf16(), 3, 1, nv) < 0 || one(m, t, fs, store, pre, "linear_attn.dt_bias", dir, "la.dtb.f32", k_bf16(), 0, 1, nv) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "linear_attn.norm.weight", dir, "la.norm.f32", k_bf16(), 0, 1, 128) < 0 || conv(m, t, fs, store, pre, dir, c) < 0 {
+            return 0 - 1;
+        }
+        if zeros(m, t, fs, store, dir, "zero_cs.f32", 3 * c) < 0 || zeros(m, t, fs, store, dir, "zero_s.f32", nv * 128 * 128) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "layer $, gated delta: $ key heads and $ value heads of 128; ", layer, nk, nv)));
+    } else {
+        x = one(m, t, fs, store, pre, "self_attn.o_proj.weight", dir, "fa.o.f16", k_fp8(), 0, d, nq * qd);
+        if x < 0 {
+            return 0 - 1;
+        }
+        rounded = rounded + x;
+        if one(m, t, fs, store, pre, "self_attn.q_proj.weight", dir, "fa.q.f32", k_bf16(), 0, 2 * nq * qd, d) < 0 || one(m, t, fs, store, pre, "self_attn.k_proj.weight", dir, "fa.k.f32", k_bf16(), 0, nkv * qd, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "self_attn.v_proj.weight", dir, "fa.v.f32", k_bf16(), 0, nkv * qd, d) < 0 {
+            return 0 - 1;
+        }
+        if one(m, t, fs, store, pre, "self_attn.q_norm.weight", dir, "fa.qn.f32", k_bf16(), 1, 1, qd) < 0 || one(m, t, fs, store, pre, "self_attn.k_norm.weight", dir, "fa.kn.f32", k_bf16(), 1, 1, qd) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "layer $, attention: $ query heads of $ ", layer, nq, qd)));
+        io.write_all(io, text.bytes(t, text.n1(m, t, "over $ key heads; ", nkv)));
+    }
+    io.write_all(io, text.bytes(t, text.n1(m, t, "$ values rounded to f16\n", rounded)));
+    return 0;
+}
+
+// A run's tables for the full-attention layers (models/qwen4_attn.model): cos.f32 and sin.f32, a row of head_dim / 8 a step (the angle of position s and column c is
+// s / theta^(c / width), the power, its inverse and the angle each rounded to f32 as the reference's float32 steps are), and mask.f32, `positions` rows of `positions`: row r
+// is 0 on the positions 0 .. r and -1e9 after.
+fn tables[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let steps = count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    let positions = count_of(t, text.from_bytes(m, t, arg(args, 5)));
+    if steps < 0 || positions < 0 {
+        return 0 - 2;
+    }
+    if steps < 1 || steps > 1048576 || positions < 64 || positions % 64 != 0 || positions > 4096 {
+        return err.fail(m, t, "qwen4-table", text.lit(m, t, "the steps are 1 to 1048576 and the positions a multiple of 64, 64 to 4096"));
+    }
+    let store = open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let dir = text.from_bytes(m, t, arg(args, 6));
+    let qd = config_int(m, t, fs, store, "head_dim");
+    let theta = config_num(m, t, fs, store, "rope_parameters", "rope_theta", 1000000000);
+    if qd < 0 || theta < 0 {
+        return 0 - 1;
+    }
+    if qd < 64 || qd % 64 != 0 || qd > 4096 || theta < 2 {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's head is not a multiple of 64 wide, or its rope_theta is under 2"));
+    }
+    let width = qd / 8;
+    let buf = m[store + 4];
+    var what = 0;
+    while what < 2 {
+        var path = text.f1(m, t, "$/cos.f32", dir);
+        if what == 1 {
+            path = text.f1(m, t, "$/sin.f32", dir);
+        }
+        var s = 0;
+        while s < steps {
+            var c = 0;
+            while c < width {
+                let pw = f32.round(math.exp(float_of(c) / float_of(width) * math.log(float_of(theta))));
+                let angle = f32.round(float_of(s) * f32.round(1.0 / pw));
+                var x = math.cos(angle);
+                if what == 1 {
+                    x = math.sin(angle);
+                }
+                put32(t, buf + 4 * c, f32.bits32(f32.round(x)));
+                c = c + 1;
+            }
+            if put(m, t, fs, path, s == 0, buf, 4 * width) < 0 {
+                return 0 - 1;
+            }
+            s = s + 1;
+        }
+        what = what + 1;
+    }
+    let mask = text.f1(m, t, "$/mask.f32", dir);
+    var r = 0;
+    while r < positions {
+        var c = 0;
+        while c < positions {
+            var x = 0.0;
+            if c > r {
+                x = 0.0 - 1000000000.0;
+            }
+            put32(t, buf + 4 * c, f32.bits32(f32.round(x)));
+            c = c + 1;
+        }
+        if put(m, t, fs, mask, r == 0, buf, 4 * positions) < 0 {
+            return 0 - 1;
+        }
+        r = r + 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "$ steps of $ angles, a mask of $ positions\n", steps, width, positions)));
+    return 0;
+}
+
 fn is_word[&a](x: &a [byte], y: &static [byte]) -> [] bool {
     if len(x) != len(y) {
         return false;
@@ -974,9 +1268,13 @@ fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""
         status = scan(m, t, io, fs, args);
     } else if arg_count(args) == 6 && is_word(arg(args, 1), "mlp") {
         status = mlp(m, t, io, fs, args);
+    } else if arg_count(args) == 6 && is_word(arg(args, 1), "attn") {
+        status = attn(m, t, io, fs, args);
+    } else if arg_count(args) == 7 && is_word(arg(args, 1), "tables") {
+        status = tables(m, t, io, fs, args);
     }
     if status == 0 - 2 {
-        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest> | mlp <store> <manifest> <layer> <dir>\n");
+        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest> | mlp <store> <manifest> <layer> <dir> | attn <store> <manifest> <layer> <dir> | tables <store> <manifest> <steps> <positions> <dir>\n");
         return 2;
     }
     if status < 0 || err.failed(m) {

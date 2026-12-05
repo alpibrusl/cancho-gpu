@@ -92,6 +92,7 @@ tests/choose.sh build/cancho-gpu-session
 tests/phase.sh build/cancho-gpu-session
 tests/moe.sh build/cancho-gpu-session
 CANCHO="$CANCHO" tests/qwen4_mlp.sh build/cancho-gpu-session
+CANCHO="$CANCHO" tests/qwen4_attn.sh build/cancho-gpu-session
 tests/kstep.sh build/cancho-gpu-session
 sh tests/model.sh build/cancho-gpu-session
 python3 tests/samp_dev.py build/cancho-gpu-session
