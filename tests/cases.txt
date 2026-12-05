@@ -893,6 +893,21 @@ tests/chx/expert8_gu_fp4_b.chx r=16 b=3 n=512 k=2048 ne=256
 tests/chx/expert8_down_fp4_b.chx r=16 b=3 n=2048 k=512 ne=256
 tests/chx/expert8_gu_fp4_b.chx r=4 b=2 n=16 k=64 ne=4 --run
 tests/chx/expert8_down_fp4_b.chx r=4 b=2 n=64 k=16 ne=4 --run
+# Qwen4's small kernels for a pass of r tokens (docs/qwen4.md section 17, P4): the model's sizes at r = 16, and a small run each
+tests/chx/hc_mix4_b.chx r=16 n=2048 bn=256
+tests/chx/hc_ret4_b.chx r=16 n=2048 bn=256
+tests/chx/axpy_gate_b.chx r=16 n=2048 bn=256
+tests/chx/moe_soft_b.chx r=16 n=256 k=8
+tests/chx/qkv_split2_b.chx r=16 nk=16
+tests/chx/ple_gate_b.chx t=16 n=2048 r=0.02209708691207961
+tests/chx/emb_streams_b.chx r=16 n=2048 s=4
+tests/chx/hc_mix4_b.chx r=3 n=64 bn=16 --run
+tests/chx/hc_ret4_b.chx r=3 n=64 bn=16 --run
+tests/chx/axpy_gate_b.chx r=3 n=64 bn=16 --run
+tests/chx/moe_soft_b.chx r=3 n=128 k=8 --run
+tests/chx/qkv_split2_b.chx r=3 nk=2 --run
+tests/chx/ple_gate_b.chx t=3 n=64 r=0.125 --run
+tests/chx/emb_streams_b.chx r=3 n=64 s=4 --run
 # Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
 tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8

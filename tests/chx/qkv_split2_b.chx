@@ -1,0 +1,28 @@
+// qkv_split2.chx for r tokens at once (docs/qwen4.md section 17, P4): token b's 4 nk rows of c are rows 4 nk b .., its 2 nk rows of each output rows 2 nk b .. .
+algo qkv_split2_b(r, nk)
+  in  c:  f32[r * 4 * nk, 128]
+  out qn: f32[r * 2 * nk, 128]
+  out kn: f32[r * 2 * nk, 128]
+  out v:  f32[r * 2 * nk, 128]
+{
+  grid i over nk, j over 2, b over r
+  let q  = load c[4 * nk * b + i, 0 ; 1, 128]
+  let qq = &q * &q
+  let qs = rowsum qq
+  let qe = qs + 0.000001
+  let qr = rsqrt qe
+  let qx = q * qr
+  store qx * 0.08838834764831845 -> qn[2 * nk * b + 2 * i + j, 0]
+  let k  = load c[4 * nk * b + nk + i, 0 ; 1, 128]
+  let kk = &k * &k
+  let ks = rowsum kk
+  let ke = ks + 0.000001
+  let kr = rsqrt ke
+  store k * kr -> kn[2 * nk * b + 2 * i + j, 0]
+  let vt = load c[4 * nk * b + 2 * nk + 2 * i + j, 0 ; 1, 128]
+  store vt -> v[2 * nk * b + 2 * i + j, 0]
+}
+
+schedule qkv_split2_b for apple-m-series { threads 128 }
+schedule qkv_split2_b for nvidia-ada     { threads 128 }
+schedule qkv_split2_b for amd-cdna3      { threads 128 }
