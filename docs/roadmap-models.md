@@ -380,3 +380,4 @@ Asked for, not designed or started. Each needs its own design (a section of its 
 
 * **What they need of cancho-gpu**: they are dense Llama decoders (RMSNorm, RoPE, grouped-query attention, SwiGLU, no biases), which is G12's generic llama-family runner of section 2, not a new kind of layer: no experts, no recurrence, no hyper-connections. The 1.7B is the small one to build and test that runner on; the 22B at bf16 is about 44 GB, so it wants one of G13's weight formats (the MXFP8 product of `docs/qwen4.md` section 16, P2, or a 4-bit one) to serve at Qwen4's sizes.
 * **Open before a design**: the 9B's shape (behind the gate); each model's tokenizer (a 128,000-entry vocabulary; which `tokenizer.json` model and pre-tokenizer) and chat template; the 22B-Instruct's licence and its terms of use.
+* **Taken up: the 1.7B, in [`eurollm.md`](eurollm.md)** (2026-12-05): from its Q8_0 GGUF, held to Ollama on the same file, with a Llama step the 9B and 22B can share.
