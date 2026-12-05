@@ -1,0 +1,1 @@
+{"messages": [{"role": "system", "content": "  s \n"}, {"role": "user", "content": "  hi \n\n"}, {"role": "assistant", "content": "\n yes \n", "thinking": " why \n"}, {"role": "user", "content": "\tq\t"}], "think": true}

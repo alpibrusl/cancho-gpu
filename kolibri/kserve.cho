@@ -271,7 +271,7 @@ fn lower(c: int) -> [] int {
 }
 
 // The value of header `name` (lower case) in the head t[from..to) of a request, without the blanks around it, or -1.
-fn header[&t](t: &!t [byte], from: int, to: int, name: &static [byte]) -> [] int {
+pub fn header[&t](t: &!t [byte], from: int, to: int, name: &static [byte]) -> [] int {
     var p = from;
     while p < to && t[p] != byte_of(10) {
         p = p + 1;

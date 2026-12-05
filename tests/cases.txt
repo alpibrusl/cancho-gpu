@@ -875,4 +875,8 @@ tests/chx/samp_max.chx r=1 nq=3880 G=2
 tests/chx/samp_gmax.chx r=1 nq=3880
 tests/chx/amax_cand.chx r=1 nq=3880 G=2
 tests/chx/amax_id.chx r=1 nq=3880 v1=248320
+# Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
+tests/chx/rank_idx.chx nq=485 b=8
+tests/chx/rank_onehot.chx n=3880 k=64 bk=8
+tests/chx/gather_chunks.chx k=64 n=3880 bk=8 invt=1
 tests/chx/emb_streams.chx n=64 r=4 --run

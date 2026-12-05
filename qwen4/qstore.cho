@@ -1,0 +1,651 @@
+edition 5;
+module qstore;
+
+// `qstore` -- Qwen4-35B-A3B as Ollama's store keeps it (docs/qwen4.md sections 9, 12 and 14), for the host program (tests/qwen4_gpu.cho) and the server (qwen4/qserve.cho):
+// the manifest and a blob's header, a tensor's record and its format, a read checked against its length, the numbers of config.json, the ids that end an answer, a file's path, and the PLE's n-gram table: the hash of
+// the last three ids and the 16 rows it names, decoded. Every refusal has a rule (qwen4-store, qwen4-read, qwen4-tensor, qwen4-code, qwen4-config) and no file reaches a trap:
+// a length is checked against the bytes read before it is used.
+
+import std.json;
+import mem;
+import text;
+import err;
+import fileio;
+import safetensors;
+import f32;
+
+// a chunk of codes read, its scales, and what is written of it (an NVFP4 chunk as f32 is eight times its bytes)
+pub fn in_cap() -> [] int {
+    return 2097152;
+}
+
+pub fn out_cap() -> [] int {
+    return 16777216;
+}
+
+pub fn d_u8() -> [] int {
+    return 1;
+}
+
+pub fn d_bf16() -> [] int {
+    return 8;
+}
+
+pub fn d_u32() -> [] int {
+    return 10;
+}
+
+pub fn d_f32() -> [] int {
+    return 11;
+}
+
+// The formats: what `kind_of` answers.
+pub fn k_other() -> [] int {
+    return 0;
+}
+
+pub fn k_fp8() -> [] int {
+    return 1;
+}
+
+pub fn k_fp4() -> [] int {
+    return 2;
+}
+
+pub fn k_bf16() -> [] int {
+    return 3;
+}
+
+// The store: `[the directory, the layers' names, their digests, their media types, the scratch's position]`, or -1 with a refusal.
+pub fn open_store[&m, &t, &f, &p, &q](m: &!m [int], t: &!t [byte], fs: &f Fs(""), dir: &p [byte], path: &q [byte]) -> [fs_read(""), file_read] int {
+    let store = text.from_bytes(m, t, dir);
+    let name = text.from_bytes(m, t, path);
+    let (hs, n, size) = fileio.prefix(m, t, fs, path, 16777216);
+    if hs < 0 || size > n {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "cannot read the manifest $ (16 MiB at most)", name));
+    }
+    let words_ = json.tape_len(t[hs..hs + n]);
+    if words_ > mem.room(m) - 1000000 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ has more values than this program takes", name));
+    }
+    let tape = mem.grab(m, words_);
+    if json.parse(t[hs..hs + n], m[tape..tape + words_]) < 0 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ is not JSON", name));
+    }
+    if !json.is_object(m[tape..tape + words_], 0) {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ is not an object", name));
+    }
+    let layers_node = json.get(t[hs..hs + n], m[tape..tape + words_], 0, "layers");
+    if layers_node < 0 || !json.is_array(m[tape..tape + words_], layers_node) {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ has no list of layers", name));
+    }
+    let names = mem.list(m);
+    let digests = mem.list(m);
+    let kinds = mem.list(m);
+    var e = layers_node + 1;
+    var i = 0;
+    while i < json.count(m[tape..tape + words_], layers_node) {
+        if json.is_object(m[tape..tape + words_], e) {
+            let nm = json.get(t[hs..hs + n], m[tape..tape + words_], e, "name");
+            let dg = json.get(t[hs..hs + n], m[tape..tape + words_], e, "digest");
+            let mt = json.get(t[hs..hs + n], m[tape..tape + words_], e, "mediaType");
+            if nm >= 0 && dg >= 0 && mt >= 0 && json.is_string(m[tape..tape + words_], nm) && json.is_string(m[tape..tape + words_], dg) && json.is_string(m[tape..tape + words_], mt) {
+                mem.push(m, names, text.handle(hs + m[tape + 3 * nm + 1], m[tape + 3 * nm + 2] - m[tape + 3 * nm + 1]));
+                mem.push(m, digests, text.handle(hs + m[tape + 3 * dg + 1], m[tape + 3 * dg + 2] - m[tape + 3 * dg + 1]));
+                mem.push(m, kinds, text.handle(hs + m[tape + 3 * mt + 1], m[tape + 3 * mt + 2] - m[tape + 3 * mt + 1]));
+            }
+        }
+        e = json.skip(m[tape..tape + words_], e);
+        i = i + 1;
+    }
+    let sc = m[mem.text_slot()];
+    m[mem.text_slot()] = sc + 2 * in_cap() + out_cap();
+    return mem.rec5(m, store, names, digests, kinds, sc);
+}
+
+// The blob of the store's layer `at`: `[its path, where its data begins, the header's record]`, or -1 with a refusal. The header is read into the text pool: a caller that reads
+// many resets the pool after each.
+pub fn open_blob[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, at: int) -> [fs_read(""), file_read] int {
+    let name = mem.get(m, m[store + 1], at);
+    let digest = mem.get(m, m[store + 2], at);
+    if !text.starts_with(t, digest, "sha256:") || text.size(digest) < 8 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the digest of `$` is not a sha256", name));
+    }
+    var k = 7;
+    while k < text.size(digest) {
+        let c = text.at(t, digest, k);
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+            return err.fail(m, t, "qwen4-store", text.f1(m, t, "the digest of `$` is not a sha256", name));
+        }
+        k = k + 1;
+    }
+    let path = text.f2(m, t, "$/blobs/sha256-$", m[store], text.sub(digest, 7, text.size(digest)));
+    let (hs, hn, hsize) = fileio.prefix(m, t, fs, text.bytes(t, path), 8 + safetensors.max_header());
+    if hs < 0 {
+        return err.fail(m, t, "qwen4-read", text.f2(m, t, "cannot read the blob of `$`, $", name, path));
+    }
+    let st = safetensors.parse(m, t, hs, hs + hn, hsize);
+    if st < 0 {
+        return 0 - 1;
+    }
+    return mem.rec3(m, path, 8 + m[st + safetensors.f_header()], st);
+}
+
+// The index of the layer named `name`, or -1 with a refusal.
+pub fn layer_of[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: int) -> [] int {
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.eq(t, mem.get(m, m[store + 1], i), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest has no layer `$`", name));
+}
+
+// A tensor's record in a blob's header by its name and a suffix, or -1 (no refusal).
+pub fn part[&m, &t](m: &!m [int], t: &!t [byte], blob: int, name: int, suffix: &static [byte]) -> [] int {
+    let want = text.cat(m, t, name, text.lit(m, t, suffix));
+    let list = m[m[blob + 2] + safetensors.f_list()];
+    var j = 0;
+    while j < mem.size(m, list) {
+        let r = mem.get(m, list, j);
+        if text.eq(t, m[r], want) {
+            return r;
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+pub fn dim[&m](m: &!m [int], r: int, i: int) -> [] int {
+    return mem.get(m, m[r + 2], i);
+}
+
+pub fn dims[&m](m: &!m [int], r: int) -> [] int {
+    return mem.size(m, m[r + 2]);
+}
+
+// Whether the blob's metadata says `quant_type` is `v`.
+pub fn quant_is[&m, &t](m: &!m [int], t: &!t [byte], blob: int, v: &static [byte]) -> [] bool {
+    let metas = m[m[blob + 2] + safetensors.f_meta()];
+    var j = 0;
+    while j < mem.size(m, metas) {
+        let r = mem.get(m, metas, j);
+        if text.is(t, m[r], "quant_type") && text.is(t, m[r + 1], v) {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+// The format of the blob's tensor `name` (its record `r`), its shapes checked against each other: a format, or -1 with a refusal.
+// MXFP8: U32 `[rows, columns / 4]` and U8 scales `[rows, columns / 32]`. NVFP4: U32 `[.., rows, columns / 8]`, U8 scales `[.., rows, columns / 16]` and an f32 scale for each
+// of the leading dimension, or one where there is none.
+pub fn kind_of[&m, &t](m: &!m [int], t: &!t [byte], blob: int, name: int, r: int) -> [] int {
+    let fp8 = quant_is(m, t, blob, "mxfp8");
+    let fp4 = quant_is(m, t, blob, "nvfp4");
+    if !fp8 && !fp4 {
+        if m[r + 1] == d_bf16() {
+            return k_bf16();
+        }
+        return k_other();
+    }
+    let s = part(m, t, blob, name, ".scale");
+    if s < 0 || m[s + 1] != d_u8() || m[r + 1] != d_u32() || dims(m, s) != dims(m, r) {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the quantised tensor `$` is not U32 words with U8 scales of as many dimensions", name));
+    }
+    let nd = dims(m, r);
+    if fp8 {
+        if nd != 2 || dim(m, r, 0) < 1 || dim(m, r, 1) < 8 || dim(m, r, 1) % 8 != 0 || dim(m, s, 0) != dim(m, r, 0) || dim(m, s, 1) * 8 != dim(m, r, 1) {
+            return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the MXFP8 tensor `$` has not a scale to every 32 values of a row", name));
+        }
+        return k_fp8();
+    }
+    let g = part(m, t, blob, name, ".global_scale");
+    if g < 0 || m[g + 1] != d_f32() || nd != 2 && nd != 3 {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the NVFP4 tensor `$` has not two or three dimensions and an f32 scale", name));
+    }
+    var good = dim(m, r, nd - 2) >= 1 && dim(m, r, nd - 1) >= 2 && dim(m, r, nd - 1) % 2 == 0 && dim(m, s, nd - 2) == dim(m, r, nd - 2) && dim(m, s, nd - 1) * 2 == dim(m, r, nd - 1);
+    if nd == 3 {
+        good = good && dim(m, r, 0) >= 1 && dim(m, s, 0) == dim(m, r, 0) && dims(m, g) == 1 && dim(m, g, 0) == dim(m, r, 0);
+    } else {
+        good = good && dims(m, g) == 0;
+    }
+    if !good {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the NVFP4 tensor `$` has not a scale to every 16 values of a row and one to every expert", name));
+    }
+    return k_fp4();
+}
+
+// `n` bytes of the blob's data from `at` into `t[to..]`: 0, or -1 with a refusal.
+pub fn fetch[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), blob: int, at: int, to: int, n: int, what: int) -> [fs_read(""), file_read] int {
+    let got = fileio.read_at(t, fs, text.bytes(t, m[blob]), m[blob + 1] + at, to, n);
+    if got != n {
+        return err.fail(m, t, "qwen4-read", text.f1(m, t, "short read of `$`", what));
+    }
+    return 0;
+}
+
+pub fn put32[&t](t: &!t [byte], at: int, b: int) -> [] int {
+    t[at] = byte_of(b & 255);
+    t[at + 1] = byte_of(b >> 8 & 255);
+    t[at + 2] = byte_of(b >> 16 & 255);
+    t[at + 3] = byte_of(b >> 24 & 255);
+    return 0;
+}
+
+pub fn count_of[&t](t: &!t [byte], h: int) -> [] int {
+    var v = 0;
+    var digits = text.size(h) > 0 && text.size(h) < 8;
+    var k = 0;
+    while digits && k < text.size(h) {
+        let c = text.at(t, h, k);
+        digits = c >= 48 && c <= 57;
+        v = v * 10 + c - 48;
+        k = k + 1;
+    }
+    if !digits {
+        return 0 - 1;
+    }
+    return v;
+}
+
+// The store's tensor `name`: its layer's blob, its record and its format, `[store, blob, name, record, format]`, or -1 with a refusal.
+pub fn lookup[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, name: int) -> [fs_read(""), file_read] int {
+    let at = layer_of(m, t, store, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    let blob = open_blob(m, t, fs, store, at);
+    if blob < 0 {
+        return 0 - 1;
+    }
+    let r = part(m, t, blob, name, "");
+    if r < 0 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the blob of `$` does not hold it", name));
+    }
+    let kind = kind_of(m, t, blob, name, r);
+    if kind < 0 {
+        return 0 - 1;
+    }
+    return mem.rec5(m, store, blob, name, r, kind);
+}
+
+// A whole number of the model's `config.json` (a layer of the manifest), under `text_config`: the number, or -1 with a refusal.
+pub fn config_int[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, key: &static [byte]) -> [fs_read(""), file_read] int {
+    return config_num(m, t, fs, store, "", key, 1000000);
+}
+
+// `key` of the object `parent` of the config's `text_config` (of `text_config` itself when `parent` is empty), a whole number from 0 to `max`, or -1 with a refusal. What it allocates is given back (a
+// command asks for a dozen of them, and each reads the file).
+pub fn config_num[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, parent: &static [byte], key: &static [byte], max: int) -> [fs_read(""), file_read] int {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let at = layer_of(m, t, store, text.lit(m, t, "config.json"));
+    if at < 0 {
+        return 0 - 1;
+    }
+    let digest = mem.get(m, m[store + 2], at);
+    if !text.starts_with(t, digest, "sha256:") {
+        return err.fail(m, t, "qwen4-store", text.lit(m, t, "the digest of `config.json` is not a sha256"));
+    }
+    let path = text.f2(m, t, "$/blobs/sha256-$", m[store], text.sub(digest, 7, text.size(digest)));
+    let (hs, n, size) = fileio.prefix(m, t, fs, text.bytes(t, path), 1048576);
+    if hs < 0 || size > n {
+        return err.fail(m, t, "qwen4-read", text.f1(m, t, "cannot read the model's config.json, $ (1 MiB at most)", path));
+    }
+    let words_ = json.tape_len(t[hs..hs + n]);
+    let tape = mem.grab(m, words_);
+    if json.parse(t[hs..hs + n], m[tape..tape + words_]) < 0 || !json.is_object(m[tape..tape + words_], 0) {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's config.json is not a JSON object"));
+    }
+    let tc = json.get(t[hs..hs + n], m[tape..tape + words_], 0, "text_config");
+    if tc < 0 || !json.is_object(m[tape..tape + words_], tc) {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's config.json has no `text_config`"));
+    }
+    var node = tc;
+    if len(parent) > 0 {
+        node = json.get(t[hs..hs + n], m[tape..tape + words_], tc, parent);
+        if node < 0 || !json.is_object(m[tape..tape + words_], node) {
+            return err.fail(m, t, "qwen4-config", text.f1(m, t, "the model's config.json has no object `$`", text.lit(m, t, parent)));
+        }
+    }
+    let v = json.get(t[hs..hs + n], m[tape..tape + words_], node, key);
+    if v < 0 || !json.is_int(m[tape..tape + words_], v) || !json.fits_int(t[hs..hs + n], m[tape..tape + words_], v) {
+        return err.fail(m, t, "qwen4-config", text.f1(m, t, "the model's config.json has no whole number `$`", text.lit(m, t, key)));
+    }
+    let x = json.to_int(t[hs..hs + n], m[tape..tape + words_], v);
+    if x < 0 || x > max {
+        return err.fail(m, t, "qwen4-config", text.f1(m, t, "`$` of the model's config.json is not a count", text.lit(m, t, key)));
+    }
+    // not after a refusal: giving back forgets the refusals recorded so far, and a key read after a missing one would lose its message
+    if !err.failed(m) {
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
+    }
+    return x;
+}
+
+// The path of the blob of the layer named `name` (a file that is no tensor: the tokenizer, a config), or -1 with a refusal.
+pub fn blob_path[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: &static [byte]) -> [] int {
+    let at = layer_of(m, t, store, text.lit(m, t, name));
+    if at < 0 {
+        return 0 - 1;
+    }
+    let digest = mem.get(m, m[store + 2], at);
+    var hex = text.starts_with(t, digest, "sha256:") && text.size(digest) >= 8;
+    var k = 7;
+    while hex && k < text.size(digest) {
+        let c = text.at(t, digest, k);
+        hex = c >= 48 && c <= 57 || c >= 97 && c <= 102;
+        k = k + 1;
+    }
+    if !hex {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the digest of `$` is not a sha256", text.lit(m, t, name)));
+    }
+    return text.f2(m, t, "$/blobs/sha256-$", m[store], text.sub(digest, 7, text.size(digest)));
+}
+
+// The model's generation_config.json read and parsed: where its bytes are, how many, its tape and the tape's words; `(-1, 0, 0, 0)` with a refusal.
+fn gen_config[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int) -> [fs_read(""), file_read] (int, int, int, int) {
+    let path = blob_path(m, t, store, "generation_config.json");
+    if path < 0 {
+        return (0 - 1, 0, 0, 0);
+    }
+    let (hs, n, size) = fileio.prefix(m, t, fs, text.bytes(t, path), 1048576);
+    if hs < 0 || size > n {
+        let e = err.fail(m, t, "qwen4-read", text.f1(m, t, "cannot read the model's generation_config.json, $ (1 MiB at most)", path));
+        return (0 - 1, 0, 0, 0);
+    }
+    let words_ = json.tape_len(t[hs..hs + n]);
+    if words_ > mem.room(m) - 1000000 {
+        let e = err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json has more values than this program takes"));
+        return (0 - 1, 0, 0, 0);
+    }
+    let tape = mem.grab(m, words_);
+    if json.parse(t[hs..hs + n], m[tape..tape + words_]) < 0 || !json.is_object(m[tape..tape + words_], 0) {
+        let e = err.fail(m, t, "qwen4-config", text.lit(m, t, "the model's generation_config.json is not a JSON object"));
+        return (0 - 1, 0, 0, 0);
+    }
+    return (hs, n, tape, words_);
+}
+
+// The number `key` of the model's generation_config.json: `(1, it)`, `(0, 0.0)` when the file does not give it, `(-1, 0.0)` with a refusal when it is no number.
+pub fn gen_number[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, key: &static [byte]) -> [fs_read(""), file_read] (int, float) {
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    let (hs, n, tape, words_) = gen_config(m, t, fs, store);
+    if hs < 0 {
+        return (0 - 1, 0.0);
+    }
+    let v = json.get(t[hs..hs + n], m[tape..tape + words_], 0, key);
+    var out = (0, 0.0);
+    if v >= 0 && !json.is_null(m[tape..tape + words_], v) {
+        if json.is_number(m[tape..tape + words_], v) {
+            out = (1, json.to_float(t[hs..hs + n], m[tape..tape + words_], v));
+        } else {
+            let e = err.fail(m, t, "qwen4-config", text.f1(m, t, "`$` of the model's generation_config.json is not a number", text.lit(m, t, key)));
+            out = (0 - 1, 0.0);
+        }
+    }
+    if out.0 >= 0 {
+        mem.release_to(m, mark);
+        m[mem.text_slot()] = tmark;
+    }
+    return out;
+}
+
+// The ids that end an answer: `eos_token_id` of the store's `generation_config.json`, a whole number or a list of 1 to 8 of them, each under `vocab`. A list, or -1 with a
+// refusal.
+pub fn ends[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, vocab: int) -> [fs_read(""), file_read] int {
+    let (hs, n, tape, words_) = gen_config(m, t, fs, store);
+    if hs < 0 {
+        return 0 - 1;
+    }
+    let v = json.get(t[hs..hs + n], m[tape..tape + words_], 0, "eos_token_id");
+    let out = mem.list(m);
+    var count = 0;
+    var node = v;
+    if v >= 0 && json.is_array(m[tape..tape + words_], v) {
+        count = json.count(m[tape..tape + words_], v);
+        node = v + 1;
+    } else if v >= 0 {
+        count = 1;
+    }
+    var i = 0;
+    var good = count >= 1 && count <= 8;
+    while good && i < count {
+        good = json.is_int(m[tape..tape + words_], node) && json.fits_int(t[hs..hs + n], m[tape..tape + words_], node);
+        if good {
+            let x = json.to_int(t[hs..hs + n], m[tape..tape + words_], node);
+            good = x >= 0 && x < vocab;
+            mem.push(m, out, x);
+            node = json.skip(m[tape..tape + words_], node);
+        }
+        i = i + 1;
+    }
+    if !good {
+        return err.fail(m, t, "qwen4-config", text.lit(m, t, "`eos_token_id` of the model's generation_config.json is not an id of the vocabulary, or a list of 1 to 8 of them"));
+    }
+    return out;
+}
+
+// Whether the manifest has a layer named `name` (no refusal).
+pub fn has_layer[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: int) -> [] bool {
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.eq(t, mem.get(m, m[store + 1], i), name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// The one layer that has a PLE: its number, -1 when none has, or -2 with a refusal when more than one has (the step has a place for one).
+pub fn ple_layer[&m, &t](m: &!m [int], t: &!t [byte], store: int, nl: int) -> [] int {
+    var found = 0 - 1;
+    var i = 0;
+    while i < nl {
+        if has_layer(m, t, store, text.n1(m, t, "model.language_model.layers.$.ple.key_proj.weight", i)) {
+            if found >= 0 {
+                err.fail(m, t, "qwen4-config", text.lit(m, t, "more than one layer has a PLE: this program's step has a place for one"));
+                return 0 - 2;
+            }
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+// The whole number of the 8 bytes at `t[at..]`, the low one first.
+pub fn get64[&t](t: &!t [byte], at: int) -> [] int {
+    var v = 0;
+    var i = 7;
+    while i >= 0 {
+        v = v << 8 | int_of(t[at + i]);
+        i = i - 1;
+    }
+    return v;
+}
+
+// The whole number of the 4 bytes at `t[at..]`, the low one first.
+pub fn get32[&t](t: &!t [byte], at: int) -> [] int {
+    return int_of(t[at]) | int_of(t[at + 1]) << 8 | int_of(t[at + 2]) << 16 | int_of(t[at + 3]) << 24;
+}
+
+// The I64 tensor `name` of `n` values as `n` words of `m`: where they start, or -1 with a refusal.
+pub fn ints[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, name: int, n: int) -> [fs_read(""), file_read] int {
+    let rec = lookup(m, t, fs, store, name);
+    if rec < 0 {
+        return 0 - 1;
+    }
+    let r = m[rec + 3];
+    if !text.is(t, safetensors.dtype_name(m, t, m[r + 1]), "I64") || dims(m, r) != 1 || dim(m, r, 0) != n || n < 1 || n > 4096 {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "`$` is not $ I64 values", name, text.num(m, t, n)));
+    }
+    let buf = m[store + 4];
+    if fetch(m, t, fs, m[rec + 1], m[r + 3], buf, 8 * n, name) < 0 {
+        return 0 - 1;
+    }
+    let at = mem.grab(m, n);
+    var i = 0;
+    while i < n {
+        m[at + i] = get64(t, buf + 8 * i);
+        i = i + 1;
+    }
+    return at;
+}
+
+// The n-gram table of the store's PLE, for `ple_row`: `[the names' start, the multipliers, the heads' sizes, their places, the heads an n-gram, the rows a shard, the words a
+// row, the first shard's name, the PLE's layer, the shards]`; -1 with a refusal, -2 where no layer has a PLE. The shards are five words each, found once: a shard's blob,
+// where its codes begin in it, its rows, where its scales begin, and the bits of its one f32 scale.
+pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, nl: int, heads: int, pe: int) -> [fs_read(""), file_read] int {
+    let p = ple_layer(m, t, store, nl);
+    if p == 0 - 2 {
+        return 0 - 1;
+    }
+    if p < 0 {
+        return 0 - 2;
+    }
+    let pre = text.n1(m, t, "model.language_model.layers.$.ple.ple_embedding.", p);
+    let mult = ints(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "layer_multipliers")), 3);
+    let sizes = ints(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "ngram_heads_vocab_sizes")), 2 * heads);
+    let offs = ints(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "ngram_heads_offsets")), 2 * heads);
+    if mult < 0 || sizes < 0 || offs < 0 {
+        return 0 - 1;
+    }
+    let first = lookup(m, t, fs, store, text.cat(m, t, pre, text.lit(m, t, "ngram_embedding.shard_0.weight")));
+    if first < 0 {
+        return 0 - 1;
+    }
+    let fr = m[first + 3];
+    if m[first + 4] != k_fp4() || dims(m, fr) != 2 || 2 * heads * 8 * dim(m, fr, 1) != pe {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is not NVFP4 rows of which the n-grams' heads make a PLE row", m[first + 2]));
+    }
+    let shards = mem.list(m);
+    var s = 0;
+    var more = true;
+    while more {
+        // a shard's header is read into the byte pool: what is kept of it is its blob's path, moved down over the rest, so that a table of any number of shards is opened
+        // in the bytes of one
+        let tmark = m[mem.text_slot()];
+        let name = text.cat(m, t, pre, text.n1(m, t, "ngram_embedding.shard_$.weight", s));
+        if s >= 65536 || !has_layer(m, t, store, name) {
+            more = false;
+        } else {
+            let rec = lookup(m, t, fs, store, name);
+            if rec < 0 {
+                return 0 - 1;
+            }
+            let r = m[rec + 3];
+            let sp = part(m, t, m[rec + 1], name, ".scale");
+            let gp = part(m, t, m[rec + 1], name, ".global_scale");
+            if m[rec + 4] != k_fp4() || dims(m, r) != 2 || dim(m, r, 1) != dim(m, fr, 1) || sp < 0 || gp < 0 {
+                return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is not NVFP4 rows of the first shard's width with their scales", name));
+            }
+            if fetch(m, t, fs, m[rec + 1], m[gp + 3], m[store + 4], 4, name) < 0 {
+                return 0 - 1;
+            }
+            mem.push(m, shards, m[rec + 1]);
+            mem.push(m, shards, m[r + 3]);
+            mem.push(m, shards, dim(m, r, 0));
+            mem.push(m, shards, m[sp + 3]);
+            mem.push(m, shards, get32(t, m[store + 4]));
+            let path = m[m[rec + 1]];
+            m[mem.text_slot()] = tmark;
+            text.put_str(m, t, path);
+            m[m[rec + 1]] = text.handle(tmark, text.size(path));
+            s = s + 1;
+        }
+    }
+    let pr = mem.grab(m, 10);
+    m[pr] = pre;
+    m[pr + 1] = mult;
+    m[pr + 2] = sizes;
+    m[pr + 3] = offs;
+    m[pr + 4] = heads;
+    m[pr + 5] = dim(m, fr, 0);
+    m[pr + 6] = dim(m, fr, 1);
+    m[pr + 7] = m[first + 2];
+    m[pr + 8] = p;
+    m[pr + 9] = shards;
+    return pr;
+}
+
+// The n-gram rows of the token `id0`, decoded, as the PLE row's f32 at the third part of the store's scratch (docs/qwen4.md section 12): the first heads by the hash of the id
+// and the one before (`id1`), the others by that of the last three; the caller gives the end token for a place before the text's start. 0, or -1 with a refusal. Two reads a
+// row, and nothing allocated.
+pub fn ple_row[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pr: int, id0: int, id1: int, id2: int) -> [fs_read(""), file_read] int {
+    let raw = m[store + 4];
+    let scales = raw + in_cap();
+    let out = raw + 2 * in_cap();
+    let heads = m[pr + 4];
+    let per = m[pr + 5];
+    let words_ = m[pr + 6];
+    let shards = m[pr + 9];
+    let two = wrapping_mul(id0, m[m[pr + 1]]) ^ wrapping_mul(id1, m[m[pr + 1] + 1]);
+    let three = two ^ wrapping_mul(id2, m[m[pr + 1] + 2]);
+    var hd = 0;
+    while hd < 2 * heads {
+        var mixed = two;
+        if hd >= heads {
+            mixed = three;
+        }
+        let size = m[m[pr + 2] + hd];
+        let off = m[m[pr + 3] + hd];
+        if size < 1 || off < 0 || off > 1000000000000 || size > 1000000000000 {
+            return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "an n-gram head of `$` has not a size from 1 and a place from 0", m[pr + 7]));
+        }
+        var rem = mixed % size;
+        if rem < 0 {
+            rem = rem + size;
+        }
+        let row = rem + off;
+        let sh = row / per;
+        let at = row % per;
+        if 5 * sh >= mem.size(m, shards) || at >= mem.get(m, shards, 5 * sh + 2) {
+            return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "the n-gram table of `$` has no row $", m[pr + 7], text.num(m, t, row)));
+        }
+        let blob = mem.get(m, shards, 5 * sh);
+        if fetch(m, t, fs, blob, mem.get(m, shards, 5 * sh + 1) + at * 4 * words_, raw, 4 * words_, m[pr + 7]) < 0 || fetch(m, t, fs, blob, mem.get(m, shards, 5 * sh + 3) + at * (words_ / 2), scales, words_ / 2, m[pr + 7]) < 0 {
+            return 0 - 1;
+        }
+        let gv = f32.from_bits32(mem.get(m, shards, 5 * sh + 4));
+        var b = 0;
+        while b < 4 * words_ {
+            let sc = int_of(t[scales + b / 8]);
+            if sc & 127 == 127 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "the n-gram table of `$` has a scale that is not a number", m[pr + 7]));
+            }
+            let code = int_of(t[raw + b]);
+            let w = f32.e4m3(sc) * gv;
+            put32(t, out + 4 * (hd * 8 * words_ + 2 * b), f32.bits32(f32.round(f32.e2m1(code & 15) * w)));
+            put32(t, out + 4 * (hd * 8 * words_ + 2 * b + 1), f32.bits32(f32.round(f32.e2m1(code >> 4) * w)));
+            b = b + 1;
+        }
+        hd = hd + 1;
+    }
+    return 0;
+}
+
+// The digits of `v` (0 or more) at `t[at..]`: how many.
+pub fn put_int[&t](t: &!t [byte], at: int, v: int) -> [] int {
+    var n = 1;
+    var x = v;
+    while x >= 10 {
+        x = x / 10;
+        n = n + 1;
+    }
+    x = v;
+    var k = n - 1;
+    while k >= 0 {
+        t[at + k] = byte_of(48 + x % 10);
+        x = x / 10;
+        k = k - 1;
+    }
+    return n;
+}
