@@ -3,8 +3,8 @@
 #
 #     scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]
 #
-# It writes the session's tables of positions (17 MB in a temporary directory), starts build/cancho-gpu-qwen4 and stays until that ends. A prompt is read a token a step and
-# answered a token a step. A request's `temperature`, `top_p`, `top_k` (64 at most) and `seed` are taken; what it does not give is the model's own (temperature 1, the 20 largest, top-p 0.95), and a temperature of 0 is the arg max. A conversation is at most 2,048 positions. A
+# It writes the session's tables of positions (17 MB in a temporary directory), starts build/cancho-gpu-qwen4 and stays until that ends. A prompt is read 16 tokens a pass while a pass
+# leaves one more of it, the rest a token a step (docs/qwen4.md section 17), and answered a token a step. A request's `temperature`, `top_p`, `top_k` (64 at most) and `seed` are taken; what it does not give is the model's own (temperature 1, the 20 largest, top-p 0.95), and a temperature of 0 is the arg max. A conversation is at most 2,048 positions. A
 # request that begins with all the session has run goes on from there; any other starts the session again. It listens on every address of the host (`--api-key` on a
 # network), or with `--loopback` on 127.0.0.1 only.
 # The model is Ollama's `qwen4:35b-a3b-nvfp4`: $QWEN4_STORE is the directory that holds its `blobs/` (~/.ollama/models) and $QWEN4_MANIFEST its manifest. Its weights as the
@@ -50,4 +50,4 @@ if [ -e "$LOCK" ]; then
 fi
 echo $$ > "$LOCK"; locked=1
 # shellcheck disable=SC2086
-"$SERVER" "$M" "$MAN" "$HERE/models/qwen4_step.model" --ctx "$CTX" $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" NS="$CTX" T="$CTX" GEN=1 CAND=1
+"$SERVER" "$M" "$MAN" "$HERE/models/qwen4_step.model" --ctx "$CTX" $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" NS="$CTX" T="$CTX" GEN=1 CAND=1 PASS=1 PB=16 PBM=4

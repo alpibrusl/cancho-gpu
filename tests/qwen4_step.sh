@@ -106,13 +106,13 @@ mutant "layer 0's files for every layer's router" model 'resident M${i}rt.w $W/m
 # the V logits) its own, through a pipe with a name; from the first NP ids for NN more. awk, teacher-forced on the ids that came out, must have every answered id as the first
 # of its largest logits, by a margin, and the logits themselves.
 NP=4; NN=4; PROMPT="60 2 $EOS 33"
-GEXTRA=""
+GEXTRA=""; DRV=drive; DPB=""
 mkdir "$T/gx" "$T/g" "$T/g/txt"
 "$H" tables "$T" "$T/m" 64 64 "$T/gx" > /dev/null 2> "$T/err.txt" || { echo "FAIL tables for the step that generates: $(head -c 300 "$T/err.txt")"; fail=1; }
 gen() { # the kernels' directory, the model file: the new ids into $T/new.txt, every answer into $T/ans.txt, a value a line into $T/got.txt
   rm -f "$T/pipe" "$T/new.txt" "$T/drc"; mkfifo "$T/pipe"
   # shellcheck disable=SC2086
-  { "$H" drive "$T" "$T/m" $NN "$T/new.txt" $PROMPT < "$T/pipe" 2> "$T/derr.txt" || echo "$?" > "$T/drc"; } \
+  { "$H" $DRV "$T" "$T/m" $DPB $NN "$T/new.txt" $PROMPT < "$T/pipe" 2> "$T/derr.txt" || echo "$?" > "$T/drc"; } \
     | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 $GEXTRA 2> "$T/serr.txt" \
     | tee "$T/ans.txt" > "$T/pipe" || true
   head -c 400000 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
@@ -181,6 +181,29 @@ gmutant "the PLE's key from layer 0's mixed row and not the request's rows" mode
 gmutant "the id from 1" model 'v1=$V' 'v1=${V + 1}'
 gmutant "the id from the logits and not the ranks" model 'link cand.c -> smx2.l' 'link head.y -> smx2.l'
 gmutant "the ranks growing with the column" model 'resident cand.rk $W/rank.f32' 'resident cand.rk $W/m0.ar.f32'
+# a prompt through a pass (section 17, P4c): PASS=1 with PB=4 and a prompt of 6 ids, the end token inside the pass. `drive-pass 4` sends ids 0 to 3 as one request `pass 1`,
+# their ids and n-gram rows, then steps; `drive` the same session all steps. The new ids must be the same, and every step's answer after the pass the steps' within 1e-4.
+NP=6; PROMPT="60 2 $EOS 33 9 5"; GEXTRA="PASS=1 PB=4 PBM=2"
+pgen() { # the kernels' directory, the model file: ok, or what differs
+  DRV=drive; DPB=""; gen "$CHX" "$MODEL"; cp "$T/ans.txt" "$T/pans_s.txt"; cp "$T/new.txt" "$T/pnew_s.txt" 2> /dev/null || : > "$T/pnew_s.txt"
+  if [ -s "$T/serr.txt" ] || [ -f "$T/drc" ]; then echo "the steps: $(head -c 200 "$T/serr.txt") $(head -c 200 "$T/derr.txt")"; return; fi
+  DRV=drive-pass; DPB=4; gen "$1" "$2"; DRV=drive; DPB=""
+  if [ -s "$T/serr.txt" ] || [ -f "$T/drc" ]; then echo "the pass: $(head -c 200 "$T/serr.txt") $(head -c 200 "$T/derr.txt")"; return; fi
+  if [ "$(head -1 "$T/ans.txt" | wc -w | tr -d ' ')" != $((16 * D)) ]; then echo "the pass answered $(head -1 "$T/ans.txt" | wc -w | tr -d ' ') numbers, not its 4 tokens' streams"; return; fi
+  if [ "$(cat "$T/new.txt" 2> /dev/null)" != "$(cat "$T/pnew_s.txt")" ]; then echo "the new ids \`$(cat "$T/new.txt" 2> /dev/null)\`, the steps' \`$(cat "$T/pnew_s.txt")\`"; return; fi
+  tail -n +2 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt"; tail -n +5 "$T/pans_s.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/pw.txt"
+  paste "$T/got.txt" "$T/pw.txt" | awk -v n="$(wc -l < "$T/pw.txt")" 'NF != 2 { bad = "a line of " NF " fields"; exit } { d = $1 - $2; if (d < 0) d = -d; s = ($2 < 0 ? -$2 : $2); if (s < 1) s = 1; if (d > 1e-4 * s) { bad = "value " NR ": " $1 ", wanted " $2; exit } } END { if (bad != "") print bad; else if (NR != n || n == 0) print NR " values, wanted " n; else print "ok" }'
+}
+r=$(pgen "$CHX" "$MODEL")
+if [ "$r" = ok ]; then echo "ok   a prompt of $NP ids through a pass of 4 and two steps: the new ids $(cat "$T/new.txt") and every step's id and logits are the steps'"; else echo "FAIL a prompt through a pass: $r"; fail=1; fi
+for mu in "every token of a pass takes token 0's embedding row|by Qcur.y \$b|by Qcur.y 0" "the pass's PLE value from token 0's embedding row and not the request's rows|link Qpe.y -> QPv.x|link Qe0.y -> QPv.x"; do
+  name=${mu%%|*}; rest=${mu#*|}; from=${rest%%|*}; to=${rest#*|}
+  cp "$MODEL" "$T/m.model"; sed "s|$from|$to|" "$MODEL" > "$T/m.model"
+  if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $name"; fail=1; continue; fi
+  r=$(pgen "$CHX" "$T/m.model")
+  if [ "$r" = ok ]; then echo "FAIL the mutant survives: $name"; fail=1; else echo "ok   the mutant is killed: $name ($(printf '%s' "$r" | head -c 100))"; fi
+done
+NP=4; PROMPT="60 2 $EOS 33"; GEXTRA=""
 # the refusals of `layers`, `run` and `drive`
 refuse() { # name, rule, status, the command
   name=$1; rule=$2; want=$3; shift 3
@@ -218,6 +241,8 @@ refuse "drive for no new id" qwen4-drive 1 "$H" drive "$T" "$T/m" 0 "$T/r/new.tx
 refuse "drive from an id past the vocabulary" qwen4-table 1 "$H" drive "$T" "$T/m" 3 "$T/r/new.txt" 9 $V
 manifest c0 "layers.1.ple." "" "" > "$T/mb"
 refuse "drive on a store with no PLE" qwen4-store 1 "$H" drive "$T" "$T/mb" 3 "$T/r/new.txt" 9
+refuse "a pass of one token" qwen4-drive 1 "$H" drive-pass "$T" "$T/m" 1 3 "$T/r/new.txt" 9 5
+refuse "a pass size that is not a number" qwen4-usage 2 "$H" drive-pass "$T" "$T/m" x 3 "$T/r/new.txt" 9 5
 answered() { printf '%s' "$1" | "$H" drive "$T" "$T/m" 3 "$T/r/new.txt" 9; }
 refuse "a session that answers nothing" qwen4-session 1 answered ""
 refuse "a session that answers a word" qwen4-session 1 answered "x

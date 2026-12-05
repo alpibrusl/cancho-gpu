@@ -12,6 +12,9 @@ module qserve;
 // The session's request is `1 ID E0 E1 ...`: an id and the row of the PLE's n-gram table that the last three ids name (qwen4/qstore.cho), which the server reads from the store
 // between the tokens. Its first answer is the id the step chose: models/qwen4_step.model with GEN=1.
 //
+// When the session file has the phase `pass` (PASS=1, docs/qwen4.md section 17), of stride PB, a prompt is read PB tokens a request while a pass leaves one more of it: the
+// request `pass 1 ID0 ... ID(PB-1)` and the PB tokens' rows, token by token, whose answer is not used. The prompt's last token is always a step, which chooses.
+//
 // The server remembers the ids its session ran. A request whose ids begin with all of them goes on from there, so a conversation that grows by a turn reads only the new turn.
 // Any other request starts the session again: the line `restart`, which is the engine's and no request of the session (the carried states as their files have them, and
 // `seek 0`), and then the whole prompt, a token a step.
@@ -34,10 +37,12 @@ import kserve;
 import qstore;
 import qchat;
 import qdraw;
+import phase;
 
 // The configuration: 0 the port, 1 the model's name, 2 the key or -1, 3 the positions, 4 trace, 5 the store's directory, 6 the manifest, 7 the session file, 8 its definitions,
 // 9 loopback, 10 the requests so far, 11 the most new tokens of a request that names none, 12 the tokenizer, 13 the ids the session ran, 14 how many, 15 the store, 16 the PLE's
-// table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a line is written.
+// table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a line is written, 22 to 24 the sampler's,
+// 25 the tokens of a pass (0: the session has no phase `pass`).
 pub fn c_port() -> [] int {
     return 0;
 }
@@ -84,6 +89,47 @@ pub fn c_chunks() -> [] int {
     return 22;
 }
 
+// The tokens of a prompt a pass reads (section 17): 0 when the session file has no phase `pass`, and every token is a step.
+pub fn c_pass() -> [] int {
+    return 25;
+}
+
+// The longest line the sessions read (device/msession.cho's `line_cap`, and the CPU session's).
+fn line_cap() -> [] int {
+    return 1048576;
+}
+
+// The pass's part of the server, when the session is open: the stride of its phase `pass`, and a line long enough for one. The stride (0 for none), or -1 with a refusal.
+pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] int {
+    let phases = m[sess + session.s_phases()];
+    let k = phase.named(m, t, phases, text.lit(m, t, "pass"));
+    m[cfg + c_pass()] = 0;
+    if k == 0 {
+        return 0;
+    }
+    let pb = m[mem.get(m, phases, k) + 1];
+    // `pass 1`, and for each token an id and its row, each number of at most 26 bytes and a space
+    let bytes = 64 + pb * 28 * (1 + m[cfg + c_row()]);
+    if pb < 2 || bytes > line_cap() {
+        return err.fail(m, t, "qwen4-session", text.n2(m, t, "the session's phase `pass` is $ tokens: a pass is 2 or more, and its line at most $ bytes", pb, line_cap()));
+    }
+    if len(t) - m[mem.text_slot()] < bytes {
+        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the text pool cannot hold a pass's line"));
+    }
+    m[cfg + 21] = m[mem.text_slot()];
+    m[mem.text_slot()] = m[cfg + 21] + bytes;
+    m[cfg + c_pass()] = pb;
+    return pb;
+}
+
+// What the server says of its passes when it starts: a line.
+pub fn pass_line[&m, &t](m: &!m [int], t: &!t [byte], cfg: int) -> [] int {
+    if m[cfg + c_pass()] == 0 {
+        return text.lit(m, t, "a prompt a token a step: the session file has no phase `pass` (PASS=1)\n");
+    }
+    return text.n1(m, t, "a prompt $ tokens a pass while a pass leaves one more, the rest a token a step\n", m[cfg + c_pass()]);
+}
+
 // What the server says of its sampler when it starts: a line.
 pub fn sampler_line[&m, &t](m: &!m [int], t: &!t [byte], cfg: int) -> [] int {
     if m[cfg + c_chunks()] == 0 {
@@ -106,7 +152,8 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
     if arg_count(args) < 4 {
         return 0 - 1;
     }
-    let cfg = mem.grab(m, 25);
+    let cfg = mem.grab(m, 26);
+    m[cfg + c_pass()] = 0;
     m[cfg + c_chunks()] = 0;
     m[cfg + 23] = 0;
     m[cfg + 24] = 0;
@@ -506,7 +553,7 @@ fn messages_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) 
 // ---------------------------------------------------------------------
 //
 // A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
-// 4 what is awaited (0 nothing, 1 a restart's answer, 2 a step's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
+// 4 what is awaited (0 nothing, 1 a restart's answer, 2 a step's, 3 a pass's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
 // 9 whether the session starts again first, 10 whether the answer opens with the model's reasoning, 11 the model's name as the request gave it (or the server's), 12 when it
 // was made (seconds), 13 the serial, 14 the k of a request that draws (0: the arg max), 15 the state of its generator. A request that draws has its temperature and its
 // top_p in the server's floats.
@@ -713,6 +760,31 @@ pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, r
     return j;
 }
 
+// The PLE row of the prompt's token p, written at `at` a value after a space: where the line goes on, or -1 with a refusal. The n-grams start after an end token.
+fn row_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, ids: int, p: int, at: int) -> [fs_read(""), file_read] int {
+    let eos = m[cfg + 17];
+    var id1 = eos;
+    var id2 = eos;
+    if p >= 1 {
+        id1 = mem.get(m, ids, p - 1);
+    }
+    if p >= 2 && id1 != eos {
+        id2 = mem.get(m, ids, p - 2);
+    }
+    if qstore.ple_row(m, t, fs, m[cfg + 15], m[cfg + 16], mem.get(m, ids, p), id1, id2) < 0 {
+        return 0 - 1;
+    }
+    let row = m[m[cfg + 15] + 4] + 2 * qstore.in_cap();
+    var w = at;
+    var c = 0;
+    while c < m[cfg + c_row()] {
+        t[w] = byte_of(32);
+        w = w + 1 + fmt.float_into(t[w + 1..w + 28], f32.from_bits32(qstore.get32(t, row + 4 * c)));
+        c = c + 1;
+    }
+    return w;
+}
+
 // The next line for the session: -1 when the answer is whole, -2 with a refusal when the store could not be read. The line `restart` is the engine's own (the carried
 // states as their files have them, then `seek 0`), answered 0.
 pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j: int) -> [fs_read(""), file_read] int {
@@ -725,6 +797,35 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
     }
     let k = m[j + 3];
     let np = mem.size(m, m[j + 1]);
+    let pb = m[cfg + c_pass()];
+    if pb > 0 && k + pb <= np - 1 {
+        // a pass: its ids, then each token's row; the ids before a token are the prompt's (the session's own before k, which the prompt begins with)
+        let line = m[cfg + 21];
+        let head = "pass 1";
+        var at = line;
+        var c = 0;
+        while c < 6 {
+            t[at] = head[c];
+            at = at + 1;
+            c = c + 1;
+        }
+        var b = 0;
+        while b < pb {
+            t[at] = byte_of(32);
+            at = at + 1 + qstore.put_int(t, at + 1, mem.get(m, m[j + 1], k + b));
+            b = b + 1;
+        }
+        b = 0;
+        while b < pb {
+            at = row_into(m, t, fs, cfg, m[j + 1], k + b, at);
+            if at < 0 {
+                return 0 - 2;
+            }
+            b = b + 1;
+        }
+        m[j + 4] = 3;
+        return text.handle(line, at - line);
+    }
     var id = 0;
     if k < np {
         id = mem.get(m, m[j + 1], k);
@@ -773,6 +874,19 @@ pub fn took[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, 
     }
     let k = m[j + 3];
     let np = mem.size(m, m[j + 1]);
+    if m[j + 4] == 3 {
+        // a pass: its tokens are now the session's, and its answer chooses nothing
+        let pb = m[cfg + c_pass()];
+        var b = 0;
+        while b < pb {
+            m[m[cfg + 13] + k + b] = mem.get(m, m[j + 1], k + b);
+            b = b + 1;
+        }
+        m[cfg + 14] = k + pb;
+        m[j + 3] = k + pb;
+        m[j + 4] = 0;
+        return 0;
+    }
     // the id this step ran on is now the session's at position k
     if k < np {
         m[m[cfg + 13] + k] = mem.get(m, m[j + 1], k);
