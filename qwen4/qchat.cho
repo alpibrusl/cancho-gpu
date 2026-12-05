@@ -1,0 +1,142 @@
+edition 5;
+module qchat;
+
+// `qchat` -- the prompt of a conversation for Qwen4-35B-A3B (docs/qwen4.md section 14). The store carries no template: Ollama names a renderer of its own for the model,
+// and this is that renderer written out, held by `tests/qwen4_serve.sh` to what Ollama 0.40.21 rendered for the conversations of tests/qwen4_chat/ (golden/qwen4_chat/,
+// recorded by hand):
+//
+//     <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n        (or `low`, `high`)
+//     <|im_start|>ROLE\nTEXT<|im_end|>\n                                    a system or a user message, its bytes as they are
+//     <|im_start|>assistant\n<think>REASONING</think>TEXT<|im_end|>\n       an assistant's, both without the blanks around them
+//     <|im_start|>assistant\n<think>                                        the opening, closed at once (`</think>`) when the effort is off
+//
+// A conversation that ends with an assistant's message has no opening: that message is not ended, and the model goes on from its text.
+//
+// A message is a record of three: its role (the numbers below), its content, and for an assistant its reasoning (a text, or -1 for none given).
+
+import mem;
+import text;
+
+pub fn system() -> [] int {
+    return 0;
+}
+
+pub fn user() -> [] int {
+    return 1;
+}
+
+pub fn assistant() -> [] int {
+    return 2;
+}
+
+pub fn message[&m](m: &!m [int], role: int, content: int, reasoning: int) -> [] int {
+    return mem.rec3(m, role, content, reasoning);
+}
+
+// The efforts: 0 off, 1 low, 2 high. Ollama's renderer writes `medium` as high. -1 for another word.
+pub fn effort_of[&t](t: &!t [byte], h: int) -> [] int {
+    if text.is(t, h, "off") || text.is(t, h, "none") {
+        return 0;
+    }
+    if text.is(t, h, "low") {
+        return 1;
+    }
+    if text.is(t, h, "medium") || text.is(t, h, "high") {
+        return 2;
+    }
+    return 0 - 1;
+}
+
+fn blank(c: int) -> [] bool {
+    return c == 32 || c >= 9 && c <= 13;
+}
+
+// `h` without the blanks before it (a space, a tab, a line's end, the two other ASCII ones).
+pub fn lstrip[&t](t: &!t [byte], h: int) -> [] int {
+    var a = 0;
+    while a < text.size(h) && blank(text.at(t, h, a)) {
+        a = a + 1;
+    }
+    return text.sub(h, a, text.size(h));
+}
+
+// `h` without the blanks around it.
+pub fn trim[&t](t: &!t [byte], h: int) -> [] int {
+    let l = lstrip(t, h);
+    var b = text.size(l);
+    while b > 0 && blank(text.at(t, l, b - 1)) {
+        b = b - 1;
+    }
+    return text.sub(l, 0, b);
+}
+
+// Whether the conversation ends with an assistant's message, which the model then goes on from.
+pub fn prefilled[&m](m: &!m [int], msgs: int) -> [] bool {
+    let n = mem.size(m, msgs);
+    return n > 0 && m[mem.get(m, msgs, n - 1)] == assistant();
+}
+
+// The prompt of the messages `msgs` (a list of message records) at an effort: a text in the pool. A system's or a user's bytes are written as they are: a message that
+// contains `<|im_end|>` ends its own turn, as it does through Ollama.
+pub fn render[&m, &t](m: &!m [int], t: &!t [byte], msgs: int, effort: int) -> [] int {
+    let from = text.begin(m);
+    let n = mem.size(m, msgs);
+    text.lit(m, t, "<|im_start|>system\nReasoning effort is set to ");
+    if effort == 0 {
+        text.lit(m, t, "off");
+    } else if effort == 1 {
+        text.lit(m, t, "low");
+    } else {
+        text.lit(m, t, "high");
+    }
+    text.lit(m, t, ".<|im_end|>\n");
+    var k = 0;
+    while k < n {
+        let msg = mem.get(m, msgs, k);
+        if m[msg] == assistant() {
+            text.lit(m, t, "<|im_start|>assistant\n<think>");
+            if m[msg + 2] >= 0 {
+                text.put_str(m, t, trim(t, m[msg + 2]));
+            }
+            text.lit(m, t, "</think>");
+            text.put_str(m, t, trim(t, m[msg + 1]));
+            if k + 1 < n {
+                text.lit(m, t, "<|im_end|>\n");
+            }
+        } else {
+            if m[msg] == user() {
+                text.lit(m, t, "<|im_start|>user\n");
+            } else {
+                text.lit(m, t, "<|im_start|>system\n");
+            }
+            text.put_str(m, t, m[msg + 1]);
+            text.lit(m, t, "<|im_end|>\n");
+        }
+        k = k + 1;
+    }
+    if !prefilled(m, msgs) {
+        text.lit(m, t, "<|im_start|>assistant\n<think>");
+        if effort == 0 {
+            text.lit(m, t, "</think>");
+        }
+    }
+    return text.finish(m, from);
+}
+
+// What the model wrote after an opening `<think>`: `(its reasoning, its answer)`, the reasoning what is before the first `</think>` and the answer what follows it, each
+// without the blanks around it or before it. An answer the limit cut before `</think>` is all reasoning.
+pub fn split_answer[&t](t: &!t [byte], all: int) -> [] (int, int) {
+    let n = text.size(all);
+    var p = 0;
+    var at = 0 - 1;
+    while at < 0 && p + 8 <= n {
+        if text.is(t, text.sub(all, p, p + 8), "</think>") {
+            at = p;
+        }
+        p = p + 1;
+    }
+    if at < 0 {
+        return (trim(t, all), text.empty());
+    }
+    return (trim(t, text.sub(all, 0, at)), lstrip(t, text.sub(all, at + 8, n)));
+}

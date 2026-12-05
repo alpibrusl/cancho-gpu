@@ -1,0 +1,53 @@
+#!/bin/sh
+# Qwen4-35B-A3B on the Metal GPU as a server (docs/qwen4.md section 14): Ollama's /api/generate and OpenAI's /v1/chat/completions, the model loaded once.
+#
+#     scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]
+#
+# It writes the session's tables of positions (17 MB in a temporary directory), starts build/cancho-gpu-qwen4 and stays until that ends. A prompt is read a token a step and
+# answered a token a step. The model takes the arg max: a request's `temperature`, `top_p`, `top_k` and `seed` are read past. A conversation is at most 2,048 positions. A
+# request that begins with all the session has run goes on from there; any other starts the session again. It listens on every address of the host (`--api-key` on a
+# network), or with `--loopback` on 127.0.0.1 only.
+# The model is Ollama's `qwen4:35b-a3b-nvfp4`: $QWEN4_STORE is the directory that holds its `blobs/` (~/.ollama/models) and $QWEN4_MANIFEST its manifest. Its weights as the
+# device reads them are $QWEN4_WEIGHTS (~/.cache/cancho-media/qwen4-w/step), written on the first run: 23.4 GB. One GPU job at a time, by the lock scripts/media takes: held
+# by another live process, exit 75 (`EX_TEMPFAIL`; the front answers 503).
+HERE=$(cd "$(dirname "$0")/.." && pwd -P) || exit 1
+CACHE=${CANCHO_MEDIA_CACHE:-$HOME/.cache/cancho-media}
+M=${QWEN4_STORE:-$HOME/.ollama/models}
+MAN=${QWEN4_MANIFEST:-$M/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4}
+W=${QWEN4_WEIGHTS:-$CACHE/qwen4-w/step}
+SERVER=${QWEN4_SERVER:-$HERE/build/cancho-gpu-qwen4}
+Q=$HERE/build/qwen4_gpu
+CTX=2048
+usage() { echo "qwen4-serve: $1" >&2; echo "usage: scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]" >&2; exit 2; }
+pass=""; port=11434
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --loopback) pass="$pass --loopback"; shift ;;
+    --port) [ $# -ge 2 ] || usage "--port takes a port"; port=$2; pass="$pass --port $2"; shift 2 ;;
+    --api-key|--name|--max-new) [ $# -ge 2 ] || usage "$1 takes a value"; case "$2" in ''|*[!A-Za-z0-9._:-]*) usage "$1 takes letters, digits and . _ : -" ;; esac; pass="$pass $1 $2"; shift 2 ;;
+    *) usage "no option $1" ;;
+  esac
+done
+case "$port" in ''|*[!0-9]*) usage "--port takes a port" ;; esac
+[ -x "$Q" ] || { echo "qwen4-serve: build/qwen4_gpu is not built: CANCHO=<pinned cancho> scripts/build-qwen4.sh" >&2; exit 2; }
+[ -x "$SERVER" ] || { echo "qwen4-serve: $SERVER is not built: CANCHO=<pinned cancho> scripts/build-qwen4-serve.sh" >&2; exit 2; }
+[ -f "$MAN" ] || { echo "qwen4-serve: the model's manifest is not at $MAN (QWEN4_STORE and QWEN4_MANIFEST name another): ollama pull qwen4:35b-a3b-nvfp4" >&2; exit 2; }
+D=$(cd "$(mktemp -d)" && pwd -P) || exit 1
+LOCK=$CACHE/gpu.lock
+cleanup() { rm -rf "$D"; [ -z "${locked:-}" ] || rm -f "$LOCK"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+# the weights are whole when the mark is there: it is written after the last of them
+if [ ! -f "$W/written" ]; then
+  echo "qwen4-serve: writing the weights as the device reads them to $W (23.4 GB), once" >&2
+  mkdir -p "$W" && "$Q" layers "$M" "$MAN" "$W" > /dev/null && : > "$W/written" || exit $?
+fi
+mkdir -p "$D/x" && "$Q" tables "$M" "$MAN" "$CTX" "$CTX" "$D/x" > /dev/null || exit $?
+mkdir -p "$CACHE"
+if [ -e "$LOCK" ]; then
+  pid=$(cat "$LOCK" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "qwen4-serve: another GPU job is running (pid $pid): one at a time" >&2; exit 75; fi
+fi
+echo $$ > "$LOCK"; locked=1
+# shellcheck disable=SC2086
+"$SERVER" "$M" "$MAN" "$HERE/models/qwen4_step.model" --ctx "$CTX" $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" NS="$CTX" T="$CTX" GEN=1
