@@ -1403,3 +1403,19 @@ A session file is refused (`session`) when: `phase` has no name or a stride that
 `tests/phase.sh` (in the gate on the CPU session; the Metal session by hand, the same 48 checks, exact): the session's own programs write a roll a block a repetition and read a window of two; a phase of stride 2 writes two blocks from a spanned table and reads a window of three; each set counts its own runs in a carried sum. Steps and the phase's repetitions in six orders, with `seek`; the last repetition a table and a roll hold, and the one past it; a step at the last position, where the phase's blocks would pass its table; a request's numbers for its phase's inputs; a table that holds and one that goes round in a phase; a chosen mask of two rows against awk for sixteen repetitions, and from a repetition whose first row reads no scores; 28 refusals. Mutants: `docs/kolibri.md` section 20.3.
 
 **Two things a device session does since then** (`device/msession.cho`): it compiles each distinct kernel once (a session of 5,049 programs passed the shim's 4,096 modules), and it sends a binary table a chunk at a time, as it sends a resident file (section 24), so a table is no longer held to the staging pool. **Kolibri 1.1's prompt through a phase of 16 tokens**: `docs/kolibri.md` section 20.3.
+
+### 35.1 A state the phases share (`share`)
+
+A phase's programs cannot read what another phase's last wrote, and that is right for outputs; but a recurrence's state (a convolution's window, a delta rule's matrix: `docs/qwen4.md` section 17.2b) belongs to the sequence, not to a phase, and both phases must start from it and leave it for the other. **New directive, in both sessions:**
+
+```
+share P.PARAM Q.PARAM
+```
+
+* `Q.PARAM` is the buffer of `P.PARAM`: one buffer, whose first value is `P.PARAM`'s resident file. `P` and `Q` are programs of two phases (the session's own programs being a phase), `P` listed before `Q`; `Q.PARAM` has no `resident`, `link`, `table`, `input` or `window` of its own.
+* Each phase writes it as it writes any parameter, by a `carry` into its own: `carry A.ns -> A.cs` in one, `carry B.ns -> B.cs` in the other with `share A.cs B.cs`. What a repetition of either leaves, the next repetition of either reads. On a device the carry's group (its output and its destination, one buffer, section 23.4) is the shared buffer; on the CPU session the two parameters are one stretch of the interpreter's memory.
+* A `reload` or the carried states' reset (`recarry`) of `P.PARAM` is `Q.PARAM`'s too: they are one buffer.
+
+Refused (`session`, with the line): `share` without two `PROGRAM.PARAM`; a program or parameter that does not exist; `P` and `Q` of one phase (a `link` or `carry` joins those); `Q` listed before `P`; `P.PARAM` not resident or itself a share's `Q`; `Q.PARAM` an output, or given a value by another directive, or shared twice; the two of another size or element type.
+
+`tests/phase.sh`: each set of programs adds to a carried sum that the two share: steps and the phase's repetitions in the orders above give the shared count, and the refusals; mutants: a share that is not one buffer (each phase counting alone), a carry into the share skipped.

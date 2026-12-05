@@ -414,8 +414,8 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 | the MXFP8 products (twelve a layer kind, the PLE's two, the mixer's) | `matvec_mx8_rows` | **`matmul_mx8_pass`**: `PB` rows, 8 a threadgroup, the weights' tile as it is |
 | the router, the full layers' q/k/v (f32) | `matvec_rows` | `matmul_rows_pass` (Kolibri's) |
 | a token's eight experts | `expert8_gu_fp4`, `expert8_down_fp4` | the same two a token, reading row `b` and the picks of row `b`: written by `scripts/gen-qwen4-kernels.sh` for each `b` of `PB` |
-| the gated-delta layer's convolution and state | `conv_step`, `delta_step1` on one token | **the same kernels once a token, in order**, the token's row a constant of the program (`b`), the state carried in place: the recurrence is sequential and a pass does not change that |
-| the PLE's convolution over 9 rows | a window of 9 rows | once a token, in order, as the delta state |
+| the gated-delta layer's convolution and state | `conv_step`, `delta_step1` on one token | **one launch over the pass's tokens, in order inside the kernel** (`conv_step_r`, `delta_step1_r`, as Qwen3.5's `delta_step16`, `docs/serving.md` section 8): the state read once, carried through the tokens, written once; the state is the step's buffer, which the pass names with `share` (17.2b) |
+| the PLE's convolution over 9 rows | a window of 9 rows | the same, `conv_step_d3_r`, the 9 rows shared with the step |
 | a full layer's new keys and values | `store` a block | `store` `PB` blocks (a roll written by both phases) |
 | a full layer's attention | `attention_scores_ps`, `attention_stats`, `attention_pvl_p` | Kolibri's `_pb` forms, a third grid axis over the pass's rows; the mask `PB` rows over the cache for each first position (a `span` table) |
 | the mixer, the head, the sampler | | not run: a prompt's token before the last chooses nothing |
@@ -436,10 +436,18 @@ A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass 
 * **2.8 times cheaper a token, where 17.1 reckoned 8.** Kolibri's Q4_0 pass took 8 rows at twice a row's cost; this one takes 4 rows at about 1.4 times and 8 at 2.6. A row of x is read a float at a time at every code, which Q4_0's form also does; with that, 17.1's shared products are about 3 ms a token, not 1, and a pass's token about 8 ms (about 125 tokens a second). Loading x four floats at a time and the codes four bytes at a time is the next thing to try in this form.
 * Correct on this GPU with every E4M3 code against the interpreter (3.8e-6 of the peak, `cancho-gpu-metal-device run --in`), and on both emulators (`tests/given_emu.sh` section 5).
 
+### 17.2b The states the two phases share **[2026-12-05: a correction of 17.2, found writing P4a]**
+
+17.2 had the pass's convolutions and delta rule "carry the state in place". The session's phases do not allow it: `link`, `carry` and `alias` join two programs of one phase (`docs/resident.md` section 35), and a roll holds blocks the step stores *before* it reads them, where a state is read before it is written. Kolibri has no recurrence, so its pass needed none of this. Qwen4's state is 30 gated-delta layers' convolution windows (3 rows of 4 `NK` 128) and delta states (2 `NK` heads of 128 by 128), and the PLE's 9 rows; a pass must start from the step's and leave the step its own.
+
+**New session directive `share P.PARAM Q.PARAM`** (`docs/resident.md` section 35.1): the parameter `Q.PARAM` of a program of one phase *is* the buffer of `P.PARAM`, a resident parameter of a program of another phase, its first value P's file. Each phase carries into its own: the step's `carry A.ns -> A.cs`, the pass's `carry PA.ns -> PA.cs` with `share A.cs PA.cs`, so what one leaves the other reads. On a device a carry is already one buffer for the output and its destination (the kernels are safe in place), so the share puts the pass's group in the step's buffer and nothing is copied; on the CPU session the two parameters are one stretch of the interpreter's memory, and the carry copies into it as it does now.
+
+**The kernels**: one launch a layer for each of the three, over the pass's `PB` tokens in order, written for `PB` = 4 (the toy's) and 16 by `scripts/gen-qwen4-kernels.sh`: a token's output rows are the step's kernel's for that token, the state after the last token written once. The recurrence is the step's arithmetic in the step's order, so on the CPU session a pass's state is the steps' to the bit; on the GPU too, as the step's kernel's sums are per token.
+
 ### 17.3 Slices
 
 * **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.
-* **P4b. The phase** in `models/qwen4_step.model` and the toy model's test above.
+* **P4b. `share`** in both sessions with `tests/phase.sh`'s checks (17.2b), the recurrences over a pass's tokens, then **the phase** in `models/qwen4_step.model` and the toy model's test above.
 * **P4c. The host and the server**: `qwen4_gpu drive` and `qserve` send a prompt's tokens as passes while they can; the time of a prompt measured.
 
 ### 17.4 What it will not be
