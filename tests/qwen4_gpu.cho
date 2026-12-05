@@ -1,0 +1,728 @@
+edition 5;
+
+// `qwen4_gpu` -- the host side of Qwen4-35B-A3B (docs/qwen4.md, stage Q1), in cancho: the model's weights as Ollama's store keeps them (a manifest of layers, a safetensors blob
+// a tensor), each of the three formats decoded to what a device step reads.
+//
+//     qwen4_gpu tensor <store> <manifest> <name> <out>
+//     qwen4_gpu expert <store> <manifest> <name> <index> <out>
+//     qwen4_gpu scan   <store> <manifest>
+//
+// `store` is the directory that holds `blobs/`; `manifest` the manifest's file. `tensor` writes one tensor to `out`: an MXFP8 one (U32 words of four E4M3 bytes, a U8 scale to
+// every 32 values along a row, value `e4m3(code) * 2^(scale - 127)`) as f16, a row after another, each value exactly, but for one under f16's smallest step, which is written as the nearest f16 and counted (13 of the model's 2,088,239,104; docs/qwen4.md section 9);
+// a BF16 one as f32. `expert` writes one expert of an NVFP4 tensor of experts (`[experts, rows, columns / 8]` U32 words of eight 4-bit codes, the low one first; a U8 E4M3 scale
+// to every 16 values; an f32 scale an expert): `out`.q4 and `out`.s, the codes and the scales as they lie in the blob, `out`.g, the expert's scale once a row (what the device's
+// NVFP4 products read), and `out`.f32, the values themselves (`e2m1(code) * e4m3(scale) * the expert's scale`, rounded once to f32): the reference of a device test.
+// `scan` reads every tensor layer of the manifest: its header, its format and its shapes against each other, and every MXFP8 value's f16; it prints a line a format, with how many values were rounded.
+//
+// Exit 0; 1 with every refusal as `error[<rule>]: <message>` (qwen4-store, qwen4-read, qwen4-tensor, qwen4-code, qwen4-f16, qwen4-write, or the safetensors reader's own `st-`
+// rules: a byte range that is not its shape's, a blob shorter or longer than its header says); 2 for a usage mistake (`error[qwen4-usage]`). No file reaches a trap: a length is
+// checked against the bytes read before it is used, and a short read is a refusal.
+//
+// Built by scripts/build-qwen4.sh.
+
+import std.io;
+import std.json;
+import std.math;
+import mem;
+import text;
+import err;
+import fileio;
+import safetensors;
+import f32;
+
+fn words() -> [] int {
+    return 6000000;
+}
+
+// a chunk of codes read, its scales, and what is written of it (an NVFP4 chunk as f32 is eight times its bytes)
+fn in_cap() -> [] int {
+    return 2097152;
+}
+
+fn out_cap() -> [] int {
+    return 16777216;
+}
+
+// the manifest (16 MiB at most), a blob's header (1 MiB), the three scratches, and the names
+fn bytes_cap() -> [] int {
+    return 16777216 + 1048576 + 2 * in_cap() + out_cap() + 4194304;
+}
+
+fn d_u8() -> [] int {
+    return 1;
+}
+
+fn d_bf16() -> [] int {
+    return 8;
+}
+
+fn d_u32() -> [] int {
+    return 10;
+}
+
+fn d_f32() -> [] int {
+    return 11;
+}
+
+// The formats: what `kind_of` answers.
+fn k_other() -> [] int {
+    return 0;
+}
+
+fn k_fp8() -> [] int {
+    return 1;
+}
+
+fn k_fp4() -> [] int {
+    return 2;
+}
+
+fn k_bf16() -> [] int {
+    return 3;
+}
+
+// The store: `[the directory, the layers' names, their digests, their media types, the scratch's position]`, or -1 with a refusal.
+fn open_store[&m, &t, &f, &p, &q](m: &!m [int], t: &!t [byte], fs: &f Fs(""), dir: &p [byte], path: &q [byte]) -> [fs_read(""), file_read] int {
+    let store = text.from_bytes(m, t, dir);
+    let name = text.from_bytes(m, t, path);
+    let (hs, n, size) = fileio.prefix(m, t, fs, path, 16777216);
+    if hs < 0 || size > n {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "cannot read the manifest $ (16 MiB at most)", name));
+    }
+    let words_ = json.tape_len(t[hs..hs + n]);
+    if words_ > mem.room(m) - 1000000 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ has more values than this program takes", name));
+    }
+    let tape = mem.grab(m, words_);
+    if json.parse(t[hs..hs + n], m[tape..tape + words_]) < 0 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ is not JSON", name));
+    }
+    if !json.is_object(m[tape..tape + words_], 0) {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ is not an object", name));
+    }
+    let layers_node = json.get(t[hs..hs + n], m[tape..tape + words_], 0, "layers");
+    if layers_node < 0 || !json.is_array(m[tape..tape + words_], layers_node) {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest $ has no list of layers", name));
+    }
+    let names = mem.list(m);
+    let digests = mem.list(m);
+    let kinds = mem.list(m);
+    var e = layers_node + 1;
+    var i = 0;
+    while i < json.count(m[tape..tape + words_], layers_node) {
+        if json.is_object(m[tape..tape + words_], e) {
+            let nm = json.get(t[hs..hs + n], m[tape..tape + words_], e, "name");
+            let dg = json.get(t[hs..hs + n], m[tape..tape + words_], e, "digest");
+            let mt = json.get(t[hs..hs + n], m[tape..tape + words_], e, "mediaType");
+            if nm >= 0 && dg >= 0 && mt >= 0 && json.is_string(m[tape..tape + words_], nm) && json.is_string(m[tape..tape + words_], dg) && json.is_string(m[tape..tape + words_], mt) {
+                mem.push(m, names, text.handle(hs + m[tape + 3 * nm + 1], m[tape + 3 * nm + 2] - m[tape + 3 * nm + 1]));
+                mem.push(m, digests, text.handle(hs + m[tape + 3 * dg + 1], m[tape + 3 * dg + 2] - m[tape + 3 * dg + 1]));
+                mem.push(m, kinds, text.handle(hs + m[tape + 3 * mt + 1], m[tape + 3 * mt + 2] - m[tape + 3 * mt + 1]));
+            }
+        }
+        e = json.skip(m[tape..tape + words_], e);
+        i = i + 1;
+    }
+    let sc = m[mem.text_slot()];
+    m[mem.text_slot()] = sc + 2 * in_cap() + out_cap();
+    return mem.rec5(m, store, names, digests, kinds, sc);
+}
+
+// The blob of the store's layer `at`: `[its path, where its data begins, the header's record]`, or -1 with a refusal. The header is read into the text pool: a caller that reads
+// many resets the pool after each.
+fn open_blob[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, at: int) -> [fs_read(""), file_read] int {
+    let name = mem.get(m, m[store + 1], at);
+    let digest = mem.get(m, m[store + 2], at);
+    if !text.starts_with(t, digest, "sha256:") || text.size(digest) < 8 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the digest of `$` is not a sha256", name));
+    }
+    var k = 7;
+    while k < text.size(digest) {
+        let c = text.at(t, digest, k);
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+            return err.fail(m, t, "qwen4-store", text.f1(m, t, "the digest of `$` is not a sha256", name));
+        }
+        k = k + 1;
+    }
+    let path = text.f2(m, t, "$/blobs/sha256-$", m[store], text.sub(digest, 7, text.size(digest)));
+    let (hs, hn, hsize) = fileio.prefix(m, t, fs, text.bytes(t, path), 8 + safetensors.max_header());
+    if hs < 0 {
+        return err.fail(m, t, "qwen4-read", text.f2(m, t, "cannot read the blob of `$`, $", name, path));
+    }
+    let st = safetensors.parse(m, t, hs, hs + hn, hsize);
+    if st < 0 {
+        return 0 - 1;
+    }
+    return mem.rec3(m, path, 8 + m[st + safetensors.f_header()], st);
+}
+
+// The index of the layer named `name`, or -1 with a refusal.
+fn layer_of[&m, &t](m: &!m [int], t: &!t [byte], store: int, name: int) -> [] int {
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.eq(t, mem.get(m, m[store + 1], i), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return err.fail(m, t, "qwen4-store", text.f1(m, t, "the manifest has no layer `$`", name));
+}
+
+// A tensor's record in a blob's header by its name and a suffix, or -1 (no refusal).
+fn part[&m, &t](m: &!m [int], t: &!t [byte], blob: int, name: int, suffix: &static [byte]) -> [] int {
+    let want = text.cat(m, t, name, text.lit(m, t, suffix));
+    let list = m[m[blob + 2] + safetensors.f_list()];
+    var j = 0;
+    while j < mem.size(m, list) {
+        let r = mem.get(m, list, j);
+        if text.eq(t, m[r], want) {
+            return r;
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+fn dim[&m](m: &!m [int], r: int, i: int) -> [] int {
+    return mem.get(m, m[r + 2], i);
+}
+
+fn dims[&m](m: &!m [int], r: int) -> [] int {
+    return mem.size(m, m[r + 2]);
+}
+
+// Whether the blob's metadata says `quant_type` is `v`.
+fn quant_is[&m, &t](m: &!m [int], t: &!t [byte], blob: int, v: &static [byte]) -> [] bool {
+    let metas = m[m[blob + 2] + safetensors.f_meta()];
+    var j = 0;
+    while j < mem.size(m, metas) {
+        let r = mem.get(m, metas, j);
+        if text.is(t, m[r], "quant_type") && text.is(t, m[r + 1], v) {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+// The format of the blob's tensor `name` (its record `r`), its shapes checked against each other: a format, or -1 with a refusal.
+// MXFP8: U32 `[rows, columns / 4]` and U8 scales `[rows, columns / 32]`. NVFP4: U32 `[.., rows, columns / 8]`, U8 scales `[.., rows, columns / 16]` and an f32 scale for each
+// of the leading dimension, or one where there is none.
+fn kind_of[&m, &t](m: &!m [int], t: &!t [byte], blob: int, name: int, r: int) -> [] int {
+    let fp8 = quant_is(m, t, blob, "mxfp8");
+    let fp4 = quant_is(m, t, blob, "nvfp4");
+    if !fp8 && !fp4 {
+        if m[r + 1] == d_bf16() {
+            return k_bf16();
+        }
+        return k_other();
+    }
+    let s = part(m, t, blob, name, ".scale");
+    if s < 0 || m[s + 1] != d_u8() || m[r + 1] != d_u32() || dims(m, s) != dims(m, r) {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the quantised tensor `$` is not U32 words with U8 scales of as many dimensions", name));
+    }
+    let nd = dims(m, r);
+    if fp8 {
+        if nd != 2 || dim(m, r, 0) < 1 || dim(m, r, 1) < 8 || dim(m, r, 1) % 8 != 0 || dim(m, s, 0) != dim(m, r, 0) || dim(m, s, 1) * 8 != dim(m, r, 1) {
+            return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the MXFP8 tensor `$` has not a scale to every 32 values of a row", name));
+        }
+        return k_fp8();
+    }
+    let g = part(m, t, blob, name, ".global_scale");
+    if g < 0 || m[g + 1] != d_f32() || nd != 2 && nd != 3 {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the NVFP4 tensor `$` has not two or three dimensions and an f32 scale", name));
+    }
+    var good = dim(m, r, nd - 2) >= 1 && dim(m, r, nd - 1) >= 2 && dim(m, r, nd - 1) % 2 == 0 && dim(m, s, nd - 2) == dim(m, r, nd - 2) && dim(m, s, nd - 1) * 2 == dim(m, r, nd - 1);
+    if nd == 3 {
+        good = good && dim(m, r, 0) >= 1 && dim(m, s, 0) == dim(m, r, 0) && dims(m, g) == 1 && dim(m, g, 0) == dim(m, r, 0);
+    } else {
+        good = good && dims(m, g) == 0;
+    }
+    if !good {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "the NVFP4 tensor `$` has not a scale to every 16 values of a row and one to every expert", name));
+    }
+    return k_fp4();
+}
+
+// `n` bytes of the blob's data from `at` into `t[to..]`: 0, or -1 with a refusal.
+fn fetch[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), blob: int, at: int, to: int, n: int, what: int) -> [fs_read(""), file_read] int {
+    let got = fileio.read_at(t, fs, text.bytes(t, m[blob]), m[blob + 1] + at, to, n);
+    if got != n {
+        return err.fail(m, t, "qwen4-read", text.f1(m, t, "short read of `$`", what));
+    }
+    return 0;
+}
+
+fn write_all[&w, &b](file: &!w File, bytes: &b [byte]) -> [file_write] int {
+    var at = 0;
+    while at < len(bytes) {
+        match file_write(file, bytes[at..len(bytes)]) {
+            Done::Ok(n) => {
+                if n <= 0 {
+                    return 0 - 1;
+                }
+                at = at + n;
+            }
+            Done::Failed(e) => {
+                return 0 - 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// `t[at .. at + n]` to the file `path`, made or emptied when `fresh` and added to otherwise: 0, or -1 with a refusal.
+fn put[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), path: int, fresh: bool, at: int, n: int) -> [fs_write(""), file_write] int {
+    var status = 0 - 1;
+    if !fileio.covers(fs, text.bytes(t, path)) {
+        return err.fail(m, t, "qwen4-write", text.f1(m, t, "cannot write $", path));
+    }
+    if fresh {
+        match open_write(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    } else {
+        match open_append(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    }
+    if status != 0 {
+        return err.fail(m, t, "qwen4-write", text.f1(m, t, "cannot write $", path));
+    }
+    return 0;
+}
+
+// The f16 of one MXFP8 value, the E4M3 byte `code` under the scale byte `s`: its 16 bits, with bit 16 set when the value is under f16's smallest step and the bits are the nearest f16's; -1 for the code that is not a number; -2 for a value past f16's largest.
+// The value is `mant * 2^ex` with `mant` under 16, so the arithmetic is whole numbers.
+fn fp8_half(code: int, s: int) -> [] int {
+    let e = code >> 3 & 15;
+    let fr = code & 7;
+    let sign = (code >> 7 & 1) << 15;
+    if e == 15 && fr == 7 {
+        return 0 - 1;
+    }
+    var mant = fr;
+    var ex = s - 136;
+    if e != 0 {
+        mant = 8 + fr;
+        ex = e + s - 137;
+    }
+    if mant == 0 {
+        return sign;
+    }
+    var p = 3;
+    while mant >> p == 0 {
+        p = p - 1;
+    }
+    let top = ex + p;
+    if top > 15 {
+        return 0 - 2;
+    }
+    if top >= 0 - 14 {
+        return sign | top + 15 << 10 | mant << 10 - p & 1023;
+    }
+    let sh = ex + 24;
+    if sh >= 0 {
+        return sign | mant << sh;
+    }
+    // below f16's smallest step: the nearest f16, a tie to the even one, and bit 16 says it is not the value
+    let d = 0 - sh;
+    if d > 4 {
+        return sign | 65536;
+    }
+    var q = mant >> d;
+    let rest = mant & (1 << d) - 1;
+    let half = 1 << d - 1;
+    if rest > half || rest == half && q & 1 == 1 {
+        q = q + 1;
+    }
+    if rest == 0 {
+        return sign | q;
+    }
+    return sign | q | 65536;
+}
+
+// An MXFP8 tensor as f16: written to `path`, or only checked when `path` is negative. How many of its values are not exactly the f16 written (each is under f16's smallest
+// step, 2^-24, and is written as the nearest f16), or -1 with a refusal.
+fn fp8_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let s = part(m, t, blob, name, ".scale");
+    let rows = dim(m, r, 0);
+    let rb = 4 * dim(m, r, 1);
+    let sb = dim(m, s, 1);
+    if rb > in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "a row of `$` is longer than this program reads at once", name));
+    }
+    let codes = m[store + 4];
+    let scales = codes + in_cap();
+    let out = scales + in_cap();
+    var rounded = 0;
+    var done = 0;
+    while done < rows {
+        var k = in_cap() / rb;
+        if k > rows - done {
+            k = rows - done;
+        }
+        if fetch(m, t, fs, blob, m[r + 3] + done * rb, codes, k * rb, name) < 0 || fetch(m, t, fs, blob, m[s + 3] + done * sb, scales, k * sb, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k * rb {
+            let h = fp8_half(int_of(t[codes + i]), int_of(t[scales + i / 32]));
+            if h < 0 {
+                if h == 0 - 1 {
+                    return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a code that is not a number", name));
+                }
+                return err.fail(m, t, "qwen4-f16", text.f1(m, t, "`$` has a value past the largest f16", name));
+            }
+            rounded = rounded + (h >> 16);
+            t[out + 2 * i] = byte_of(h & 255);
+            t[out + 2 * i + 1] = byte_of(h >> 8 & 255);
+            i = i + 1;
+        }
+        if path >= 0 {
+            if put(m, t, fs, path, done == 0, out, 2 * k * rb) < 0 {
+                return 0 - 1;
+            }
+        }
+        done = done + k;
+    }
+    return rounded;
+}
+
+// A BF16 tensor as f32, to `path`: 0, or -1 with a refusal.
+fn bf16_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let total = m[r + 4] - m[r + 3];
+    let raw = m[store + 4];
+    let out = raw + 2 * in_cap();
+    var done = 0;
+    var first = true;
+    while done < total || first {
+        var k = total - done;
+        if k > in_cap() {
+            k = in_cap();
+        }
+        if fetch(m, t, fs, blob, m[r + 3] + done, raw, k, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k / 2 {
+            t[out + 4 * i] = byte_of(0);
+            t[out + 4 * i + 1] = byte_of(0);
+            t[out + 4 * i + 2] = t[raw + 2 * i];
+            t[out + 4 * i + 3] = t[raw + 2 * i + 1];
+            i = i + 1;
+        }
+        if put(m, t, fs, path, first, out, 2 * k) < 0 {
+            return 0 - 1;
+        }
+        first = false;
+        done = done + k;
+    }
+    return 0;
+}
+
+fn put32[&t](t: &!t [byte], at: int, b: int) -> [] int {
+    t[at] = byte_of(b & 255);
+    t[at + 1] = byte_of(b >> 8 & 255);
+    t[at + 2] = byte_of(b >> 16 & 255);
+    t[at + 3] = byte_of(b >> 24 & 255);
+    return 0;
+}
+
+// Expert `e` of an NVFP4 tensor of experts, to `base`.q4, .s, .g and .f32: 0, or -1 with a refusal.
+fn expert_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, e: int, base: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let s = part(m, t, blob, name, ".scale");
+    let g = part(m, t, blob, name, ".global_scale");
+    if dims(m, r) != 3 || e < 0 || e >= dim(m, r, 0) {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "`$` has no expert $", name, text.num(m, t, e)));
+    }
+    let rows = dim(m, r, 1);
+    let rb = 4 * dim(m, r, 2);
+    let sb = dim(m, s, 2);
+    if rb > in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "a row of `$` is longer than this program reads at once", name));
+    }
+    let codes = m[store + 4];
+    let scales = codes + in_cap();
+    let out = scales + in_cap();
+    if fetch(m, t, fs, blob, m[g + 3] + 4 * e, out, 4, name) < 0 {
+        return 0 - 1;
+    }
+    let gbits = int_of(t[out]) | int_of(t[out + 1]) << 8 | int_of(t[out + 2]) << 16 | int_of(t[out + 3]) << 24;
+    let gv = f32.from_bits32(gbits);
+    let pq = text.cat(m, t, base, text.lit(m, t, ".q4"));
+    let ps = text.cat(m, t, base, text.lit(m, t, ".s"));
+    let pg = text.cat(m, t, base, text.lit(m, t, ".g"));
+    let pf = text.cat(m, t, base, text.lit(m, t, ".f32"));
+    var done = 0;
+    while done < rows {
+        var k = in_cap() / rb;
+        if k > rows - done {
+            k = rows - done;
+        }
+        if fetch(m, t, fs, blob, m[r + 3] + (e * rows + done) * rb, codes, k * rb, name) < 0 || fetch(m, t, fs, blob, m[s + 3] + (e * rows + done) * sb, scales, k * sb, name) < 0 {
+            return 0 - 1;
+        }
+        if put(m, t, fs, pq, done == 0, codes, k * rb) < 0 || put(m, t, fs, ps, done == 0, scales, k * sb) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k {
+            put32(t, out + 4 * i, gbits);
+            i = i + 1;
+        }
+        if put(m, t, fs, pg, done == 0, out, 4 * k) < 0 {
+            return 0 - 1;
+        }
+        i = 0;
+        while i < k * rb {
+            let sc = int_of(t[scales + i / 8]);
+            if sc & 127 == 127 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a scale that is not a number", name));
+            }
+            let c = int_of(t[codes + i]);
+            let w = f32.e4m3(sc) * gv;
+            put32(t, out + 8 * i, f32.bits32(f32.round(f32.e2m1(c & 15) * w)));
+            put32(t, out + 8 * i + 4, f32.bits32(f32.round(f32.e2m1(c >> 4) * w)));
+            i = i + 1;
+        }
+        if put(m, t, fs, pf, done == 0, out, 8 * k * rb) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return 0;
+}
+
+fn count_of[&t](t: &!t [byte], h: int) -> [] int {
+    var v = 0;
+    var digits = text.size(h) > 0 && text.size(h) < 8;
+    var k = 0;
+    while digits && k < text.size(h) {
+        let c = text.at(t, h, k);
+        digits = c >= 48 && c <= 57;
+        v = v * 10 + c - 48;
+        k = k + 1;
+    }
+    if !digits {
+        return 0 - 1;
+    }
+    return v;
+}
+
+// The store, the layer named by argument 4, its blob and its tensor's record and format: `[store, blob, name, record, format]`, or -1 with a refusal.
+fn named[&m, &t, &f, &a](m: &!m [int], t: &!t [byte], fs: &f Fs(""), args: &a Args) -> [fs_read(""), file_read, args] int {
+    let store = open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    let name = text.from_bytes(m, t, arg(args, 4));
+    let at = layer_of(m, t, store, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    let blob = open_blob(m, t, fs, store, at);
+    if blob < 0 {
+        return 0 - 1;
+    }
+    let r = part(m, t, blob, name, "");
+    if r < 0 {
+        return err.fail(m, t, "qwen4-store", text.f1(m, t, "the blob of `$` does not hold it", name));
+    }
+    let kind = kind_of(m, t, blob, name, r);
+    if kind < 0 {
+        return 0 - 1;
+    }
+    return mem.rec5(m, store, blob, name, r, kind);
+}
+
+fn tensor[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let n = named(m, t, fs, args);
+    if n < 0 {
+        return 0 - 1;
+    }
+    let path = text.from_bytes(m, t, arg(args, 5));
+    if m[n + 4] == k_fp8() {
+        let rounded = fp8_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], path);
+        if rounded < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n3(m, t, "mxfp8 $ by $ as f16, $ rounded\n", dim(m, m[n + 3], 0), 4 * dim(m, m[n + 3], 1), rounded)));
+        return 0;
+    }
+    if m[n + 4] == k_bf16() {
+        if bf16_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], path) < 0 {
+            return 0 - 1;
+        }
+        io.write_all(io, text.bytes(t, text.n1(m, t, "bf16 $ values as f32\n", (m[m[n + 3] + 4] - m[m[n + 3] + 3]) / 2)));
+        return 0;
+    }
+    return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is neither MXFP8 nor BF16 (an NVFP4 tensor is read an expert at a time)", m[n + 2]));
+}
+
+fn expert[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let e = count_of(t, text.from_bytes(m, t, arg(args, 5)));
+    if e < 0 {
+        return 0 - 2;
+    }
+    let n = named(m, t, fs, args);
+    if n < 0 {
+        return 0 - 1;
+    }
+    if m[n + 4] != k_fp4() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "`$` is not NVFP4", m[n + 2]));
+    }
+    if expert_out(m, t, fs, m[n], m[n + 1], m[n + 2], m[n + 3], e, text.from_bytes(m, t, arg(args, 6))) < 0 {
+        return 0 - 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "nvfp4 expert $: $ by $\n", e, dim(m, m[n + 3], 1), 8 * dim(m, m[n + 3], 2))));
+    return 0;
+}
+
+fn scan[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let store = open_store(m, t, fs, arg(args, 2), arg(args, 3));
+    if store < 0 {
+        return 0 - 1;
+    }
+    // tensors and values of each format: other, MXFP8, NVFP4, BF16
+    let tn = mem.grab(m, 4);
+    let vn = mem.grab(m, 4);
+    let mark = m[mem.top_slot()];
+    let tmark = m[mem.text_slot()];
+    var rounded = 0;
+    var i = 0;
+    while i < mem.size(m, m[store + 1]) {
+        if text.is(t, mem.get(m, m[store + 3], i), "application/vnd.ollama.image.tensor") {
+            let name = mem.get(m, m[store + 1], i);
+            let blob = open_blob(m, t, fs, store, i);
+            if blob < 0 {
+                return 0 - 1;
+            }
+            let r = part(m, t, blob, name, "");
+            if r < 0 {
+                return err.fail(m, t, "qwen4-store", text.f1(m, t, "the blob of `$` does not hold it", name));
+            }
+            let kind = kind_of(m, t, blob, name, r);
+            if kind < 0 {
+                return 0 - 1;
+            }
+            var values = mem.product(m, m[r + 2]);
+            if kind == k_fp8() {
+                values = 4 * values;
+                let n = fp8_out(m, t, fs, store, blob, name, r, 0 - 1);
+                if n < 0 {
+                    return 0 - 1;
+                }
+                rounded = rounded + n;
+            } else if kind == k_fp4() {
+                values = 8 * values;
+            }
+            m[tn + kind] = m[tn + kind] + 1;
+            m[vn + kind] = m[vn + kind] + values;
+            mem.release_to(m, mark);
+            m[mem.text_slot()] = tmark;
+        }
+        i = i + 1;
+    }
+    io.write_all(io, text.bytes(t, text.n3(m, t, "mxfp8 $ tensors, $ values, $ of them rounded to f16\n", m[tn + 1], m[vn + 1], rounded)));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "nvfp4 $ tensors, $ values\n", m[tn + 2], m[vn + 2])));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "bf16 $ tensors, $ values\n", m[tn + 3], m[vn + 3])));
+    io.write_all(io, text.bytes(t, text.n2(m, t, "other $ tensors, $ values\n", m[tn], m[vn])));
+    return 0;
+}
+
+fn is_word[&a](x: &a [byte], y: &static [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if int_of(x[i]) != int_of(y[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn report[&m, &t, &i](m: &!m [int], t: &!t [byte], io: &!i Io) -> [err_write] int {
+    var i = 0;
+    while i < err.count(m) {
+        let (rule, msg) = err.nth(m, i);
+        io.error_all(io, "error[");
+        io.error_all(io, text.bytes(t, rule));
+        io.error_all(io, "]: ");
+        io.error_all(io, text.bytes(t, msg));
+        io.error_all(io, "\n");
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, err_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    var status = 0 - 2;
+    if arg_count(args) == 6 && is_word(arg(args, 1), "tensor") {
+        status = tensor(m, t, io, fs, args);
+    } else if arg_count(args) == 7 && is_word(arg(args, 1), "expert") {
+        status = expert(m, t, io, fs, args);
+    } else if arg_count(args) == 4 && is_word(arg(args, 1), "scan") {
+        status = scan(m, t, io, fs, args);
+    }
+    if status == 0 - 2 {
+        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest>\n");
+        return 2;
+    }
+    if status < 0 || err.failed(m) {
+        return report(m, t, io);
+    }
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(ffi);
+    release(net);
+    release(clock);
+    var status = 0;
+    borrow mut heap as &!h in {
+        var mb = box_slice(h, words(), 0);
+        var tb = box_slice(h, bytes_cap(), byte_of(0));
+        borrow mut mb as &!mr in {
+            borrow mut tb as &!tr in {
+                let m = contents(mr);
+                let t = contents(tr);
+                mem.init(m);
+                borrow mut io as &!i in {
+                    borrow fs as &f in {
+                        borrow args as &a in {
+                            status = run(m, t, i, f, a);
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(fs);
+    release(args);
+    return status;
+}
