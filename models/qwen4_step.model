@@ -226,15 +226,6 @@ block attn(i)
     link H${2 * i}v.y -> A${i}out.v
 end
 
-# an NVFP4 product named n of r rows of c for layer i, its matrix the block of the tables `pre` that slot `pick` of the layer's M${i}pk.idx names
-block fp4(n, src, i, pre, r, c, pick)
-    program $n $CHX/matvec_fp4_rows.chx n=$r k=$c
-    link $src -> $n.x
-    table $n.wq $W/m$i.$pre.q4 $NE $I8 by M${i}pk.idx $pick
-    table $n.ws $W/m$i.$pre.s $NE $I8 by M${i}pk.idx $pick
-    table $n.wg $W/m$i.$pre.g $NE $F32 by M${i}pk.idx $pick
-end
-
 # the MLP half of layer i (section 10): M${i}out.ho is the streams after the layer
 block mlp(i)
     use hyper(2 * i + 1, "m$i", 1)
@@ -252,20 +243,21 @@ block mlp(i)
     link M${i}rt.y -> M${i}pk.lg
     resident M${i}pk.ar $W/m$i.ar.f32 $F32
     resident M${i}pk.sl $W/m$i.sl.f32 $F32
-    repeat j in 0 .. K
-        use fp4("M${i}E${j}_gu", "H${2 * i + 1}m.y", i, "ex.gu", 2 * EH, D, j)
-        program M${i}E${j}_a $CHX/swiglu_halves.chx n=$EH
-        link M${i}E${j}_gu.y -> M${i}E${j}_a.gu
-        use fp4("M${i}E${j}_y", "M${i}E${j}_a.y", i, "ex.down", D, EH, j)
-        program M${i}m$j $CHX/axpy_slot.chx n=$D bn=$BN k=$K j=$j
-        if j == 0
-            resident M${i}m0.m $W/m$i.zero_d.f32 $F32
-        else
-            link M${i}m${j - 1}.mo -> M${i}m$j.m
-        end
-        link M${i}E${j}_y.y -> M${i}m$j.y
-        link M${i}pk.wt -> M${i}m$j.wt
-    end
+    # the K experts the router chose, read by the two kernels themselves from M${i}pk.idx (section 16, P1): their matrices resident, all NE of each, and nothing read back
+    program M${i}eg $CHX/expert${K}_gu_fp4.chx n=$EH k=$D ne=$NE
+    link H${2 * i + 1}m.y -> M${i}eg.x
+    resident M${i}eg.q $W/m$i.ex.gu.q4 $I8
+    resident M${i}eg.s $W/m$i.ex.gu.s $I8
+    resident M${i}eg.g $W/m$i.ex.gu.g $F32
+    link M${i}pk.idx -> M${i}eg.sel
+    program M${i}ed $CHX/expert${K}_down_fp4.chx n=$D k=$EH ne=$NE
+    link M${i}eg.y -> M${i}ed.a
+    resident M${i}ed.q $W/m$i.ex.down.q4 $I8
+    resident M${i}ed.s $W/m$i.ex.down.s $I8
+    resident M${i}ed.g $W/m$i.ex.down.g $F32
+    link M${i}pk.wt -> M${i}ed.wt
+    resident M${i}ed.m $W/m$i.zero_d.f32 $F32
+    link M${i}pk.idx -> M${i}ed.sel
     program M${i}sg $CHX/matvec_rows_f16.chx n=$EH k=$D
     link H${2 * i + 1}m.y -> M${i}sg.x
     resident M${i}sg.w $W/m$i.sh.gate.f16 $F16
@@ -282,7 +274,7 @@ block mlp(i)
     link H${2 * i + 1}m.y -> M${i}sv.x
     resident M${i}sv.w $W/m$i.sh.gate1.f16 $F16
     program M${i}ms $CHX/axpy_gate.chx n=$D bn=$BN
-    link M${i}m${K - 1}.mo -> M${i}ms.m
+    link M${i}ed.mo -> M${i}ms.m
     link M${i}sd.y -> M${i}ms.y
     link M${i}sv.y -> M${i}ms.v
     program M${i}out $CHX/hc_ret4.chx n=$D bn=$BN

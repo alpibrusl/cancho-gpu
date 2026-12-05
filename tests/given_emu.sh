@@ -5,6 +5,7 @@
 #  1. pick_block.chx (docs/kolibri.md section 26): blocks picked by numbers that are in range, past it on either side, and between two whole numbers;
 #  2. matvec_i8_rows.chx (section 25): codes over the whole range of a signed byte, a scale a group, a scale a row;
 #  3. expert2_gu.chx, expert2_down.chx, expert2_down41.chx: a token's experts picked out of tables whose every expert is other numbers.
+#  4. expert8_gu_fp4.chx, expert8_down_fp4.chx (docs/qwen4.md section 16, P1): Qwen4's eight experts picked out of twelve NVFP4 experts, every one other codes, scales and row scales.
 # CUDA's emulator, then HIP's. Needs scripts/build-emu.sh and scripts/build-device.sh.
 set -u
 cd "$(dirname "$0")/.."
@@ -71,6 +72,29 @@ for be in cuda hip; do
     dev $be tests/chx/$k.chx r=4 b=1 n=64 k=32 ne=8 $DN --in sel "$T/sel8b.txt" --out mo
     if [ "$(tail -1 "$T/out.txt")" != "$(tail -1 "$T/picked.txt")" ]; then echo "ok   $be: and another second expert gives another row"; else echo "FAIL $be: $k does not follow its second pick"; fail=1; fi
   done
+  # --- 4. Qwen4's eight of twelve NVFP4 experts: codes over every byte, E4M3 scales of 2^-4 to 2^-1 (bytes 32 to 63, no NaN), a row scale a row of every expert
+  awk 'BEGIN { for (r = 0; r < 384; r++) for (c = 0; c < 32; c++) printf "%d ", (r * 41 + c * 59 + int(r / 32) * 17) % 256 - 128; print "" }' > "$T/fq.txt"
+  awk 'BEGIN { for (r = 0; r < 384; r++) for (c = 0; c < 4; c++) printf "%d ", 32 + (r * 7 + c * 11) % 32; print "" }' > "$T/fs.txt"
+  nums 384 13 17 16 > "$T/fg.txt"; nums 64 7 23 16 > "$T/fx.txt"
+  echo "9 2 11 0 5 7 3 10" > "$T/sel12.txt"
+  FG="--in x $T/fx.txt --in q $T/fq.txt --in s $T/fs.txt --in g $T/fg.txt"
+  dev $be tests/chx/expert8_gu_fp4.chx n=16 k=64 ne=12 $FG --in sel "$T/sel12.txt" --out y
+  agrees "$be: expert8_gu_fp4 with eight of twelve experts is the interpreter's" 0.00001
+  cp "$T/out.txt" "$T/picked.txt"
+  echo "2 9 11 0 5 7 3 10" > "$T/sel12.txt"
+  dev $be tests/chx/expert8_gu_fp4.chx n=16 k=64 ne=12 $FG --in sel "$T/sel12.txt" --out y
+  if [ "$(tail -1 "$T/out.txt" | awk '{ for (i = 17; i <= 32; i++) printf "%s ", $i; for (i = 1; i <= 16; i++) printf "%s ", $i; for (i = 33; i <= NF; i++) printf "%s ", $i }')" = "$(tail -1 "$T/picked.txt" | awk '{ for (i = 1; i <= NF; i++) printf "%s ", $i }')" ] && [ "$(tail -1 "$T/out.txt")" != "$(tail -1 "$T/picked.txt")" ]; then echo "ok   $be: and its first two picks swapped swap its first two rows"; else echo "FAIL $be: expert8_gu_fp4 does not follow its picks"; fail=1; fi
+  awk 'BEGIN { for (r = 0; r < 384; r++) for (c = 0; c < 8; c++) printf "%d ", (r * 43 + c * 31 + int(r / 32) * 29) % 256 - 128; print "" }' > "$T/dq8.txt"
+  awk 'BEGIN { for (r = 0; r < 384; r++) printf "%d ", 32 + (r * 5) % 32; print "" }' > "$T/ds8.txt"
+  nums 128 7 23 16 > "$T/a8.txt"; nums 384 11 13 16 > "$T/dg8.txt"; echo "0.31 0.22 0.15 0.1 0.08 0.06 0.05 0.03" > "$T/wt8.txt"; nums 32 5 19 16 > "$T/m32.txt"
+  echo "9 2 11 0 5 7 3 10" > "$T/sel12.txt"
+  FD="--in a $T/a8.txt --in q $T/dq8.txt --in s $T/ds8.txt --in g $T/dg8.txt --in wt $T/wt8.txt --in m $T/m32.txt"
+  dev $be tests/chx/expert8_down_fp4.chx n=32 k=16 ne=12 $FD --in sel "$T/sel12.txt" --out mo
+  agrees "$be: expert8_down_fp4 with eight of twelve experts is the interpreter's" 0.00001
+  cp "$T/out.txt" "$T/picked.txt"
+  echo "9 2 11 0 5 7 3 1" > "$T/sel12.txt"
+  dev $be tests/chx/expert8_down_fp4.chx n=32 k=16 ne=12 $FD --in sel "$T/sel12.txt" --out mo
+  if [ "$(tail -1 "$T/out.txt")" != "$(tail -1 "$T/picked.txt")" ]; then echo "ok   $be: and another last expert gives another row"; else echo "FAIL $be: expert8_down_fp4 does not follow its last pick"; fail=1; fi
 done
 if [ $fail -ne 0 ]; then echo "FAIL given_emu"; exit 1; fi
 echo "given_emu: ok"

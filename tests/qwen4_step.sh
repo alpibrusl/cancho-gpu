@@ -133,6 +133,14 @@ gmutant() { # name, a kernel's file or `model`, the text, what replaces it
   elif [ -s "$T/serr.txt" ] || [ ! -s "$T/ans.txt" ]; then echo "FAIL the mutant did not run: $1: $(head -c 200 "$T/serr.txt")"; fail=1
   else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 120))"; fi
 }
+# the experts picked in the kernels (section 16, P1): the files are the generator's, and four mutants of them
+mkdir "$T/gen"; sh scripts/gen-qwen4-kernels.sh "$T/gen"; genbad=""
+for f in "$T"/gen/*.chx; do cmp -s "$f" "tests/chx/$(basename "$f")" || genbad="$genbad $(basename "$f")"; done
+if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 2 ]; then echo "ok   the 2 kernels of scripts/gen-qwen4-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-qwen4-kernels.sh writes:$genbad"; fail=1; fi
+gmutant "every expert's gate and up from slot 0's choice" expert8_gu_fp4.chx 'from sel\[3\]' 'from sel[0]'
+gmutant "an expert's up rows where its gate rows are" expert8_gu_fp4.chx 'let d2 = load q\[p2 \* 2 \* n + n + i' 'let d2 = load q[p2 * 2 * n + 0 + i'
+gmutant "an expert's down product from slot 0's choice" expert8_down_fp4.chx 'pick p5 under ne from sel\[5\]' 'pick p5 under ne from sel[0]'
+gmutant "slot 1's down product weighed by slot 0's weight" expert8_down_fp4.chx 'load wt\[1, 0' 'load wt[0, 0'
 gmutant "the head's rows where the embedding is read" model 'table emb.x $W/emb.f16' 'table emb.x $W/head.f16'
 gmutant "the embedding in the first stream alone" emb_streams.chx 'store b -> y\[i, 0\]' 'store b -> y[0, 0]'
 gmutant "the PLE's value from layer 0's mixed row and not the request's rows" model 'link pe.y -> Pv.x' 'link H0m.y -> Pv.x'

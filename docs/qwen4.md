@@ -76,7 +76,7 @@ Ollama gives tokens, not the stream after a layer. So there are two references, 
 * **On the device: about 26 GB.** The experts stay 4-bit, 18.1 GB; the MXFP8 as f16, 4.3 GB; the BF16 of the text model as f16, 1.5 GB; MTP, 1.7 GB, only from Q7. Under Metal's 55.7 GB working set with room.
 * **The n-gram table stays in the file.** A token reads 16 rows of 64 bytes and 8 of scales from 11.5 GB: the host reads them at offsets it computes and writes 2,048 values to the device. Nothing of the table is uploaded.
 * **A token reads about 3.3 billion weights**, which is what "A3B" names. A linear layer: 8 experts 25.2 M, the shared one 3.1 M, the router 0.5 M, two hyper-connections 8.5 M, the attention 33.7 M: 71 M. A full-attention layer 66 M. Forty layers 2.8 billion, the head 0.51 billion. As bytes: 0.5 GB of 4-bit experts and 4.6 GB of f16, 5.1 GB a token; with the MXFP8 read as bytes it would be 2.8 GB.
-* **Speed is not predicted.** Ollama's 43.7 tokens a second on this machine is the number to compare with when Q4 runs. Kolibri's step, a model of the same shape, took 77 ms when it first ran and 42 later (`docs/kolibri.md` sections 11 and 17).
+* **Speed is not predicted.** Ollama's 43.7 tokens a second on this machine is the number to compare with when Q4 runs. **[Corrected in section 16: measured again, Ollama generates at 68 to 83 tokens a second here; the 43.7 was not measured on an idle GPU, and is not the number to compare with.]** Kolibri's step, a model of the same shape, took 77 ms when it first ran and 42 later (`docs/kolibri.md` sections 11 and 17).
 * **The context.** The delta states are 30 x 32 x 128 x 128 f32, 63 MB whatever the length. A full-attention layer keeps a key and a value of 512 each a position: 10 layers, f32, 41 KB a position, 0.67 GB at 16,384 positions and 43 GB at the configuration's 1,048,576. This plan stops at 16,384, where Kolibri's server stops; the model's million is not claimed.
 
 ## 5. Stages, each a gate
@@ -324,3 +324,43 @@ No kernel of this model has run. Section 1 is a reading of code and of headers, 
 * **In the gate also**: `tests/qwen4_step.sh` runs the toy model with `CAND=1` (57 checks): every step answers its chunk's base and 64 candidates that are its logits, and the ids are the run's without; a mutant that gathers from the arg max's ranks is killed. **What that does not hold**: the toy's vocabulary is one chunk of 64, so which chunks are gathered of many is held by the kernels' own cases (`rank_idx`, `rank_onehot`, `gather_chunks`, `docs/kolibri.md` section 14) and, on this model, by the 52 steps above, by hand. The three kernels at this model's sizes are in `tests/cases.txt`, and pass both emulators.
 * **The two tables the gather reads** (`ciota.f32`, `cslot.f32`: 3,880 and 64 numbers) are written by `qwen4_gpu tables` with the run's angles, not by `layers`: the 23.4 GB of weights already written are not written again.
 * **Not done**: the bound against a reference's sampler on the reference's logits (Kolibri's section 14 did that; here the candidates are held to the device's own logits, and those to the reference in section 12); a repetition or presence penalty (`repeat_penalty`, `presence_penalty`, `frequency_penalty` are read past, and the file names none); `min_p`; a `top_k` over 64; a stream; Q6.
+
+## 16. Toward Ollama's speed: where a step goes, and the stages (design, 2026-12-05)
+
+**Ollama on this machine, measured again** (`qwen4:35b-a3b-nvfp4`, temperature 0, `think: false`, six answers of 300 tokens to three prompts; the CPU was busy with another project's long jobs, the GPU was not): **68 to 83 tokens a second** generating, 12.0 to 14.7 ms a token; a prompt of 1,890 tokens read in 2.16 s, **875 tokens a second**. Here: 35.2 ms a step (28 tokens a second) and a prompt at a step a token, so the same 30 tokens a second reading. Generating is 2.4 to 2.9 times Ollama's time; reading a prompt is 29 times. (Section 4's 43.7 for Ollama is corrected by this.)
+
+**Where a step goes [measured, `models/qwen4_step.model`, `GEN=1`, the Metal session, a request a step]**, as `docs/qwen35.md` section 5 measured Qwen3.8's:
+
+| | ms a step |
+|---|---|
+| a step (129 new tokens less 1, twice: 35.1 and 35.4) | **35.2** |
+| every kernel a no-op (`CANCHOGPU_NOOP=`): the launches, their barriers, the waits, the host between | **16.1** |
+| serial dispatch (`CANCHOGPU_SERIAL=1`) | 42.4 |
+| the kernels' GPU time, each launch alone (`CANCHOGPU_PROFILE=2`, 33 steps; overstates small kernels by their launch) | 29.2, over **2,643 launches** |
+
+* **A step waits 41 times.** Each layer's experts are tables picked `by M<i>pk.idx`, so the session commits what it has encoded, waits for the router, reads its eight ids back and binds the experts' blocks (`device/msession.cho`): 40 waits, and one for the embedding's row. While the host binds, the GPU has nothing. Kolibri had the same, 48 waits, and section 26 of `docs/kolibri.md` removed them: **its step went from 27.3 to 19.8 ms**.
+* **The MLP half is 48 launches a layer, 32 of them the experts**: for each of eight, its gate and up product, the activation, its down product, its weighted sum.
+* **A step reads about 5.6 GB**, from the profile's shapes: the experts' NVFP4 0.57 GB; the MXFP8 matrices widened to f16 when they were written, and the BF16 ones, 4.2 GB (the head 1.0 GB of it); the full-attention layers' query, key and value products in **f32**, 0.9 GB. At the chip's 546 GB/s that is 10.3 ms. As the store holds them (a byte a value and a scale a 32 for MXFP8), about 2.9 GB, 5.3 ms. Ollama's 12 to 14.7 ms is consistent with reading them as stored.
+* **The biggest kernels by GPU time a step**: the experts' gate and up 3.2 ms and down 2.3 (640 launches), the gated-delta layers' input product (8,192 x 2,048 f16) 2.2, the head 2.0, the hyper-connections' products 3.0, the full layers' f32 query 1.3.
+
+**The stages**, each its own PR, each measured as the table above is, in this order because each one's gain is measured and the next one's is not yet:
+
+* **P1. The experts picked in the kernel, eight a launch** (Kolibri section 26 with NVFP4). `expert8_gu_fp4.chx`: the eight experts' gate and up products and the activation, the experts' matrices resident (all 256 of each layer, as the tables already were on the device), the eight read by `pick` from the router's `idx`. `expert8_down_fp4.chx`: their down products weighed by the router's weights and summed. Written by `scripts/gen-qwen4-kernels.sh`, as Kolibri's are, and held to it by the gate. **What it removes**: 40 of the 41 waits and 1,200 of the 2,643 launches (32 a layer become 2). **What it does not change**: the arithmetic (the same blocks, the same products; the sum of the eight in another order, so the last bits: held to the step before within 1e-5, and the ids on the real model the same). **Estimate, not a claim**: the no-op floor falls by more than Kolibri's 7.5 ms, since this step has more launches to lose; the step to about 25 ms.
+
+  **P1 measured [2026-12-05, M4 Max, the lighthouse prompt, the same run as the table above; the CPU busy with the same other jobs]:**
+
+  | | before P1 | P1 |
+  |---|---|---|
+  | a step | 35.2 ms | **23.5 to 25.3 ms** (40 to 43 tokens a second) |
+  | every kernel a no-op | 16.1 ms | **5.9 ms** |
+  | waits a step | 41 | 2 |
+  | launches a step | 2,643 | 1,443 |
+  | the kernels' GPU time, each launch alone | 29.2 ms | about 21.0 ms (the experts: gate and up 2.1, down 1.0, from 5.5) |
+
+  The real model's answers are unchanged: the same 64 and 96 ids greedy, and the logits within 2.5e-5 of the step before's, of a largest logit of 39.8 (the eight experts summed in one kernel's order rather than eight launches'). The estimate held: the floor fell 10.2 ms, the step about 11. What is left is mostly the kernels' own time, which is P2's: 21 ms of GPU time against Ollama's 12 to 14.7 ms a token. The given-inputs test (`tests/given_emu.sh` section 4) runs both kernels on the emulators with eight of twelve experts, each other codes, and checks that a swapped pick swaps the rows and a changed last pick changes the sum, since the generated inputs of `tests/cases.txt` pick expert 0 eight times.
+* **P2. The bytes as the store holds them.** An MXFP8 product that reads a byte a value and its block's scale (a new `dequant_mx8` beside `dequant_fp4`), for every MXFP8 matrix and the head; the f32 products of the full layers to it as well. 5.6 GB a step to about 2.9. Larger: a new operation of the kernel language in its three dialects and the interpreter.
+* **P3. Launches that do not depend on the one before run together.** The Metal session marks a launch that reads nothing written since the last barrier (`cgpu_overlap`), from the model file's links: Qwen3.8's runner did this by hand and Qwen3.8's step gained from it. For every model the session runs, not only this one.
+* **P4. A prompt read several tokens a pass**, as Kolibri's passes of 16 (`docs/kolibri.md` section 20): the weights read once for the pass. This is the 29 times.
+* **P5. Drafts by the model's own MTP head**, as Qwen3.8's (`docs/qwen35.md` section 5): more tokens a pass, once a pass is at its floor. Qwen3.8's speculative step is how it came to Ollama's tokens a second (43.6 against 45.5); a faster pass alone did not.
+
+**What is not claimed**: that P1 to P5 reach Ollama's time; each stage measures what it gave, and this section is corrected in place by what they measure.

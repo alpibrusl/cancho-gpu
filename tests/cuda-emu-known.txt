@@ -69,3 +69,5 @@ attention_scores_rows_nr=16_nkv=4_g=6_t=16384_ts=32_d=256_tmax=16384|noref|the i
 matvec_rows_f16_n=8192_k=2048|noref|the interpreter's memory cannot hold the tensors (Qwen4-35B-A3B's projection of 2,048 to 8,192, docs/qwen4.md 11)
 matvec_rows_n=8192_k=2048|noref|the interpreter's memory cannot hold the tensors (Qwen4-35B-A3B's projection of 2,048 to 8,192, docs/qwen4.md 11)
 matvec_rows_f16_n=248320_k=2048|noref|the interpreter's memory cannot hold the tensors (Qwen4-35B-A3B's head, 248,320 rows of 2,048: docs/qwen4.md 12)
+expert8_gu_fp4_n=512_k=2048_ne=256|noref|the interpreter's memory cannot hold the tensors (all 256 experts of a layer)
+expert8_down_fp4_n=2048_k=512_ne=256|noref|the interpreter's memory cannot hold the tensors (all 256 experts of a layer)
