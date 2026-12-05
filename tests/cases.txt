@@ -857,3 +857,13 @@ tests/chx/attn_gate_q.chx r=16 n=256
 tests/chx/qkv_split2.chx nk=2 --run
 tests/chx/gated_norm_sig.chx h=4 n=128 eps=0.000001 --run
 tests/chx/attention_scores_ps.chx nkv=2 g=2 t=8 ts=4 d=64 scale=0.125 --run
+# Q4 (docs/qwen4.md section 12): Qwen4-35B-A3B's PLE and its head. ple_gate: a stream's key . query, its signed square root, the sigmoid times the value; conv_step_d3: conv_step with its taps three
+# steps apart; add3: three rows summed; and the f16 products of the PLE and of the head at this model's shapes. Held in a toy model of four layers to awk's double arithmetic by tests/qwen4_step.sh, with mutants.
+tests/chx/ple_gate.chx n=2048 r=0.02209708691207961
+tests/chx/conv_step_d3.chx c=8192
+tests/chx/add3.chx n=8192 bn=256
+tests/chx/matvec_rows_f16.chx n=2048 k=2048
+tests/chx/matvec_rows_f16.chx n=248320 k=2048
+tests/chx/ple_gate.chx n=64 r=0.125 --run
+tests/chx/conv_step_d3.chx c=512 --run
+tests/chx/add3.chx n=64 bn=16 --run

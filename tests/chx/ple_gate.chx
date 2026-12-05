@@ -1,0 +1,38 @@
+// The gate of Qwen4's PLE (docs/qwen4.md section 12), a stream a threadgroup: k and q are the four streams' normed keys and queries, v the value all four share, r = n^-1/2.
+//
+//     g = (k . q) r;   gv = sigmoid(sign(g) sqrt(max(|g|, 1e-6))) v
+//
+// The sign is 2 step(g) - 1, so a g that is exactly 0 counts as negative, where the reference's sign is 0: sigmoid(-1e-3) for its sigmoid(0). The square root is m rsqrt(m),
+// the maximum m = |g| + relu(1e-6 - |g|).
+algo ple_gate(n, r)
+  in  k:  f32[1, 4 * n]
+  in  q:  f32[1, 4 * n]
+  in  v:  f32[1, n]
+  out gv: f32[1, 4 * n]
+{
+  grid s over 4
+  let kt = load k[0, s * n ; 1, n]
+  let qt = load q[0, s * n ; 1, n]
+  let pr = kt * qt
+  let dt = rowsum pr
+  let g  = dt * r
+  let st = step &g
+  let s2 = st * 2
+  let sn = s2 - 1
+  let ab = g * &sn
+  let z  = zeros f32[1]
+  let na = z - &ab
+  let df = na + 0.000001
+  let rl = relu df
+  let mx = ab + rl
+  let rs = rsqrt &mx
+  let sq = mx * rs
+  let sg = sq * sn
+  let gt = sigmoid sg
+  let vt = load v
+  store vt * gt -> gv[0, s * n]
+}
+
+schedule ple_gate for apple-m-series { threads 256 }
+schedule ple_gate for nvidia-ada     { threads 256 }
+schedule ple_gate for amd-cdna3      { threads 256 }
