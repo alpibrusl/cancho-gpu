@@ -1418,4 +1418,4 @@ share P.PARAM Q.PARAM
 
 Refused (`session`, with the line): `share` without two `PROGRAM.PARAM`; a program or parameter that does not exist; `P` and `Q` of one phase (a `link` or `carry` joins those); `Q` listed before `P`; `P.PARAM` not resident or itself a share's `Q`; `Q.PARAM` an output, or given a value by another directive, or shared twice; the two of another size or element type.
 
-`tests/phase.sh`: each set of programs adds to a carried sum that the two share: steps and the phase's repetitions in the orders above give the shared count, and the refusals; mutants: a share that is not one buffer (each phase counting alone), a carry into the share skipped.
+`tests/phase.sh` (63 checks, the same on the Metal session by hand): the session's own program and the phase's each add 1 to a count they share, through steps, repetitions of the phase and `seek`, and the 13 refusals. Mutant, by hand, on both sessions: a share that is not one buffer (each phase counting alone) is killed by both counts.

@@ -16,6 +16,7 @@ import cli;
 import devcodec;
 import fileio;
 import session;
+import phase;
 import ckpt;
 import metal;
 
@@ -208,6 +209,19 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                     shared = buffer_of(m, bufs, m[al], m[al + 1]);
                 }
                 k = k + 1;
+            }
+            // a share (docs/resident.md section 35.1) is the buffer of its first parameter, listed earlier; the carry group it is the destination of takes that buffer too
+            let sh = phase.shared_from(m, m[sess + phase.s_shares()], q, i);
+            if sh >= 0 {
+                let first = buffer_of(m, bufs, m[sh], m[sh + 1]);
+                if shared >= 0 && shared != first {
+                    let r = err.fail(m, t, "session", text.lit(m, t, "a shared parameter's carry was given a buffer before the share"));
+                    return (0 - 1, 0 - 1);
+                }
+                if shared < 0 && group_src >= 0 {
+                    mem.push(m, groups, mem.rec3(m, group_src, group_par, first));
+                }
+                shared = first;
             }
             var table_blocks = 1;
             // the elements of one block of this parameter's table: the parameter's, but for a spanned table (docs/resident.md section 35)
@@ -707,11 +721,19 @@ pub fn recarry[&m, &t, &f, &s](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmeta
     var k = 0;
     while k < mem.size(m, carries) {
         let c = mem.get(m, carries, k);
+        // a shared destination is its first parameter's buffer, whose file starts it again (docs/resident.md section 35.1)
+        var dq = m[c + 2];
+        var di = m[c + 3];
+        let sh = phase.shared_from(m, m[sess + phase.s_shares()], dq, di);
+        if sh >= 0 {
+            dq = m[sh];
+            di = m[sh + 1];
+        }
         var found = 0 - 1;
         var r = 0;
         while r < mem.size(m, resident) {
             let rec = mem.get(m, resident, r);
-            if m[rec] == m[c + 2] && m[rec + 1] == m[c + 3] && m[rec + 2] >= 0 {
+            if m[rec] == dq && m[rec + 1] == di && m[rec + 2] >= 0 {
                 found = rec;
             }
             r = r + 1;
