@@ -1,6 +1,6 @@
 # EuroLLM on the GPU: the 1.7B first, and a Llama step any of the three can use (design, 2026-12-05)
 
-> **Status: a design, written before the code.** Nothing below is built. What was **read** (the GGUF's header and tensors with this repository's `cancho-gpu gguf`, the kernels and model files named) is marked **[read]**; what was run, **[measured]**, on one Apple M4 Max with 64 GB; arithmetic or judgment, **[reckoned]**. A claim that turns out false is corrected in place.
+> **Status: a design, written before the code; E0 and E1 done.** The rest is not built. What was **read** (the GGUF's header and tensors with this repository's `cancho-gpu gguf`, the kernels and model files named) is marked **[read]**; what was run, **[measured]**, on one Apple M4 Max with 64 GB; arithmetic or judgment, **[reckoned]**. A claim that turns out false is corrected in place.
 
 `docs/roadmap-models.md` section 11.1 put the three EuroLLM models in the backlog: dense Llama decoders, G12's generic runner rather than a new kind of layer. This document takes up the smallest, **EuroLLM-1.7B-Instruct**, from a GGUF file, and lays out the step so that the 9B and the 22B are the same model file with other numbers.
 
@@ -38,17 +38,27 @@ The file was imported into Ollama as `eurollm-1.7b-q8-ref` (`FROM` the GGUF, tem
 
 `cancho-gpu tokenize` refuses this file: `error[tok-gguf-model]: the GGUF tokenizer is not byte-level BPE (tokenizer.ggml.model gpt2)` **[measured]**. `src/bpe.cho` is byte-level BPE with Qwen's splits; nothing here does SentencePiece **[read]**.
 
-What llama.cpp's `llama` tokenizer does, and what E1 writes in `src/spm.cho` **[open: from memory of llama.cpp's `llm_tokenizer_spm`, not read for this document; E1 reads it before the code]**:
+What llama.cpp's `llama` tokenizer does, and what E1 writes in `src/spm.cho` **[read: `llm_tokenizer_spm_session`, `tokenizer_st_partition`, `tokenize` and `byte_to_token` of llama.cpp's `src/llama-vocab.cpp`, master of 2026-12-06; this list was first written from memory and is corrected here where the code says otherwise]**:
 
-1. The control and user-defined tokens (`token_type` 3 and 4, e.g. `<|im_start|>`) are matched in the text first and become their ids; the text between them goes on.
-2. A space is prefixed to each such stretch (`add_space_prefix`), and every space becomes `▁` (U+2581).
-3. The stretch is split into UTF-8 characters; then, repeatedly, the adjacent pair whose concatenation is a piece of the vocabulary **with the highest score** is merged (ties to the leftmost), until no pair is a piece.
-4. A symbol that is not a piece becomes its bytes, each the piece `<0xXX>` (`token_type` 6).
-5. `<s>` (1) before it all.
+1. The special tokens, `token_type` **2, 3 and 4** (unknown, control, user-defined: `<unk>`, `<s>`, `<|im_start|>`), are taken out of the text first, **the longest first**, each at every place it occurs in what is left, and become their ids. (Written first as "control and user-defined, matched in the text": the unknown token is one of them too, and the order is by length, not by place.)
+2. Every space becomes `▁` (U+2581), and a `▁` is put **before the first stretch of text and before each stretch that follows a special token** (`add_space_prefix`, and the prepend scheme "never", the default of a file that names none). So `<|im_start|>user` is `<|im_start|>`, `▁user`.
+3. The stretch is split into UTF-8 characters by the lead byte's length; then, repeatedly, the adjacent pair whose concatenation is a token of the vocabulary **with the highest score** is joined (ties to the leftmost), until no pair is a token. The vocabulary is every id's text, of any type; a text two ids share is the last id's.
+4. A symbol that is not a token becomes its bytes, each the token `<0xXX>` (`token_type` 6), or the one-byte token if there is no `<0xXX>`.
+5. `<s>` before it all when `add_bos_token`, `</s>` after when `add_eos_token`.
 
-**Held to**, since Ollama gives no ids: (a) `prompt_eval_count` on a corpus of a few hundred lines in the European languages EuroLLM is trained on, with code, numbers and emoji among them, minus one for `<s>`, equal to the number of ids here, line by line; (b) `detokenize` of the ids giving the line back, byte for byte; (c) section 5's stage, where a prompt tokenized wrong moves the first logits away from Ollama's. A merge order that differs from llama.cpp's on a tie can give the same count and the same text with other ids: (a) and (b) do not catch that, (c) does when it matters to the model. **[open]** whether `tokenizer.json` (Hugging Face's form of the same vocabulary, as merges) should be read as a second oracle of ids.
+**Held to**, since Ollama gives no ids: (a) `prompt_eval_count` on a corpus of lines in the European languages EuroLLM is trained on, with code, numbers and emoji among them, equal to the number of ids here, line by line (both count `<s>`); (b) `detokenize` of the ids giving the line back, byte for byte; (c) section 6's stage, where a prompt tokenized wrong moves the first logits away from Ollama's. A merge order that differs from llama.cpp's on a tie can give the same count and the same text with other ids: (a) and (b) do not catch that, (c) does when it matters to the model. **[open]** whether `tokenizer.json` (Hugging Face's form of the same vocabulary, as merges) should be read as a second oracle of ids.
 
-Refusals, each with a rule tag: a `llama` tokenizer with no scores (`tok-spm-scores`), a byte that has no `<0xXX>` piece (`tok-spm-byte`), a `token_type` other than 1 to 6 (`tok-spm-type`).
+Refusals, each with a rule tag: a `llama` tokenizer with no scores or a score that is not a number (`tok-spm-scores`), a byte a symbol needs that has no token (`tok-spm-byte`), a `token_type` other than 1 to 6 (`tok-spm-type`), a prepend scheme other than "never" (`tok-spm-scheme`), a pre-tokenizer other than "default" (`tok-gguf-pre`), a start or end token to add that is not in the vocabulary (`tok-spm-special`).
+
+**Built (E1).** `src/spm.cho` (624 lines): the record shares `bpe`'s first three fields (the number of ids, each id's text) and its hash table; the scores are compared as the order of their f32 bits, so no float is computed; the pairs wait in a binary heap ordered as llama.cpp's priority queue is (the highest score, then the leftmost), and a pair one of whose symbols has been joined since it was queued is dropped when it comes up, as there. `cancho-gpu tokenize` and `detokenize` take a GGUF whose model is `llama` to it and any other tokenizer to `bpe` as before. `detokenize` leaves a leading `<s>` out, turns `▁` back into spaces and byte tokens into their bytes, writes special tokens as their text, and drops the one space the encoder put first; a `▁` the encoder put after a special token stays, as in llama.cpp's own detokenizer, so `<|im_start|>user` comes back as `<|im_start|> user`. Not done: llama.cpp's `clean_spaces` pass of its detokenizer, and the LSTRIP and RSTRIP attributes it gives some special tokens by name (none of this file's).
+
+**Measured (E1)** (2026-12-06, the 1.7B's GGUF, Ollama 0.40.21 on the same file):
+
+* **(a): 108 of 108 lines have as many ids as Ollama's `prompt_eval_count`**: 33 sentences in European and other scripts (Greek polytonic, Arabic, Chinese, Japanese, Korean, Devanagari), runs of spaces and tabs, code, JSON and HTML, numbers and dates, emoji and flags, rare characters that fall back to bytes (Egyptian hieroglyphs, Ugaritic, a CJK extension B character, a private-use one), the chat template's lines with `<|im_start|>` and `<|im_end|>`, the literal texts `<s>`, `</s>`, `<unk>`, `<0x0A>` and `<0xFF>`, and near-misses of special tokens. (Ollama's count is the whole prompt's: a prompt sharing a beginning with the one before it is still counted whole, checked.) The three prompts of section 2 are 6, 17 and 6 ids, as Ollama's.
+* **(b): 104 of the 108 come back byte for byte**; the other 4 are the lines with special tokens, which come back with the `▁` after each special token as a space, as above.
+* **What (a) catches, by breaking a rule once each**: joining the lowest score first changes the count of 52 lines; the rightmost of equal scores first, 1 line; no `▁` after a special token, 2 lines. So the count catches each of them, the tie only barely.
+* **The gate's check, `tests/spm.sh`** (no model, no Ollama): a toy vocabulary of 281 tokens written by awk, byte by byte, as a GGUF, whose 11 records each turn on one rule, against ids written by hand; `detokenize`; eight variants of the toy refused, one for each rule tag above and `tok-gguf-model` for a tokenizer that is neither kind. **Ten mutants of `src/spm.cho` were each killed by it**: the lowest score first, the rightmost tie, no `▁` after a special token, the scores compared as raw bits (a positive score below a negative one), the first id of a shared text, the shortest special token first, no byte fallback, the left pair not queued again after a join, stale pairs not dropped, and a four-byte character taken as four (this one survived the first toy, whose four-byte character was no token either way; a token `🙂` was added for it).
+* **Time:** 200,000 copies of one letter, 50,003 ids, 0.23 s; 44 KB of the corpus's sentences, 12,161 ids, 0.04 s.
 
 ## 4. E2: Q8_0 is a kernel that exists, with another group **[read]**
 
@@ -99,7 +109,7 @@ One model file for the Llama family, every number from the GGUF's `llama.*` keys
 ## 9. Stages, each a gate
 
 * **E0. The reference** **[done, section 2]**.
-* **E1. The tokenizer** (section 3).
+* **E1. The tokenizer** **[done, section 3]**.
 * **E2. `matvec_i8_rows` with its group a parameter, and `matmul_i8_pass`** (section 4): against float64 with mutants; Kolibri's goldens unchanged.
 * **E3. `dec_post_h` and the host's reordering** (section 5).
 * **E4. The step** (section 6), teacher-forced against Ollama's log-probabilities.

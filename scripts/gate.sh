@@ -50,6 +50,7 @@ CANCHO="$CANCHO" tests/qwen3_tts_lm.sh
 CANCHO="$CANCHO" tests/qwen3_tts_step.sh
 CANCHO="$CANCHO" tests/qwen3_tts_front.sh
 tests/tokenizer.sh
+tests/spm.sh
 python3 tests/tokenizer_hf.py "${CANCHO_GPU:-build/cancho-gpu}"
 python3 tests/detokenize_hf.py "${CANCHO_GPU:-build/cancho-gpu}"
 python3 tests/chat_w1.py "${CANCHO_GPU:-build/cancho-gpu}"

@@ -7,7 +7,7 @@ module tokenize;
 // (`docs/runtime.md` §9; the two differ on real tokenizers, issue #51).
 //
 // `cancho-gpu detokenize <tokenizer> <ids>` is the other way: the ids file holds one record on each line, ids in decimal separated by spaces (an empty line is an empty record), and each
-// record prints as one line `dec "..."`, the text of `bpe.decode` quoted as above. An id outside the vocabulary is refused (`tok-id`).
+// record prints as one line `dec "..."`, the text of `bpe.decode` (or `spm.decode`, for a SentencePiece GGUF) quoted as above. An id outside the vocabulary is refused (`tok-id`).
 //
 // `<tokenizer>` is a `tokenizer.json` or a GGUF (told by its first four
 // bytes). The corpus is records separated by a line holding only `%%`
@@ -25,6 +25,7 @@ import err;
 import gguf;
 import gguf_dump;
 import bpe;
+import spm;
 import cli;
 import fileio;
 
@@ -44,8 +45,23 @@ fn next_separator[&t](t: &!t [byte], from: int, to: int) -> [] int {
     return 0 - 1;
 }
 
-fn record_text[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int) -> [] int {
-    let ids = bpe.encode(m, t, tk, from, to);
+// The ids of `t[from..to]` by the tokenizer of either kind (`sp` for SentencePiece), or -1.
+fn encode_any[&m, &t](m: &!m [int], t: &!t [byte], tk: int, sp: bool, from: int, to: int) -> [] int {
+    if sp {
+        return spm.encode(m, t, tk, from, to);
+    }
+    return bpe.encode(m, t, tk, from, to);
+}
+
+fn decode_any[&m, &t](m: &!m [int], t: &!t [byte], tk: int, sp: bool, ids: int) -> [] (int, int) {
+    if sp {
+        return spm.decode(m, t, tk, ids);
+    }
+    return bpe.decode(m, t, tk, ids);
+}
+
+fn record_text[&m, &t](m: &!m [int], t: &!t [byte], tk: int, sp: bool, from: int, to: int) -> [] int {
+    let ids = encode_any(m, t, tk, sp, from, to);
     if ids < 0 {
         return 0 - 1;
     }
@@ -55,21 +71,22 @@ fn record_text[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int)
         mem.push(m, numbers, text.num(m, t, mem.get(m, ids, i)));
         i = i + 1;
     }
-    let (ds, dn) = bpe.decode(m, t, tk, ids);
+    let (ds, dn) = decode_any(m, t, tk, sp, ids);
     let line = text.f2(m, t, "ids $: $\n", text.num(m, t, mem.size(m, ids)), text.joined(m, t, numbers, " "));
     return text.f2(m, t, "$dec $\n", line, gguf_dump.quoted(m, t, ds, dn));
 }
 
-// The tokenizer named by argument 2: its handle, or -1 with the error reported on standard error.
-fn open_tokenizer[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [err_write, fs_read(""), file_read, args] int {
+// The tokenizer named by argument 2: its handle and whether it is SentencePiece (a GGUF whose model is `llama`, `spm.cho`), or -1 with the error reported on standard error.
+fn open_tokenizer[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [err_write, fs_read(""), file_read, args] (int, bool) {
     let (top, got, size) = fileio.prefix(m, t, fs, arg(args, 2), cap());
     if top < 0 {
         io.error_all(io, "error[io]: cannot read ");
         io.error_all(io, arg(args, 2));
         io.error_all(io, "\n");
-        return 0 - 1;
+        return (0 - 1, false);
     }
     var tk = 0 - 1;
+    var sp = false;
     // A GGUF is gigabytes and its tokenizer is in the first megabytes; a
     // tokenizer.json is read whole or not at all.
     let is_gguf = got >= 4 && t[top] == byte_of('G') && t[top + 1] == byte_of('G') && t[top + 2] == byte_of('U') && t[top + 3] == byte_of('F');
@@ -77,27 +94,32 @@ fn open_tokenizer[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, f
         io.error_all(io, "error[io]: ");
         io.error_all(io, arg(args, 2));
         io.error_all(io, " is over 96 MiB\n");
-        return 0 - 1;
+        return (0 - 1, false);
     }
     if is_gguf {
         let g = gguf.parse(m, t, top, top + got);
         if g < 0 {
             cli.report(m, t, io);
-            return 0 - 1;
+            return (0 - 1, false);
         }
-        tk = bpe.from_gguf(m, t, g);
+        sp = spm.is_spm(m, t, g);
+        if sp {
+            tk = spm.from_gguf(m, t, g);
+        } else {
+            tk = bpe.from_gguf(m, t, g);
+        }
     } else {
         tk = bpe.from_json(m, t, top, got);
     }
     if tk < 0 {
         cli.report(m, t, io);
-        return 0 - 1;
+        return (0 - 1, false);
     }
-    return tk;
+    return (tk, sp);
 }
 
 pub fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, err_write, fs_read(""), file_read, args] int {
-    let tk = open_tokenizer(m, t, io, fs, args);
+    let (tk, sp) = open_tokenizer(m, t, io, fs, args);
     if tk < 0 {
         return 1;
     }
@@ -122,7 +144,7 @@ pub fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f F
         } else {
             next = to + 4;
         }
-        let line = record_text(m, t, tk, from, to);
+        let line = record_text(m, t, tk, sp, from, to);
         if line < 0 {
             return cli.report(m, t, io);
         }
@@ -134,7 +156,7 @@ pub fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f F
 }
 
 // The `dec` line of one record: its ids (decimal, separated by spaces, in t[from..to]) decoded; -1 for an id outside the vocabulary.
-fn detok_record[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int) -> [] int {
+fn detok_record[&m, &t](m: &!m [int], t: &!t [byte], tk: int, sp: bool, from: int, to: int) -> [] int {
     let ids = mem.list(m);
     var p = from;
     while p < to {
@@ -159,13 +181,13 @@ fn detok_record[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int
         }
         p = q;
     }
-    let (ds, dn) = bpe.decode(m, t, tk, ids);
+    let (ds, dn) = decode_any(m, t, tk, sp, ids);
     return text.f1(m, t, "dec $\n", gguf_dump.quoted(m, t, ds, dn));
 }
 
 // `cancho-gpu detokenize <tokenizer> <ids>`.
 pub fn detokenize[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, err_write, fs_read(""), file_read, args] int {
-    let tk = open_tokenizer(m, t, io, fs, args);
+    let (tk, sp) = open_tokenizer(m, t, io, fs, args);
     if tk < 0 {
         return 1;
     }
@@ -184,7 +206,7 @@ pub fn detokenize[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, f
         while to < end && t[to] != byte_of(10) {
             to = to + 1;
         }
-        let line = detok_record(m, t, tk, from, to);
+        let line = detok_record(m, t, tk, sp, from, to);
         if line < 0 {
             io.error_all(io, "error[tok-id]: an id is not a number or is outside the vocabulary\n");
             return 1;

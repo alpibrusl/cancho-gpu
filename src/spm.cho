@@ -1,0 +1,624 @@
+edition 5;
+module spm;
+
+// `spm` -- the SentencePiece tokenizer of a GGUF whose `tokenizer.ggml.model` is `llama` (docs/eurollm.md section 3, E1).
+//
+// It is llama.cpp's `llm_tokenizer_spm` with the special-token split of `tokenizer_st_partition`, written again here
+// (read from llama.cpp's `src/llama-vocab.cpp`, 2026-12-06):
+//
+// * The special tokens (token types 2, 3 and 4: unknown, control, user-defined) are taken out of the text first,
+//   the longest first, each at every place it occurs in what is left; they become their ids.
+// * Each stretch of text between them has its spaces replaced by `▁` (U+2581) and, when `add_space_prefix`, a `▁`
+//   put before it: before the first stretch, and before each stretch that follows a special token (llama.cpp's
+//   prepend scheme "never", what a file with no scheme gets).
+// * The stretch is cut into UTF-8 characters (a lead byte's length, as llama.cpp's `unicode_len_utf8`; a stray byte
+//   is a character of one byte). Then, again and again, the adjacent pair whose joined text is a token of the
+//   vocabulary **with the highest score** is joined, the leftmost of equal scores first, until no pair is a token.
+// * A symbol that is a token is its id; one that is not is its bytes, each the token `<0xXX>` (or, failing that, the
+//   one-byte token), as llama.cpp's `byte_to_token`.
+// * `<s>` before it all when `add_bos_token`, `</s>` after when `add_eos_token`.
+//
+// The scores are f32 in the file and are compared as the order of their bits (`score_key`): exact, no float here.
+// The vocabulary is every id's text, the last id of a text winning as llama.cpp's `token_to_id` map does.
+//
+// Not done, and refused rather than done otherwise: a prepend scheme other than "never" (`tok-spm-scheme`), a
+// pre-tokenizer other than "default" (`tok-gguf-pre`), a score that is not a number (`tok-spm-scores`). Not done and
+// not seen in a file this reads: llama.cpp's LSTRIP and RSTRIP attributes of a special token, which it sets by name for
+// other models.
+
+import mem;
+import text;
+import err;
+import gguf;
+import bpe;
+import unicode;
+
+// ---------------------------------------------------------------------
+// The record, in `m`. Fields 0 to 2 are bpe's (`f_ids`, `f_start`, `f_len`), so a reader of a token's text or of the
+// number of ids takes either kind.
+// ---------------------------------------------------------------------
+
+fn f_vocab() -> [] int {
+    return 3;
+}
+
+// Address of one word an id: its score as `score_key` orders it.
+fn f_score() -> [] int {
+    return 4;
+}
+
+// Address of one word an id: its type (1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte).
+fn f_type() -> [] int {
+    return 5;
+}
+
+// The special tokens, the longest first (ties in id order): a list of `[start, length, id]` records.
+fn f_special() -> [] int {
+    return 6;
+}
+
+// Address of 256 words: the id a byte becomes, or -1.
+fn f_byte() -> [] int {
+    return 7;
+}
+
+fn f_bos() -> [] int {
+    return 8;
+}
+
+fn f_eos() -> [] int {
+    return 9;
+}
+
+// 1 or 0: add `<s>`, add `</s>`, put a `▁` before a stretch.
+fn f_add_bos() -> [] int {
+    return 10;
+}
+
+fn f_add_eos() -> [] int {
+    return 11;
+}
+
+fn f_space() -> [] int {
+    return 12;
+}
+
+fn bad[&m, &t](m: &!m [int], t: &!t [byte], rule: &static [byte], msg: &static [byte]) -> [] int {
+    return err.fail(m, t, rule, text.lit(m, t, msg));
+}
+
+// An f32's bits as a number in the order of the values it stands for: the negative ones reversed below the positive
+// ones, and -0 taken as +0 (equal scores must tie). -1 for a NaN.
+pub fn score_key(bits: int) -> [] int {
+    var u = bits;
+    if u == 2147483648 {
+        u = 0;
+    }
+    if u & 2139095040 == 2139095040 && u & 8388607 != 0 {
+        return 0 - 1;
+    }
+    if u >= 2147483648 {
+        return 4294967295 - u;
+    }
+    return u + 2147483648;
+}
+
+// A bool or integer kv as 1 or 0, or `dflt` when the key is missing.
+fn flag[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], dflt: int) -> [] int {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 {
+        return dflt;
+    }
+    // A bool (type 7) is one byte; `gguf.int_at` reads anything that is not an integer type as eight.
+    var v = 0;
+    if m[r + 2] == 7 {
+        v = gguf.le(t, m[r + 3], 1);
+    } else if gguf.is_int(m[r + 2]) {
+        v = gguf.int_at(t, m[r + 3], m[r + 2]);
+    } else {
+        return dflt;
+    }
+    if v != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// An integer kv, or `dflt`.
+fn number[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], dflt: int) -> [] int {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 || !gguf.is_int(m[r + 2]) {
+        return dflt;
+    }
+    return gguf.int_at(t, m[r + 3], m[r + 2]);
+}
+
+// The width in bytes of an array's integer element type.
+fn int_width(et: int) -> [] int {
+    if et == 0 || et == 1 {
+        return 1;
+    }
+    if et == 2 || et == 3 {
+        return 2;
+    }
+    if et == 4 || et == 5 {
+        return 4;
+    }
+    return 8;
+}
+
+// The id of the text `t[p..p + n]`, or -1.
+fn id_of[&m, &t](m: &!m [int], t: &!t [byte], tk: int, p: int, n: int) -> [] int {
+    return bpe.table_get(m, t, m[tk + f_vocab()], p, n, 0, 0);
+}
+
+fn hex_digit(v: int) -> [] int {
+    if v < 10 {
+        return 48 + v;
+    }
+    return 55 + v;
+}
+
+// The 256 ids bytes become: `<0xXX>` (upper-case hex), or the one-byte token, or -1.
+fn byte_ids[&m, &t](m: &!m [int], t: &!t [byte], tk: int) -> [] int {
+    let ids = mem.grab(m, 256);
+    var b = 0;
+    while b < 256 {
+        let p = m[mem.text_slot()];
+        text.put_byte(m, t, byte_of('<'));
+        text.put_byte(m, t, byte_of('0'));
+        text.put_byte(m, t, byte_of('x'));
+        text.put_byte(m, t, byte_of(hex_digit(b / 16)));
+        text.put_byte(m, t, byte_of(hex_digit(b % 16)));
+        text.put_byte(m, t, byte_of('>'));
+        var id = id_of(m, t, tk, p, 6);
+        if id < 0 {
+            text.put_byte(m, t, byte_of(b));
+            id = id_of(m, t, tk, p + 6, 1);
+        }
+        m[ids + b] = id;
+        b = b + 1;
+    }
+    return ids;
+}
+
+// The longest first, ties in the order they came.
+fn sort_special[&m](m: &!m [int], list: int) -> [] int {
+    var a = 1;
+    while a < mem.size(m, list) {
+        let x = mem.get(m, list, a);
+        var b = a;
+        while b > 0 && m[mem.get(m, list, b - 1) + 1] < m[x + 1] {
+            mem.set(m, list, b, mem.get(m, list, b - 1));
+            b = b - 1;
+        }
+        mem.set(m, list, b, x);
+        a = a + 1;
+    }
+    return 0;
+}
+
+// Is `g` a GGUF whose tokenizer is SentencePiece (`tokenizer.ggml.model` `llama`)?
+pub fn is_spm[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] bool {
+    return bpe.kv_is_string(m, t, g, "tokenizer.ggml.model", "llama");
+}
+
+// The tokenizer of a parsed GGUF header `g` whose model is `llama`: the record, or -1 with a refusal.
+pub fn from_gguf[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
+    if !is_spm(m, t, g) {
+        return bad(m, t, "tok-gguf-model", "the GGUF tokenizer is not SentencePiece (tokenizer.ggml.model llama)");
+    }
+    if gguf.find_kv(m, t, g, "tokenizer.ggml.pre") >= 0 && !bpe.kv_is_string(m, t, g, "tokenizer.ggml.pre", "default") {
+        return bad(m, t, "tok-gguf-pre", "a SentencePiece tokenizer is read only with the default pre-tokenizer");
+    }
+    if gguf.find_kv(m, t, g, "tokenizer.ggml.prepend_scheme") >= 0 && !bpe.kv_is_string(m, t, g, "tokenizer.ggml.prepend_scheme", "never") {
+        return bad(m, t, "tok-spm-scheme", "only the prepend scheme never (the default) is read");
+    }
+    let tokens = bpe.string_array(m, t, g, "tokenizer.ggml.tokens");
+    if tokens < 0 {
+        return 0 - 1;
+    }
+    let n = mem.size(m, tokens) / 2;
+    let sr = gguf.find_kv(m, t, g, "tokenizer.ggml.scores");
+    if sr < 0 || m[sr + 2] != 9 || gguf.le(t, m[sr + 3], 4) != 6 || gguf.le(t, m[sr + 3] + 4, 8) != n {
+        return bad(m, t, "tok-spm-scores", "a SentencePiece tokenizer needs tokenizer.ggml.scores: one f32 a token");
+    }
+    let tr = gguf.find_kv(m, t, g, "tokenizer.ggml.token_type");
+    if tr < 0 || m[tr + 2] != 9 || !gguf.is_int(gguf.le(t, m[tr + 3], 4)) || gguf.le(t, m[tr + 3] + 4, 8) != n {
+        return bad(m, t, "tok-spm-type", "a SentencePiece tokenizer needs tokenizer.ggml.token_type: one integer a token");
+    }
+    let tk = mem.rec(m, 13);
+    m[tk + bpe.f_ids()] = n;
+    m[tk + bpe.f_start()] = mem.grab(m, n + 1);
+    m[tk + bpe.f_len()] = mem.grab(m, n + 1);
+    m[tk + f_vocab()] = bpe.table_new(m, n);
+    m[tk + f_score()] = mem.grab(m, n + 1);
+    m[tk + f_type()] = mem.grab(m, n + 1);
+    m[tk + f_special()] = mem.list(m);
+    let et = gguf.le(t, m[tr + 3], 4);
+    let w = int_width(et);
+    var i = 0;
+    while i < n {
+        let s = mem.get(m, tokens, 2 * i);
+        let sn = mem.get(m, tokens, 2 * i + 1);
+        m[m[tk + bpe.f_start()] + i] = s;
+        m[m[tk + bpe.f_len()] + i] = sn;
+        let key = score_key(gguf.le(t, m[sr + 3] + 12 + 4 * i, 4));
+        if key < 0 {
+            return err.fail(m, t, "tok-spm-scores", text.n1(m, t, "the score of token $ is not a number", i));
+        }
+        m[m[tk + f_score()] + i] = key;
+        let kind = gguf.int_at(t, m[tr + 3] + 12 + w * i, et);
+        if kind < 1 || kind > 6 {
+            return err.fail(m, t, "tok-spm-type", text.n2(m, t, "token $ has the type $, not one of 1 to 6", i, kind));
+        }
+        m[m[tk + f_type()] + i] = kind;
+        bpe.table_put(m, t, m[tk + f_vocab()], s, sn, 0, 0, i, true);
+        if kind >= 2 && kind <= 4 && sn > 0 {
+            mem.push(m, m[tk + f_special()], mem.rec3(m, s, sn, i));
+        }
+        i = i + 1;
+    }
+    sort_special(m, m[tk + f_special()]);
+    m[tk + f_byte()] = byte_ids(m, t, tk);
+    m[tk + f_bos()] = number(m, t, g, "tokenizer.ggml.bos_token_id", 1);
+    m[tk + f_eos()] = number(m, t, g, "tokenizer.ggml.eos_token_id", 2);
+    m[tk + f_add_bos()] = flag(m, t, g, "tokenizer.ggml.add_bos_token", 1);
+    m[tk + f_add_eos()] = flag(m, t, g, "tokenizer.ggml.add_eos_token", 0);
+    m[tk + f_space()] = flag(m, t, g, "tokenizer.ggml.add_space_prefix", 1);
+    if m[tk + f_add_bos()] == 1 && (m[tk + f_bos()] < 0 || m[tk + f_bos()] >= n) || m[tk + f_add_eos()] == 1 && (m[tk + f_eos()] < 0 || m[tk + f_eos()] >= n) {
+        return bad(m, t, "tok-spm-special", "the start or end token the file asks to add is not in the vocabulary");
+    }
+    return tk;
+}
+
+// ---------------------------------------------------------------------
+// The special tokens' split
+// ---------------------------------------------------------------------
+
+// Do the `n` bytes at `a` and `b` agree?
+fn same[&t](t: &!t [byte], a: int, b: int, n: int) -> [] bool {
+    var i = 0;
+    while i < n {
+        if t[a + i] != t[b + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The text `t[from..to]` as fragments: a list of `[kind, a, b]` records, kind 0 a stretch of text `t[a..b]`, kind 1 the
+// special token of id `a`. Each special token in turn, the longest first, is cut out of every stretch at every place it
+// occurs, left to right (llama.cpp's `tokenizer_st_partition` with `parse_special`).
+fn partition[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int) -> [] int {
+    var frags = mem.list(m);
+    if to > from {
+        mem.push(m, frags, mem.rec3(m, 0, from, to));
+    }
+    let specials = m[tk + f_special()];
+    var s = 0;
+    while s < mem.size(m, specials) {
+        let sp = mem.get(m, specials, s);
+        let ss = m[sp];
+        let sn = m[sp + 1];
+        let next = mem.list(m);
+        var f = 0;
+        while f < mem.size(m, frags) {
+            let fr = mem.get(m, frags, f);
+            if m[fr] == 1 {
+                mem.push(m, next, fr);
+            } else {
+                var a = m[fr + 1];
+                let b = m[fr + 2];
+                var p = a;
+                while p + sn <= b {
+                    if same(t, p, ss, sn) {
+                        if p > a {
+                            mem.push(m, next, mem.rec3(m, 0, a, p));
+                        }
+                        mem.push(m, next, mem.rec3(m, 1, m[sp + 2], 0));
+                        a = p + sn;
+                        p = a;
+                    } else {
+                        p = p + 1;
+                    }
+                }
+                if b > a {
+                    mem.push(m, next, mem.rec3(m, 0, a, b));
+                }
+            }
+            f = f + 1;
+        }
+        frags = next;
+        s = s + 1;
+    }
+    return frags;
+}
+
+// ---------------------------------------------------------------------
+// Joining the pairs
+// ---------------------------------------------------------------------
+
+// The bytes of the character whose first byte is `b` (llama.cpp's `unicode_len_utf8`: by the top four bits).
+fn lead_len(b: int) -> [] int {
+    let hi = b / 16;
+    if hi == 15 {
+        return 4;
+    }
+    if hi == 14 {
+        return 3;
+    }
+    if hi == 12 || hi == 13 {
+        return 2;
+    }
+    return 1;
+}
+
+// The pairs waiting to be joined: four lists (a pair's score key, its left and right symbols, its joined length in
+// bytes) and a heap of their indices, the pair to join first at the top: the highest score, then the leftmost.
+fn first_of[&m](m: &!m [int], q: int, a: int, b: int) -> [] bool {
+    let ka = mem.get(m, m[q], a);
+    let kb = mem.get(m, m[q], b);
+    return ka > kb || ka == kb && mem.get(m, m[q + 1], a) < mem.get(m, m[q + 1], b);
+}
+
+fn heap_push[&m](m: &!m [int], q: int, e: int) -> [] int {
+    let h = m[q + 4];
+    mem.push(m, h, e);
+    var i = mem.size(m, h) - 1;
+    while i > 0 && first_of(m, q, mem.get(m, h, i), mem.get(m, h, (i - 1) / 2)) {
+        let up = (i - 1) / 2;
+        let x = mem.get(m, h, up);
+        mem.set(m, h, up, mem.get(m, h, i));
+        mem.set(m, h, i, x);
+        i = up;
+    }
+    return 0;
+}
+
+fn heap_pop[&m](m: &!m [int], q: int) -> [] int {
+    let h = m[q + 4];
+    let top = mem.get(m, h, 0);
+    let last = mem.pop(m, h);
+    let n = mem.size(m, h);
+    if n > 0 {
+        mem.set(m, h, 0, last);
+        var i = 0;
+        var sifting = true;
+        while sifting {
+            let l = 2 * i + 1;
+            let r = 2 * i + 2;
+            var best = i;
+            if l < n && first_of(m, q, mem.get(m, h, l), mem.get(m, h, best)) {
+                best = l;
+            }
+            if r < n && first_of(m, q, mem.get(m, h, r), mem.get(m, h, best)) {
+                best = r;
+            }
+            if best == i {
+                sifting = false;
+            } else {
+                let x = mem.get(m, h, best);
+                mem.set(m, h, best, mem.get(m, h, i));
+                mem.set(m, h, i, x);
+                i = best;
+            }
+        }
+    }
+    return top;
+}
+
+// The symbols: four lists (start, length in bytes, previous, next; -1 at the ends).
+// Queue the pair `left, right` when their joined text is a token (llama.cpp's `try_add_bigram`).
+fn try_pair[&m, &t](m: &!m [int], t: &!t [byte], tk: int, sy: int, q: int, left: int, right: int) -> [] int {
+    if left < 0 || right < 0 {
+        return 0;
+    }
+    let s = mem.get(m, m[sy], left);
+    let n = mem.get(m, m[sy + 1], left) + mem.get(m, m[sy + 1], right);
+    let id = id_of(m, t, tk, s, n);
+    if id < 0 {
+        return 0;
+    }
+    mem.push(m, m[q], m[m[tk + f_score()] + id]);
+    mem.push(m, m[q + 1], left);
+    mem.push(m, m[q + 2], right);
+    mem.push(m, m[q + 3], n);
+    heap_push(m, q, mem.size(m, m[q]) - 1);
+    return 0;
+}
+
+// The ids of the escaped stretch `t[s..s + n]`, appended to `out`; -1 with a refusal for a byte that has no token.
+fn join_pairs[&m, &t](m: &!m [int], t: &!t [byte], tk: int, s: int, n: int, out: int) -> [] int {
+    if n <= 0 {
+        return 0;
+    }
+    let sy = mem.rec4(m, mem.list(m), mem.list(m), mem.list(m), mem.list(m));
+    var p = 0;
+    var k = 0;
+    while p < n {
+        var w = lead_len(int_of(t[s + p]));
+        if w > n - p {
+            w = n - p;
+        }
+        mem.push(m, m[sy], s + p);
+        mem.push(m, m[sy + 1], w);
+        mem.push(m, m[sy + 2], k - 1);
+        p = p + w;
+        if p == n {
+            mem.push(m, m[sy + 3], 0 - 1);
+        } else {
+            mem.push(m, m[sy + 3], k + 1);
+        }
+        k = k + 1;
+    }
+    let q = mem.rec5(m, mem.list(m), mem.list(m), mem.list(m), mem.list(m), mem.list(m));
+    var i = 1;
+    while i < k {
+        try_pair(m, t, tk, sy, q, i - 1, i);
+        i = i + 1;
+    }
+    while mem.size(m, m[q + 4]) > 0 {
+        let e = heap_pop(m, q);
+        let left = mem.get(m, m[q + 1], e);
+        let right = mem.get(m, m[q + 2], e);
+        let ln = mem.get(m, m[sy + 1], left);
+        let rn = mem.get(m, m[sy + 1], right);
+        // A pair one of whose symbols has been joined since it was queued is stale.
+        if ln != 0 && rn != 0 && ln + rn == mem.get(m, m[q + 3], e) {
+            mem.set(m, m[sy + 1], left, ln + rn);
+            mem.set(m, m[sy + 1], right, 0);
+            let after = mem.get(m, m[sy + 3], right);
+            mem.set(m, m[sy + 3], left, after);
+            if after >= 0 {
+                mem.set(m, m[sy + 2], after, left);
+            }
+            try_pair(m, t, tk, sy, q, mem.get(m, m[sy + 2], left), left);
+            try_pair(m, t, tk, sy, q, left, after);
+        }
+    }
+    var c = 0;
+    while c >= 0 {
+        let cs = mem.get(m, m[sy], c);
+        let cn = mem.get(m, m[sy + 1], c);
+        let id = id_of(m, t, tk, cs, cn);
+        if id >= 0 {
+            mem.push(m, out, id);
+        } else {
+            var j = 0;
+            while j < cn {
+                let bid = m[m[tk + f_byte()] + int_of(t[cs + j])];
+                if bid < 0 {
+                    return err.fail(m, t, "tok-spm-byte", text.n1(m, t, "the byte $ has no token, and a symbol needs it", int_of(t[cs + j])));
+                }
+                mem.push(m, out, bid);
+                j = j + 1;
+            }
+        }
+        c = mem.get(m, m[sy + 3], c);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Encoding and decoding
+// ---------------------------------------------------------------------
+
+// Text to ids: the ids of `t[from..to]` as a list, `<s>` first when the file asks for it; -1 with a refusal.
+pub fn encode[&m, &t](m: &!m [int], t: &!t [byte], tk: int, from: int, to: int) -> [] int {
+    let out = mem.list(m);
+    if m[tk + f_add_bos()] == 1 {
+        mem.push(m, out, m[tk + f_bos()]);
+    }
+    let frags = partition(m, t, tk, from, to);
+    var space = m[tk + f_space()] == 1;
+    var f = 0;
+    while f < mem.size(m, frags) {
+        let fr = mem.get(m, frags, f);
+        if m[fr] == 1 {
+            mem.push(m, out, m[fr + 1]);
+            space = m[tk + f_space()] == 1;
+        } else {
+            // The stretch escaped into the pool: a `▁` first if one is due, then each space as `▁`.
+            let s = m[mem.text_slot()];
+            if space {
+                unicode.put_cp(m, t, 9601);
+            }
+            var p = m[fr + 1];
+            while p < m[fr + 2] {
+                if t[p] == byte_of(' ') {
+                    unicode.put_cp(m, t, 9601);
+                } else {
+                    text.put_byte(m, t, t[p]);
+                }
+                p = p + 1;
+            }
+            if join_pairs(m, t, tk, s, m[mem.text_slot()] - s, out) < 0 {
+                return 0 - 1;
+            }
+            space = false;
+        }
+        f = f + 1;
+    }
+    if m[tk + f_add_eos()] == 1 {
+        mem.push(m, out, m[tk + f_eos()]);
+    }
+    return out;
+}
+
+// The value of the hex digit `c`, or -1.
+fn hex_value(c: int) -> [] int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return 0 - 1;
+}
+
+// Ids back to text: a leading `<s>` left out; a normal token's text with each `▁` a space; a byte token (`<0xXX>`) its
+// byte; an unknown, control or user-defined token its text as it is; an unused one nothing. The first space of the
+// whole is dropped when the file puts a `▁` before a stretch, so the text of `encode` comes back. Then decoded lossily
+// as UTF-8, once over all of it (a character can be split across byte tokens). `(start, length)` in the pool.
+pub fn decode[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int) -> [] (int, int) {
+    let raw = m[mem.text_slot()];
+    var i = 0;
+    if mem.size(m, ids) > 0 && m[tk + f_add_bos()] == 1 && mem.get(m, ids, 0) == m[tk + f_bos()] {
+        i = 1;
+    }
+    while i < mem.size(m, ids) {
+        let id = mem.get(m, ids, i);
+        if id >= 0 && id < m[tk + bpe.f_ids()] {
+            let s = m[m[tk + bpe.f_start()] + id];
+            let n = m[m[tk + bpe.f_len()] + id];
+            let kind = m[m[tk + f_type()] + id];
+            if kind == 6 && n == 6 && hex_value(int_of(t[s + 3])) >= 0 && hex_value(int_of(t[s + 4])) >= 0 {
+                text.put_byte(m, t, byte_of(hex_value(int_of(t[s + 3])) * 16 + hex_value(int_of(t[s + 4]))));
+            } else if kind == 1 {
+                var p = s;
+                while p < s + n {
+                    if p + 3 <= s + n && int_of(t[p]) == 226 && int_of(t[p + 1]) == 150 && int_of(t[p + 2]) == 129 {
+                        text.put_byte(m, t, byte_of(' '));
+                        p = p + 3;
+                    } else {
+                        text.put_byte(m, t, t[p]);
+                        p = p + 1;
+                    }
+                }
+            } else if kind != 5 {
+                var p = s;
+                while p < s + n {
+                    text.put_byte(m, t, t[p]);
+                    p = p + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    var raw_from = raw;
+    let raw_end = m[mem.text_slot()];
+    if m[tk + f_space()] == 1 && raw_from < raw_end && t[raw_from] == byte_of(' ') {
+        raw_from = raw_from + 1;
+    }
+    let start = raw_end;
+    var q = raw_from;
+    while q < raw_end {
+        let (n, whole) = unicode.lossy_step(t, q, raw_end);
+        if whole {
+            var k = 0;
+            while k < n {
+                text.put_byte(m, t, t[q + k]);
+                k = k + 1;
+            }
+        } else {
+            unicode.put_cp(m, t, 65533);
+        }
+        q = q + n;
+    }
+    return (start, m[mem.text_slot()] - start);
+}

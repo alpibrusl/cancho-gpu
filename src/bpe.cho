@@ -118,7 +118,7 @@ fn same[&t](t: &!t [byte], a: int, b: int, n: int) -> [] bool {
 // A table of `cap` entries at most: `[slots, mask, count, keys, values]`,
 // where `keys` is `[a start, a length, b start, b length]` per entry (the
 // second string is empty for a vocabulary) and `values` one word each.
-fn table_new[&m](m: &!m [int], cap: int) -> [] int {
+pub fn table_new[&m](m: &!m [int], cap: int) -> [] int {
     var size = 16;
     while size < cap * 2 {
         size = size * 2;
@@ -164,7 +164,7 @@ fn table_find[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: 
 }
 
 // Insert a key. An existing key keeps its first value unless `replace`.
-fn table_put[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: int, bn: int, value: int, replace: bool) -> [] int {
+pub fn table_put[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: int, bn: int, value: int, replace: bool) -> [] int {
     let at = table_find(m, t, tb, a, an, b, bn);
     if at >= 0 {
         if replace {
@@ -188,7 +188,7 @@ fn table_put[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: i
     return 0;
 }
 
-fn table_get[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: int, bn: int) -> [] int {
+pub fn table_get[&m, &t](m: &!m [int], t: &!t [byte], tb: int, a: int, an: int, b: int, bn: int) -> [] int {
     let at = table_find(m, t, tb, a, an, b, bn);
     if at < 0 {
         return 0 - 1;
@@ -987,7 +987,7 @@ pub fn decode[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int) -> [] (int
 // ---------------------------------------------------------------------
 
 // The kv record `name` holding a string equal to `want`?
-fn kv_is_string[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], want: &static [byte]) -> [] bool {
+pub fn kv_is_string[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], want: &static [byte]) -> [] bool {
     let r = gguf.find_kv(m, t, g, name);
     if r < 0 || m[r + 2] != 8 {
         return false;
@@ -1008,7 +1008,7 @@ fn kv_is_string[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte
 
 // The strings of an array kv as `[start, length]` pairs in a list, or -1
 // with a refusal when the key is missing or is not an array of strings.
-fn string_array[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte]) -> [] int {
+pub fn string_array[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte]) -> [] int {
     let r = gguf.find_kv(m, t, g, name);
     if r < 0 || m[r + 2] != 9 || gguf.le(t, m[r + 3], 4) != 8 && gguf.le(t, m[r + 3] + 4, 8) > 0 {
         return err.fail(m, t, "tok-gguf-missing", text.f1(m, t, "GGUF has no array of strings `$`", text.from_bytes(m, t, name)));
