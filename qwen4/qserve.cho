@@ -16,7 +16,7 @@ module qserve;
 // Any other request starts the session again: the line `restart`, which is the engine's and no request of the session (the carried states as their files have them, and
 // `seek 0`), and then the whole prompt, a token a step.
 //
-// Greedy: `temperature`, `top_p`, `top_k` and `seed` are read past. No stream, no tools. A request that is wrong is a 400 with what was wrong, one the server has no memory for a
+// The sampler is section 15's (qwen4/qdraw.cho) when the session gathers candidates; when it does not, `temperature`, `top_p`, `top_k` and `seed` are read past and every step is its arg max. No stream, no tools. A request that is wrong is a 400 with what was wrong, one the server has no memory for a
 // 413, and neither is asked of the session.
 
 import std.fmt;
@@ -33,6 +33,7 @@ import session;
 import kserve;
 import qstore;
 import qchat;
+import qdraw;
 
 // The configuration: 0 the port, 1 the model's name, 2 the key or -1, 3 the positions, 4 trace, 5 the store's directory, 6 the manifest, 7 the session file, 8 its definitions,
 // 9 loopback, 10 the requests so far, 11 the most new tokens of a request that names none, 12 the tokenizer, 13 the ids the session ran, 14 how many, 15 the store, 16 the PLE's
@@ -78,6 +79,19 @@ pub fn c_row() -> [] int {
     return 20;
 }
 
+// The chunks of 64 logits the session's step gathers for the sampler (section 15): 0 when it gathers none, and the server takes the arg max.
+pub fn c_chunks() -> [] int {
+    return 22;
+}
+
+// What the server says of its sampler when it starts: a line.
+pub fn sampler_line[&m, &t](m: &!m [int], t: &!t [byte], cfg: int) -> [] int {
+    if m[cfg + c_chunks()] == 0 {
+        return text.lit(m, t, "the arg max of every step: the session file gathers no candidates (CAND=1), and a request's temperature, top_p, top_k and seed are read past\n");
+    }
+    return text.n2(m, t, "sampling: $ chunks of 64 logits gathered a step; a request's top_k is 1 to that, and the file's own is $\n", m[cfg + c_chunks()], m[cfg + 24]);
+}
+
 pub fn usage_text() -> [] &static [byte] {
     return " <store> <manifest> <session file> [--port N] [--name MODEL] [--api-key KEY] [--ctx STEPS] [--max-new N] [--loopback] [--trace] [NAME=value ...]\n";
 }
@@ -92,7 +106,10 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
     if arg_count(args) < 4 {
         return 0 - 1;
     }
-    let cfg = mem.grab(m, 22);
+    let cfg = mem.grab(m, 25);
+    m[cfg + c_chunks()] = 0;
+    m[cfg + 23] = 0;
+    m[cfg + 24] = 0;
     m[cfg + c_port()] = 11434;
     m[cfg + c_name()] = text.lit(m, t, "qwen4:35b-a3b");
     m[cfg + c_key()] = 0 - 1;
@@ -202,6 +219,53 @@ pub fn load[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int) ->
     return 0;
 }
 
+// The sampler's part of the server, when the session is open (section 15): how many chunks its step gathers, and the file's own settings (`temperature`, `top_k`, `top_p`
+// of generation_config.json; 1, the chunks gathered and 1 where it gives none). Four floats are kept: the file's temperature and top_p, then the request's. 0, or -1 with a
+// refusal. A session that gathers none makes a greedy server and nothing of the file is read.
+pub fn sampler[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f Fs(""), cfg: int, sess: int) -> [fs_read(""), file_read] int {
+    let kc = qdraw.chunks(m, t, sess);
+    if kc <= 0 {
+        return kc;
+    }
+    let fl = m[mem.float_slot()];
+    if fl + 4 > len(fm) {
+        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the float pool cannot hold the sampler's settings"));
+    }
+    m[mem.float_slot()] = fl + 4;
+    // each asked for and looked at before the next: a refusal's text is in the pool the next reading gives back
+    let (ts, temp) = qstore.gen_number(m, t, fs, m[cfg + 15], "temperature");
+    if ts < 0 {
+        return 0 - 1;
+    }
+    let (ks, topk) = qstore.gen_number(m, t, fs, m[cfg + 15], "top_k");
+    if ks < 0 {
+        return 0 - 1;
+    }
+    let (ps, topp) = qstore.gen_number(m, t, fs, m[cfg + 15], "top_p");
+    if ps < 0 {
+        return 0 - 1;
+    }
+    fm[fl] = 1.0;
+    fm[fl + 1] = 1.0;
+    var k = kc;
+    if ts == 1 {
+        fm[fl] = temp;
+    }
+    if ps == 1 {
+        fm[fl + 1] = topp;
+    }
+    if ks == 1 && topk >= 1.0 && topk <= float_of(kc) {
+        k = truncate(topk);
+    }
+    if !(fm[fl] >= 0.0 && fm[fl] <= 1000.0 && fm[fl + 1] > 0.0 && fm[fl + 1] <= 1.0) || ks == 1 && float_of(k) != topk {
+        return err.fail(m, t, "qwen4-config", text.n1(m, t, "the model's generation_config.json asks for a sampler this server has none of (a temperature of 0 to 1000, top_p in (0, 1], a whole top_k of 1 to the $ chunks the session gathers)", kc));
+    }
+    m[cfg + c_chunks()] = kc;
+    m[cfg + 23] = fl;
+    m[cfg + 24] = k;
+    return 0;
+}
+
 // ---------------------------------------------------------------------
 // Starting again, on the CPU session: the carried parameters as they were when the session was opened
 // ---------------------------------------------------------------------
@@ -287,6 +351,20 @@ fn member_text[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, 
         return 0 - 2;
     }
     return node_text(m, t, tape, hs, v);
+}
+
+// The number of member `key` of object `obj`, `dflt` when it is not there or null; a refusal is recorded when it is something else.
+fn member_float[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int, obj: int, key: &static [byte], dflt: float) -> [] float {
+    let words = m[tape - 1];
+    let v = json.get(t[hs..hs + n], m[tape..tape + words], obj, key);
+    if v < 0 || json.is_null(m[tape..tape + words], v) {
+        return dflt;
+    }
+    if json.is_number(m[tape..tape + words], v) {
+        return json.to_float(t[hs..hs + n], m[tape..tape + words], v);
+    }
+    let r = err.fail(m, t, "qwen4-request", text.f1(m, t, "`$` must be a number", text.lit(m, t, key)));
+    return dflt;
 }
 
 // The whole number of member `key` of object `obj`, `dflt` when it is not there; a refusal is recorded when it is something else.
@@ -427,17 +505,18 @@ fn messages_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) 
 // A job: one request the model answers
 // ---------------------------------------------------------------------
 //
-// A record of 14: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
+// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
 // 4 what is awaited (0 nothing, 1 a restart's answer, 2 a step's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
 // 9 whether the session starts again first, 10 whether the answer opens with the model's reasoning, 11 the model's name as the request gave it (or the server's), 12 when it
-// was made (seconds), 13 the serial.
+// was made (seconds), 13 the serial, 14 the k of a request that draws (0: the arg max), 15 the state of its generator. A request that draws has its temperature and its
+// top_p in the server's floats.
 
 pub fn j_start() -> [] int {
     return 2;
 }
 
 // The job of the request whose body is t[hs..hs + n], on route 1 or 2, or -1 with a refusal (an answer of status 400, or 413).
-pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n: int, now: int) -> [] int {
+pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, route: int, hs: int, n: int, now: int) -> [] int {
     let words = 3 * jstr.node_bound(t, hs, hs + n) + 3;
     if !fits(m, t, words + 1, 4 * n) {
         return 0 - 1;
@@ -521,6 +600,51 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
         most = member_int(m, t, tape, hs, n, 0, "max_tokens", most);
         most = member_int(m, t, tape, hs, n, 0, "max_completion_tokens", most);
     }
+    // the sampler's settings (section 15), where the session gathers candidates: in `options` for /api/generate, at the top of a chat request
+    var draws = 0;
+    var seed = 0 - 1;
+    if m[cfg + c_chunks()] > 0 {
+        var obj = 0;
+        if route == 1 {
+            obj = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
+            if obj >= 0 && !json.is_object(m[tape..tape + words], obj) {
+                obj = 0 - 1;
+            }
+        }
+        let fl = m[cfg + 23];
+        var temp = fm[fl];
+        var topp = fm[fl + 1];
+        draws = m[cfg + 24];
+        if obj >= 0 {
+            temp = member_float(m, t, tape, hs, n, obj, "temperature", temp);
+            topp = member_float(m, t, tape, hs, n, obj, "top_p", topp);
+            draws = member_int(m, t, tape, hs, n, obj, "top_k", draws);
+            seed = member_int(m, t, tape, hs, n, obj, "seed", seed);
+        }
+        fm[fl + 2] = temp;
+        fm[fl + 3] = topp;
+        if err.failed(m) {
+            return 0 - 1;
+        }
+        if !(fm[fl + 2] >= 0.0 && fm[fl + 2] <= 1000.0) {
+            return bad(m, t, "`temperature` must be 0 to 1000");
+        }
+        if !(fm[fl + 3] > 0.0 && fm[fl + 3] <= 1.0) {
+            return bad(m, t, "`top_p` must be over 0 and at most 1");
+        }
+        if draws < 1 || draws > m[cfg + c_chunks()] {
+            return err.fail(m, t, "qwen4-request", text.n1(m, t, "`top_k` must be 1 to $, the chunks of logits the session gathers a step", m[cfg + c_chunks()]));
+        }
+        // a temperature of 0, or the one largest: the arg max, which the session has taken
+        if fm[fl + 2] == 0.0 || draws == 1 {
+            draws = 0;
+        }
+        // no seed: the request's own, from the second it came in and its number
+        if seed < 0 {
+            seed = now * 1000003 + m[cfg + c_serial()];
+        }
+        seed = seed % 2147483648;
+    }
     if err.failed(m) {
         return 0 - 1;
     }
@@ -566,10 +690,10 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
         start = 0;
         again = 1;
     }
-    if !fits(m, t, most + 14, 0) {
+    if !fits(m, t, most + 16, 0) {
         return 0 - 1;
     }
-    let j = mem.grab(m, 14);
+    let j = mem.grab(m, 16);
     m[j] = route;
     m[j + 1] = ids;
     m[j + 2] = start;
@@ -584,6 +708,8 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
     m[j + 11] = name;
     m[j + 12] = now;
     m[j + 13] = m[cfg + c_serial()];
+    m[j + 14] = draws;
+    m[j + 15] = seed;
     return j;
 }
 
@@ -635,7 +761,7 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
 }
 
 // The answer of the line `next` gave. 0, or -1 with a refusal: the session answered what it cannot have.
-pub fn took[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int, v: float) -> [] int {
+pub fn took[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, j: int, sess: int, v: float) -> [] int {
     if m[j + 4] == 1 {
         if v != 0.0 {
             return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session did not start again"));
@@ -662,7 +788,16 @@ pub fn took[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int, v: float) -> 
     if !(v >= 0.0 && v < float_of(m[cfg + 19]) && float_of(truncate(v)) == v) {
         return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session answered what is no id of the vocabulary"));
     }
-    let id = truncate(v);
+    var id = truncate(v);
+    if m[j + 14] > 0 {
+        // a request that draws: one uniform number a step that chooses, and the draw from the candidates the step gathered
+        m[j + 15] = qdraw.advance(m[j + 15]);
+        let fl = m[cfg + 23];
+        id = qdraw.pick(m, t, fm, sess, fm[fl + 2], m[j + 14], fm[fl + 3], qdraw.uniform(m[j + 15]));
+        if id < 0 || id >= m[cfg + 19] {
+            return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session's candidates name what is no id of the vocabulary"));
+        }
+    }
     // an id the tokenizer has no text for ends the answer as an end token does: the vocabulary has more rows than the tokenizer has ids
     var ended = id >= m[m[cfg + 12] + bpe.f_ids()];
     var e = 0;
@@ -722,7 +857,7 @@ pub fn body[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
 // ---------------------------------------------------------------------
 
 // What to do with the request whose head is t[from..he) and whose body is the `blen` bytes after it: `(0, a job)` for the model; `(code, a JSON body)` for an answer at once.
-pub fn open[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, from: int, he: int, blen: int, now: int) -> [] (int, int) {
+pub fn open[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, from: int, he: int, blen: int, now: int) -> [] (int, int) {
     m[cfg + c_serial()] = m[cfg + c_serial()] + 1;
     var a = from;
     while a < he && t[a] != byte_of(32) {
@@ -773,7 +908,7 @@ pub fn open[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, from: int, he: int, b
     if !post {
         return (405, chat.error_json(m, t, text.lit(m, t, "this route takes POST"), "invalid_request_error"));
     }
-    let j = job(m, t, cfg, route, he + 4, blen, now);
+    let j = job(m, t, fm, cfg, route, he + 4, blen, now);
     if j < 0 {
         // a request the server has no memory for is too large, not wrong
         var status = 400;

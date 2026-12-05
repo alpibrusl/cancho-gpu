@@ -73,13 +73,14 @@ mutant "layer 0's files for every layer's router" model 'resident M${i}rt.w $W/m
 # the V logits) its own, through a pipe with a name; from the first NP ids for NN more. awk, teacher-forced on the ids that came out, must have every answered id as the first
 # of its largest logits, by a margin, and the logits themselves.
 NP=4; NN=4; PROMPT="60 2 $EOS 33"
+GEXTRA=""
 mkdir "$T/gx" "$T/g" "$T/g/txt"
 "$H" tables "$T" "$T/m" 64 64 "$T/gx" > /dev/null 2> "$T/err.txt" || { echo "FAIL tables for the step that generates: $(head -c 300 "$T/err.txt")"; fail=1; }
 gen() { # the kernels' directory, the model file: the new ids into $T/new.txt, every answer into $T/ans.txt, a value a line into $T/got.txt
   rm -f "$T/pipe" "$T/new.txt" "$T/drc"; mkfifo "$T/pipe"
   # shellcheck disable=SC2086
   { "$H" drive "$T" "$T/m" $NN "$T/new.txt" $PROMPT < "$T/pipe" 2> "$T/derr.txt" || echo "$?" > "$T/drc"; } \
-    | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 2> "$T/serr.txt" \
+    | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 $GEXTRA 2> "$T/serr.txt" \
     | tee "$T/ans.txt" > "$T/pipe" || true
   head -c 400000 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
@@ -102,6 +103,27 @@ if [ -n "$NEW" ] && [ ! -f "$T/drc" ]; then
   else echo "FAIL the step that generates: $r (the margin $(cat "$T/margin.txt"))"; fail=1; fi
   if [ "$(echo "$NEW" | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')" -ge 2 ]; then echo "ok   the new ids are not one id"; else echo "FAIL the new ids are one id ($NEW): the toy says little of the id fed back"; fail=1; fi
 else echo "FAIL the step that generates: no new ids. drive: $(head -c 300 "$T/derr.txt") the session: $(head -c 300 "$T/serr.txt")"; fail=1; fi
+# the sampler's candidates (section 15, CAND=1): the same run with the gather. The toy's vocabulary is one chunk of 64, so what is held here is the wiring: every step
+# answers its id, the chunk's base (its first id less one: -1), the 64 candidates, which are the logits, bit for bit, and then the logits as before. Which chunks are
+# gathered of many is the kernels' own tests' (docs/kolibri.md section 14) and, on the real model, by hand.
+cp "$T/ans.txt" "$T/ans0.txt" 2> /dev/null || true
+cnear() { # the answers of a run with candidates against the run without: ok, or what differs
+  if [ -s "$T/serr.txt" ]; then echo "the session: $(head -c 200 "$T/serr.txt")"; return; fi
+  if [ -f "$T/drc" ]; then echo "drive: $(head -c 200 "$T/derr.txt")"; return; fi
+  r=$(awk -v V=$V 'NF != 2 + 2 * V { print "a line of " NF " numbers, wanted " 2 + 2 * V; exit } $2 != -1 { print "the base is " $2; exit } { for (j = 1; j <= V; j++) if ($(2 + j) != $(2 + V + j)) { print "candidate " j - 1 " of step " NR - 1 " is " $(2 + j) ", its logit " $(2 + V + j); exit } }' "$T/ans.txt")
+  if [ -n "$r" ]; then echo "$r"; return; fi
+  if [ "$(awk -v V=$V '{ printf "%s", $1; for (j = 3 + V; j <= NF; j++) printf " %s", $j; print "" }' "$T/ans.txt")" != "$(sed 's/ *$//' "$T/ans0.txt")" ]; then echo "the ids and the logits are not the run's without candidates"; return; fi
+  if [ "$(wc -l < "$T/ans.txt")" -lt $NP ]; then echo "fewer answers than the prompt's ids"; return; fi
+  echo ok
+}
+GEXTRA="CAND=1 KC=1 CB=1 GB=1"; gen "$CHX" "$MODEL"; r=$(cnear)
+if [ "$r" = ok ]; then echo "ok   with CAND=1 every step also answers its chunk's base and the 64 candidates, which are its logits, and the ids are the same"; else echo "FAIL the candidates: $r"; fail=1; fi
+cp tests/chx/*.chx "$T/chx/" 2> /dev/null; sed 's|link head.y -> cg.l|link cand.c -> cg.l|' "$MODEL" > "$T/m.model"
+if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: the candidates from the arg max's ranks"; fail=1; else
+  gen "$CHX" "$T/m.model"; r=$(cnear)
+  if [ "$r" = ok ]; then echo "FAIL the mutant survives: the candidates from the arg max's ranks"; fail=1; else echo "ok   the mutant is killed: the candidates from the arg max's ranks ($(printf '%s' "$r" | head -c 100))"; fi
+fi
+GEXTRA=""
 gmutant() { # name, a kernel's file or `model`, the text, what replaces it
   cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
   if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi

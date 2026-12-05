@@ -1,0 +1,105 @@
+edition 9;
+
+// `qdraw_test` -- the draw of Qwen4's sampler (qwen4/qdraw.cho, docs/qwen4.md section 15) on candidates given on the command line, for tests/qwen4_draw.sh:
+//
+//     qdraw_test pick <temperature> <k> <top_p> <u> <chunks> <base> ... <logit> ...     the id drawn: `chunks` bases, then 64 logits for each
+//     qdraw_test uniform <state>                                                       the uniform number of a generator's state, times 2^24
+//
+// A number may have a sign. What is no number, or a count that is not the arguments', is a usage mistake (status 2).
+
+import std.io;
+import mem;
+import text;
+import f32;
+import qdraw;
+
+fn number[&m, &t](m: &!m [int], t: &!t [byte], h: int) -> [] (bool, float) {
+    if text.size(h) > 1 && text.at(t, h, 0) == '-' {
+        let (ok, v) = f32.parse(m, t, text.sub(h, 1, text.size(h)));
+        return (ok, 0.0 - v);
+    }
+    return f32.parse(m, t, h);
+}
+
+fn run[&m, &t, &x, &i, &a](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, args: &a Args) -> [io_write, args] int {
+    if arg_count(args) == 3 && text.is(t, text.from_bytes(m, t, arg(args, 1)), "uniform") {
+        let (ok, x) = number(m, t, text.from_bytes(m, t, arg(args, 2)));
+        if !ok || x < 0.0 || x >= 2147483648.0 || float_of(truncate(x)) != x {
+            return 2;
+        }
+        io.write_all(io, text.bytes(t, text.num(m, t, truncate(qdraw.uniform(truncate(x)) * 16777216.0))));
+        io.write_all(io, "\n");
+        return 0;
+    }
+    if arg_count(args) < 7 || !text.is(t, text.from_bytes(m, t, arg(args, 1)), "pick") {
+        return 2;
+    }
+    let (o1, temp) = number(m, t, text.from_bytes(m, t, arg(args, 2)));
+    let (o2, kf) = number(m, t, text.from_bytes(m, t, arg(args, 3)));
+    let (o3, p) = number(m, t, text.from_bytes(m, t, arg(args, 4)));
+    let (o4, u) = number(m, t, text.from_bytes(m, t, arg(args, 5)));
+    let (o5, nf) = number(m, t, text.from_bytes(m, t, arg(args, 6)));
+    if !(o1 && o2 && o3 && o4 && o5) || !(temp > 0.0) || !(kf >= 1.0 && kf <= 4096.0) || !(p > 0.0 && p <= 1.0) || !(u >= 0.0 && u < 1.0) || !(nf >= 1.0 && nf <= 64.0) {
+        return 2;
+    }
+    if float_of(truncate(kf)) != kf || float_of(truncate(nf)) != nf {
+        return 2;
+    }
+    let n = truncate(nf);
+    if arg_count(args) != 7 + 65 * n {
+        return 2;
+    }
+    var i = 0;
+    while i < 65 * n {
+        let (ok, v) = number(m, t, text.from_bytes(m, t, arg(args, 7 + i)));
+        if !ok {
+            return 2;
+        }
+        fm[i] = v;
+        i = i + 1;
+    }
+    io.write_all(io, text.bytes(t, text.num(m, t, qdraw.pick_at(m, fm, 0, 1.0, n, 1.0, 64 * n, temp, truncate(kf), p, u))));
+    io.write_all(io, "\n");
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(ffi);
+    release(fs);
+    release(net);
+    release(clock);
+    var status = 0;
+    borrow mut heap as &!h in {
+        var mb = box_slice(h, 4000000, 0);
+        var tb = box_slice(h, 4000000, byte_of(0));
+        var fb = box_slice(h, 8192, 0.0);
+        borrow mut mb as &!mr in {
+            borrow mut tb as &!tr in {
+                borrow mut fb as &!fr in {
+                    let m = contents(mr);
+                    let t = contents(tr);
+                    mem.init(m);
+                    borrow mut io as &!o in {
+                        borrow args as &a in {
+                            status = run(m, t, contents(fr), o, a);
+                        }
+                        if status == 2 {
+                            io.error_all(o, "error[usage]: qdraw_test pick <temperature> <k> <top_p> <u> <chunks> <base> ... <logit> ... | uniform <state>\n");
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+        unbox_slice(h, fb);
+    }
+    release(heap);
+    release(io);
+    release(args);
+    return status;
+}

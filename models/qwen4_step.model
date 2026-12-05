@@ -12,7 +12,7 @@
 # The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8) and mask.f32
 # (T rows of T).
 # GEN=1 (section 13, stage Q5a) is the step that generates: a request is `1 ID E0 ... E<PE-1>`, a step on the id ID whose n-gram rows are the PE numbers, and the answer the
-# id of the largest logit, the first of equal ones (with ANS=1 the V logits after it). It reads emb.f16 (V rows of D: the embedding matrix), rank.f32 (V - j at column j) and zmk.f32 (V zeros) of W too, and of X
+# id of the largest logit, the first of equal ones (with CAND=1 the sampler's candidates after it, section 15: KC chunk bases and KC * 64 logits; with ANS=1 the V logits last). It reads emb.f16 (V rows of D: the embedding matrix), rank.f32 (V - j at column j) and zmk.f32 (V zeros) of W too, and of X
 # only the angles and the mask.
 # ANS=1 answers the streams after the last layer and the V logits; ANS=0 the last layer's K experts (the head still runs: for timing). SAVE=1 writes the streams after every
 # layer as $X/out<i>.f32, after the PLE as $X/ple_out.f32, and the logits as $X/logits.f32, at a checkpoint. F32= F16= I8= (empty) reads every file as text, and the sizes make
@@ -44,6 +44,10 @@ const ANS = 0
 const SAVE = 0
 const GEN = 0
 const AG = 2
+const CAND = 0
+const KC = 64
+const CB = 8
+const GB = 8
 text F32 = f32
 text F16 = f16
 text I8 = i8
@@ -329,6 +333,22 @@ if GEN
     link smx2.cm -> sgm2.cm
     program aid $CHX/amax_id.chx r=1 nq=${V / 64} v1=$V
     link sgm2.gmb -> aid.gm
+    if CAND
+        # the sampler's candidates (section 15): the KC chunks of 64 with the largest maxima, gathered by a product, and each one's first column less one. The V / 64 chunks are
+        # ranked in tiles of CB, the gather is GB chunks a threadgroup. The draw is the server's.
+        program crk $CHX/rank_idx.chx nq=${V / 64 / CB} b=$CB
+        link smx.cm -> crk.yc
+        link smx.cm -> crk.yr
+        resident crk.ic $X/ciota.f32 $F32
+        resident crk.ir $X/ciota.f32 $F32
+        program coh $CHX/rank_onehot.chx n=${V / 64} k=$KC bk=$GB
+        link crk.cnt -> coh.cnt
+        resident coh.sl $X/cslot.f32 $F32
+        program cg $CHX/gather_chunks.chx k=$KC n=${V / 64} bk=$GB invt=1
+        link coh.s -> cg.s
+        link head.y -> cg.l
+        resident cg.io $X/ciota.f32 $F32
+    end
 end
 if SAVE
     repeat i in 0 .. NL
@@ -343,6 +363,10 @@ steps
 # GEN=1 answers the id the step chose, and with ANS=1 the V logits after it
 if GEN
     answer aid.id
+    if CAND
+        answer cg.base
+        answer cg.c
+    end
     if ANS
         answer head.y
     end

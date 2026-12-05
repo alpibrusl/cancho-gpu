@@ -1,0 +1,123 @@
+edition 5;
+module qdraw;
+
+// `qdraw` -- the draw of Qwen4's sampler (docs/qwen4.md section 15), in the host's floats. The session's step gathers the 64-wide chunks of logits with the largest maxima
+// (models/qwen4_step.model, CAND=1: answer 1 is each chunk's first id less one, answer 2 the chunks' logits); this takes them from where the session left them and draws:
+//
+//   1. y = logit / temperature;
+//   2. the k largest kept, an entry equal to the k-th with them;
+//   3. of those, ordered from the largest (equal ones by id), the shortest beginning whose softmax mass is at least top_p of the kept mass;
+//   4. the first entry of that beginning whose running mass is over u times the beginning's mass, u in [0, 1).
+//
+// The k largest logits lie in the k chunks with the largest maxima, so the draw is exact for a k up to the chunks gathered.
+
+import std.math;
+import mem;
+import text;
+import err;
+import session;
+import kdraw;
+
+// The chunks a session's step gathers: 0 when it answers the id alone (a greedy server), -1 with a refusal when its answers are neither.
+pub fn chunks[&m, &t](m: &!m [int], t: &!t [byte], sess: int) -> [] int {
+    let (b, bn, bs) = session.answer_at(m, sess, 1);
+    if b < 0 {
+        return 0;
+    }
+    let (c, cn, cs) = session.answer_at(m, sess, 2);
+    if c < 0 || bn < 1 || cn != 64 * bn {
+        return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session file's second and third answers are not the bases of the gathered chunks and 64 logits for each"));
+    }
+    return bn;
+}
+
+// The uniform number of the generator's state `x` (kolibri/kdraw.cho): its upper 24 bits over 2^24.
+pub fn uniform(x: int) -> [] float {
+    return float_of(x / 128) / 16777216.0;
+}
+
+// The id of candidate `i`: its chunk's base, one, and its column.
+fn id_of[&m, &x](m: &!m [int], fm: &!x [float], b: int, bs: float, i: int) -> [] int {
+    return truncate(fm[b + i / 64] * bs) + 1 + i % 64;
+}
+
+// The id drawn from the session's candidates with `temp` (over 0), the `k` largest (1 or more), `p` (in (0, 1]) and the uniform number `u`: -1 with a refusal when the
+// session has no candidates.
+pub fn pick[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, temp: float, k: int, p: float, u: float) -> [] int {
+    let (b, bn, bs) = session.answer_at(m, sess, 1);
+    let (c, cn, cs) = session.answer_at(m, sess, 2);
+    if b < 0 || c < 0 || cn != 64 * bn || cn < 1 {
+        return err.fail(m, t, "qwen4-session", text.lit(m, t, "the session gave no candidates to draw from"));
+    }
+    return pick_at(m, fm, b, bs, c, cs, cn, temp, k, p, u);
+}
+
+// The draw from `cn` candidates at `fm[c ..]` (each times `cs`), 64 for each base at `fm[b ..]` (each times `bs`): tests/qdraw_test.cho calls this with candidates it is given.
+pub fn pick_at[&m, &x](m: &!m [int], fm: &!x [float], b: int, bs: float, c: int, cs: float, cn: int, temp: float, k: int, p: float, u: float) -> [] int {
+    // the kept candidates in their order, one found a pass: the largest of those after the last one found
+    let kept = mem.list(m);
+    var have_last = false;
+    var last = 0.0;
+    var last_id = 0 - 1;
+    var kth = 0.0;
+    var more = true;
+    while more {
+        var best = 0 - 1;
+        var best_y = 0.0;
+        var best_id = 0;
+        var i = 0;
+        while i < cn {
+            let y = fm[c + i] * cs / temp;
+            let id = id_of(m, fm, b, bs, i);
+            if !have_last || y < last || y == last && id > last_id {
+                if best < 0 || y > best_y || y == best_y && id < best_id {
+                    best = i;
+                    best_y = y;
+                    best_id = id;
+                }
+            }
+            i = i + 1;
+        }
+        if best < 0 || mem.size(m, kept) >= k && best_y < kth {
+            more = false;
+        } else {
+            mem.push(m, kept, best);
+            if mem.size(m, kept) == k {
+                kth = best_y;
+            }
+            have_last = true;
+            last = best_y;
+            last_id = best_id;
+        }
+    }
+    let n = mem.size(m, kept);
+    let top = fm[c + mem.get(m, kept, 0)] * cs / temp;
+    var total = 0.0;
+    var j = 0;
+    while j < n {
+        total = total + math.exp(fm[c + mem.get(m, kept, j)] * cs / temp - top);
+        j = j + 1;
+    }
+    // the shortest beginning with top_p of the mass
+    var cut = 0;
+    var mass = 0.0;
+    while cut < n && mass < p * total {
+        mass = mass + math.exp(fm[c + mem.get(m, kept, cut)] * cs / temp - top);
+        cut = cut + 1;
+    }
+    var run = 0.0;
+    j = 0;
+    while j < cut {
+        run = run + math.exp(fm[c + mem.get(m, kept, j)] * cs / temp - top);
+        if run > u * mass {
+            return id_of(m, fm, b, bs, mem.get(m, kept, j));
+        }
+        j = j + 1;
+    }
+    return id_of(m, fm, b, bs, mem.get(m, kept, cut - 1));
+}
+
+// The generator's next state.
+pub fn advance(x: int) -> [] int {
+    return kdraw.step(x);
+}
