@@ -889,6 +889,10 @@ tests/chx/expert8_gu_fp4.chx n=512 k=2048 ne=256
 tests/chx/expert8_down_fp4.chx n=2048 k=512 ne=256
 tests/chx/expert8_gu_fp4.chx n=16 k=64 ne=4 --run
 tests/chx/expert8_down_fp4.chx n=64 k=16 ne=4 --run
+tests/chx/expert8_gu_fp4_b.chx r=16 b=3 n=512 k=2048 ne=256
+tests/chx/expert8_down_fp4_b.chx r=16 b=3 n=2048 k=512 ne=256
+tests/chx/expert8_gu_fp4_b.chx r=4 b=2 n=16 k=64 ne=4 --run
+tests/chx/expert8_down_fp4_b.chx r=4 b=2 n=64 k=16 ne=4 --run
 # Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
 tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8
