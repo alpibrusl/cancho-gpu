@@ -867,3 +867,12 @@ tests/chx/matvec_rows_f16.chx n=248320 k=2048
 tests/chx/ple_gate.chx n=64 r=0.125 --run
 tests/chx/conv_step_d3.chx c=512 --run
 tests/chx/add3.chx n=64 bn=16 --run
+# Qwen4's step that generates (docs/qwen4.md section 13): the embedding row as the four streams, the request's id and n-gram rows, and the arg max over 3,880 chunks
+tests/chx/emb_streams.chx n=2048 r=4
+tests/chx/copy_rows.chx n=1 d=2048
+tests/chx/copy_rows.chx n=1 d=1
+tests/chx/samp_max.chx r=1 nq=3880 G=2
+tests/chx/samp_gmax.chx r=1 nq=3880
+tests/chx/amax_cand.chx r=1 nq=3880 G=2
+tests/chx/amax_id.chx r=1 nq=3880 v1=248320
+tests/chx/emb_streams.chx n=64 r=4 --run
