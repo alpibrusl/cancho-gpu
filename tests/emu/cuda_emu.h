@@ -125,6 +125,7 @@ static inline __half2 __floats2half2_rn(float a, float b) {
 static inline float2 __half22float2(__half2 v) { float2 r; r.x = (float)v.x; r.y = (float)v.y; return r; }
 static inline float __half2float(__half v) { return (float)v; }
 static inline __half __float2half(float v) { return __half(v); }
+static inline __half __ushort_as_half(unsigned short v) { __half r; memcpy(&r.h, &v, 2); return r; }
 
 // ---- scalar builtins ------------------------------------------------------
 static inline float __int_as_float(int v) { float f; memcpy(&f, &v, 4); return f; }

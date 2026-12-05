@@ -147,12 +147,12 @@ near() { # every value within 2e-5 of the larger of 1 and the value: ok, or what
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_attn.model}
 if out=$("$H" attn "$T" "$T/m" 2 "$T/w2" 2> "$T/err.txt") && [ "$out" = "layer 2, gated delta: $NK key heads and $((2 * NK)) value heads of 128; 0 values rounded to f16" ] \
-  && [ "$(ls "$T/w2" | tr '\n' ' ')" = "hc.down.f16 hc.inject.f16 hc.norm.f32 hc.up.f16 la.a.f32 la.aexp.f32 la.b.f32 la.conv.f32 la.dtb.f32 la.norm.f32 la.out.f16 la.qkv.f16 la.z.f16 zero_cs.f32 zero_s.f32 " ]; then
-  echo "ok   attn: a gated-delta layer's 15 files from the toy store, and no other"
+  && [ "$(ls "$T/w2" | tr '\n' ' ')" = "hc.down.g hc.down.q8 hc.down.s hc.inject.f16 hc.norm.f32 hc.up.g hc.up.q8 hc.up.s la.a.f32 la.aexp.f32 la.b.f32 la.conv.f32 la.dtb.f32 la.norm.f32 la.out.g la.out.q8 la.out.s la.qkv.g la.qkv.q8 la.qkv.s la.z.g la.z.q8 la.z.s zero_cs.f32 zero_s.f32 " ]; then
+  echo "ok   attn: a gated-delta layer's 25 files from the toy store, and no other"
 else echo "FAIL attn, layer 2: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls "$T/w2" | tr '\n' ' ')"; fail=1; fi
 if out=$("$H" attn "$T" "$T/m" 3 "$T/w3" 2> "$T/err.txt") && [ "$out" = "layer 3, attention: $NQ query heads of $QD over $NKV key heads; 0 values rounded to f16" ] \
-  && [ "$(ls "$T/w3" | tr '\n' ' ')" = "fa.k.f32 fa.kn.f32 fa.o.f16 fa.q.f32 fa.qn.f32 fa.v.f32 hc.down.f16 hc.inject.f16 hc.norm.f32 hc.up.f16 " ]; then
-  echo "ok   attn: a full-attention layer's 10 files from the toy store, and no other"
+  && [ "$(ls "$T/w3" | tr '\n' ' ')" = "fa.k.f32 fa.kn.f32 fa.o.g fa.o.q8 fa.o.s fa.q.f32 fa.qn.f32 fa.v.f32 hc.down.g hc.down.q8 hc.down.s hc.inject.f16 hc.norm.f32 hc.up.g hc.up.q8 hc.up.s " ]; then
+  echo "ok   attn: a full-attention layer's 16 files from the toy store, and no other"
 else echo "FAIL attn, layer 3: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls "$T/w3" | tr '\n' ' ')"; fail=1; fi
 if out=$("$H" tables "$T" "$T/m" $NS 64 "$T/x" 2> "$T/err.txt") && [ "$out" = "$NS steps of $((QD / 8)) angles, a mask of 64 positions" ] && [ "$(ls "$T/x" | tr '\n' ' ')" = "cos.f32 mask.f32 sin.f32 x.f32 " ] \
   && [ "$(wc -c < "$T/x/cos.f32" | tr -d ' ')" = $((NS * QD / 2)) ] && [ "$(wc -c < "$T/x/mask.f32" | tr -d ' ')" = 16384 ]; then

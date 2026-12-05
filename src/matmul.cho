@@ -58,8 +58,27 @@ pub fn dq_i8[&m](m: &!m [int], s: int, row: int, cols: int, group: int, qe: int,
     return r;
 }
 
+// The record of MXFP8 codes (`dequant_mx8`): `dq_i8`'s, the code a byte of E4M3.
+pub fn as_mx8[&m](m: &!m [int], r: int) -> [] int {
+    m[r + 5] = 4;
+    return r;
+}
+
+// Whether the record's codes are a byte a weight: `dequant_i8`'s or `dequant_mx8`'s.
 pub fn is_i8[&m](m: &!m [int], d: int) -> [] bool {
-    return m[d + 5] == 3;
+    return m[d + 5] == 3 || m[d + 5] == 4;
+}
+
+// The weight of the code byte `byte` before its scales: the signed byte, or MXFP8's E4M3 (`unit` 256: the E4M3 as 1/256 its value, the group's sum to be multiplied by 256).
+pub fn code_of[&m, &t](m: &!m [int], t: &!t [byte], d: int, mx: bool, byte: int, unit: int) -> [] int {
+    if mx {
+        let v = dialect.e4m3_256(m, t, d, text.f1(m, t, "((uint)(uchar)($))", byte));
+        if unit == 256 {
+            return v;
+        }
+        return text.f1(m, t, "($ * 256.0f)", v);
+    }
+    return text.f1(m, t, "float((char)($))", byte);
 }
 
 // The two weights of the byte `bq` of codes, before the group's scale: `(first, second)`.
@@ -313,8 +332,12 @@ pub fn lower[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [] 
             if is_i8(m, d) {
                 // a code a byte: each times its element
                 let code = gen.at_index(m, t, qe, text.f1(m, t, "j * $u + p0 + u", n(m, t, qc)));
-                gen.line(m, t, g, text.f3(m, t, "    for (uint u = 0; u < $u; ++u) { const uint p = p0 + u; run += $ * float((char)($)); }", n(m, t, vec), av, code));
-                gen.line_lit(m, t, g, "    s += run * sg;");
+                gen.line(m, t, g, text.f3(m, t, "    for (uint u = 0; u < $u; ++u) { const uint p = p0 + u; run += $ * $; }", n(m, t, vec), av, code_of(m, t, gen.dia(m, g), m[d + 5] == 4, code, 256)));
+                if m[d + 5] == 4 {
+                    gen.line_lit(m, t, g, "    s += run * (sg * 256.0f);");
+                } else {
+                    gen.line_lit(m, t, g, "    s += run * sg;");
+                }
             } else {
                 let (w0, w1) = pair_of(m, t, d);
                 var dec = text.lit(m, t, "const float2 w = fp4_pair(bq); ");

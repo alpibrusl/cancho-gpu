@@ -6,6 +6,7 @@
 #  2. matvec_i8_rows.chx (section 25): codes over the whole range of a signed byte, a scale a group, a scale a row;
 #  3. expert2_gu.chx, expert2_down.chx, expert2_down41.chx: a token's experts picked out of tables whose every expert is other numbers.
 #  4. expert8_gu_fp4.chx, expert8_down_fp4.chx (docs/qwen4.md section 16, P1): Qwen4's eight experts picked out of twelve NVFP4 experts, every one other codes, scales and row scales.
+#  5. matvec_mx8_rows.chx (docs/qwen4.md section 16, P2): MXFP8, every E4M3 code that is a number twice, block scales from 2^-5 to 2^-17, against the interpreter and awk's own decode.
 # CUDA's emulator, then HIP's. Needs scripts/build-emu.sh and scripts/build-device.sh.
 set -u
 cd "$(dirname "$0")/.."
@@ -95,6 +96,17 @@ for be in cuda hip; do
   echo "9 2 11 0 5 7 3 1" > "$T/sel12.txt"
   dev $be tests/chx/expert8_down_fp4.chx n=32 k=16 ne=12 $FD --in sel "$T/sel12.txt" --out mo
   if [ "$(tail -1 "$T/out.txt")" != "$(tail -1 "$T/picked.txt")" ]; then echo "ok   $be: and another last expert gives another row"; else echo "FAIL $be: expert8_down_fp4 does not follow its last pick"; fail=1; fi
+  # --- 5. MXFP8: byte (idx * 97 + 11) % 256 at idx = r * 64 + c, every byte twice, but 0x7F and 0xFF (NaN), read as 0x7E and 0xFE; a scale a block of 32, a row scale a row
+  awk 'BEGIN { for (i = 0; i < 512; i++) { b = (i * 97 + 11) % 256; if (b % 128 == 127) b--; printf "%d ", (b < 128 ? b : b - 256) } print "" }' > "$T/mq.txt"
+  awk 'BEGIN { for (r = 0; r < 8; r++) for (g = 0; g < 2; g++) printf "%.17g ", 2 ^ -(5 + (r * 3 + g * 5) % 13); print "" }' > "$T/ms.txt"
+  awk 'BEGIN { for (c = 0; c < 64; c++) printf "%s ", ((c * 11 + 3) % 17 - 8) / 8; print "" }' > "$T/mx.txt"
+  dev $be tests/chx/matvec_mx8_rows.chx n=8 k=64 --in x "$T/mx.txt" --in wq "$T/mq.txt" --in ws "$T/ms.txt" --in wg "$T/wg.txt" --out y
+  agrees "$be: matvec_mx8_rows with every E4M3 code that is a number is the interpreter's" 0.00001
+  awk 'BEGIN { for (r = 0; r < 8; r++) { z = 0; for (c = 0; c < 64; c++) { b = ((r * 64 + c) * 97 + 11) % 256; if (b % 128 == 127) b--
+      e = int(b / 8) % 16; f = b % 8; v = e == 0 ? f * 2 ^ -9 : (1 + f / 8) * 2 ^ (e - 7); if (b >= 128) v = -v
+      z += (((c * 11 + 3) % 17 - 8) / 8) * v * 2 ^ -(5 + (r * 3 + int(c / 32) * 5) % 13) * (1 + r / 4) } printf "%.17g ", z } print "" }' > "$T/mwant.txt"
+  if tail -1 "$T/out.txt" | awk -v w="$(cat "$T/mwant.txt")" '{ n = split(w, a, " "); p = 0; d = 0; for (i = 1; i <= n; i++) { if (a[i] > p) p = a[i]; if (-a[i] > p) p = -a[i]; x = $i - a[i]; if (x < 0) x = -x; if (x > d) d = x } exit !(NF == n && p > 0 && d <= 0.000001 * p) }'
+  then echo "ok   $be: and awk's E4M3 decode, to 1e-6 of the peak"; else echo "FAIL $be: matvec_mx8_rows: \`$(tail -1 "$T/out.txt" | cut -c1-120)\`, wanted \`$(cut -c1-120 "$T/mwant.txt")\`"; fail=1; fi
 done
 if [ $fail -ne 0 ]; then echo "FAIL given_emu"; exit 1; fi
 echo "given_emu: ok"

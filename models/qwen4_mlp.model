@@ -7,10 +7,11 @@
 # SAVE=1 writes x_out.f32 (the row the block reads), mlp_out.f32, out.f32 and the router's route_out.f32, idx_out.f32, wt_out.f32 at a checkpoint; ANS=1 answers the K indices and
 # weights before the streams. F32= F16= I8= (empty) reads every file as text, and D, MD, NE, EH, K, BN make a small layer: tests/qwen4_mlp.sh, in the gate.
 #
-# The layer's files (the host's, `qwen4_gpu mlp`): h.f32; hc.norm.f32 (the norm's weights plus 1); hc.down.f16 (MD by 4 D), hc.up.f16 (4 D by MD) and hc.inject.f16 (4 by 4 D);
-# route.f32 (NE by D); ar.f32 (0 .. NE - 1), sl.f32 (0 .. K - 1) and zero_d.f32; the shared expert's sh.gate.f16 and sh.up.f16 (EH by D), sh.down.f16 (D by EH) and sh.gate1.f16
+# The layer's files (the host's, `qwen4_gpu mlp`): h.f32; hc.norm.f32 (the norm's weights plus 1); hc.down (MD by 4 D) and hc.up (4 D by MD), MXFP8, and hc.inject.f16 (4 by 4 D);
+# route.f32 (NE by D); ar.f32 (0 .. NE - 1), sl.f32 (0 .. K - 1) and zero_d.f32; the shared expert's sh.gate and sh.up (EH by D) and sh.down (D by EH), MXFP8, and sh.gate1.f16
 # (1 by D); and the experts' two NVFP4 matrices, NE blocks each: ex.gu (2 EH rows of D: the gate's rows, then the up's) and ex.down (D rows of EH), a matrix NAME as its codes
 # NAME.q4 (two a byte, the low nibble first), its scales NAME.s (an E4M3 byte to 16 values) and NAME.g (the expert's f32 scale once a row).
+# A matrix NAME of MXFP8 is NAME.q8, NAME.s and NAME.g: its E4M3 codes as the store holds them, each block of 32's scale as an f32, and 1 a row (docs/qwen4.md section 16, P2).
 text CHX = tests/chx
 text W = .
 const D = 2048
@@ -38,14 +39,18 @@ end
 program hn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
 resident hn.x $W/h.f32 $F32
 resident hn.w $W/hc.norm.f32 $F32
-program hd $CHX/matvec_rows_f16.chx n=$MD k=${4 * D}
+program hd $CHX/matvec_mx8_rows.chx n=$MD k=${4 * D}
 link hn.y -> hd.x
-resident hd.w $W/hc.down.f16 $F16
+resident hd.wq $W/hc.down.q8 $I8
+resident hd.ws $W/hc.down.s $F32
+resident hd.wg $W/hc.down.g $F32
 program ha $CHX/silu_scaled.chx n=$MD c=0.25
 link hd.y -> ha.x
-program hu $CHX/matvec_rows_f16.chx n=${4 * D} k=$MD
+program hu $CHX/matvec_mx8_rows.chx n=${4 * D} k=$MD
 link ha.y -> hu.x
-resident hu.w $W/hc.up.f16 $F16
+resident hu.wq $W/hc.up.q8 $I8
+resident hu.ws $W/hc.up.s $F32
+resident hu.wg $W/hc.up.g $F32
 program hm $CHX/hc_mix4.chx n=$D bn=$BN
 link hu.y -> hm.u
 link hn.y -> hm.x
@@ -85,18 +90,24 @@ repeat j in 0 .. K
 end
 
 # the shared expert under its gate
-program sg $CHX/matvec_rows_f16.chx n=$EH k=$D
+program sg $CHX/matvec_mx8_rows.chx n=$EH k=$D
 link hm.y -> sg.x
-resident sg.w $W/sh.gate.f16 $F16
-program su $CHX/matvec_rows_f16.chx n=$EH k=$D
+resident sg.wq $W/sh.gate.q8 $I8
+resident sg.ws $W/sh.gate.s $F32
+resident sg.wg $W/sh.gate.g $F32
+program su $CHX/matvec_mx8_rows.chx n=$EH k=$D
 link hm.y -> su.x
-resident su.w $W/sh.up.f16 $F16
+resident su.wq $W/sh.up.q8 $I8
+resident su.ws $W/sh.up.s $F32
+resident su.wg $W/sh.up.g $F32
 program sa $CHX/swiglu.chx n=$EH
 link sg.y -> sa.g
 link su.y -> sa.u
-program sd $CHX/matvec_rows_f16.chx n=$D k=$EH
+program sd $CHX/matvec_mx8_rows.chx n=$D k=$EH
 link sa.y -> sd.x
-resident sd.w $W/sh.down.f16 $F16
+resident sd.wq $W/sh.down.q8 $I8
+resident sd.ws $W/sh.down.s $F32
+resident sd.wg $W/sh.down.g $F32
 program sv $CHX/matvec_few_f16.chx n=1 k=$D
 link hm.y -> sv.x
 resident sv.w $W/sh.gate1.f16 $F16

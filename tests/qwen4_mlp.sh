@@ -116,8 +116,8 @@ near() { # the K indices exactly, the rest within 2e-5 of the larger of 1 and th
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_mlp.model}
 if out=$("$H" mlp "$T" "$T/m" $L "$T/w" 2> "$T/err.txt") && [ "$out" = "layer $L: 4 streams of $D, $NE experts of $EH of which $K are taken; 0 values rounded to f16" ] \
-  && [ "$(ls "$T/w" | tr '\n' ' ')" = "ar.f32 ex.down.g ex.down.q4 ex.down.s ex.gu.g ex.gu.q4 ex.gu.s hc.down.f16 hc.inject.f16 hc.norm.f32 hc.up.f16 route.f32 sh.down.f16 sh.gate.f16 sh.gate1.f16 sh.up.f16 sl.f32 zero_d.f32 " ]; then
-  echo "ok   mlp: the layer's 18 files from the toy store, and no other"
+  && [ "$(ls "$T/w" | tr '\n' ' ')" = "ar.f32 ex.down.g ex.down.q4 ex.down.s ex.gu.g ex.gu.q4 ex.gu.s hc.down.g hc.down.q8 hc.down.s hc.inject.f16 hc.norm.f32 hc.up.g hc.up.q8 hc.up.s route.f32 sh.down.g sh.down.q8 sh.down.s sh.gate.g sh.gate.q8 sh.gate.s sh.gate1.f16 sh.up.g sh.up.q8 sh.up.s sl.f32 zero_d.f32 " ]; then
+  echo "ok   mlp: the layer's 28 files from the toy store, and no other"
 else echo "FAIL mlp: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls "$T/w" | tr '\n' ' ')"; fail=1; fi
 cp "$T/h.f32" "$T/w/h.f32"
 read -r eighth twin < "$T/twin.txt"
@@ -147,7 +147,7 @@ mutant "the shared expert without its gate" axpy_gate.chx 'let w = sigmoid g' 'l
 mutant "the mix's input not divided by the streams" model 'c=0.25' 'c=1.0'
 mutant "the first stream's norm weights for every stream" hc_norm.chx 'load w\[0, i \* n ; 1, n\]' 'load w[0, 0 ; 1, n]'
 mutant "the first slot's expert scale for every slot" model 'table $n.wg $W/$pre.g $NE $F32 by pk.idx $pick' 'table $n.wg $W/$pre.g $NE $F32 by pk.idx 0'
-mutant "the shared expert's up matrix for its gate" model 'resident sg.w $W/sh.gate.f16' 'resident sg.w $W/sh.up.f16'
+mutant "the shared expert's up matrix for its gate" model 'resident sg.wq $W/sh.gate.q8' 'resident sg.wq $W/sh.up.q8'
 # the refusals of `mlp`
 refuse() { # name, rule, status, the command
   name=$1; rule=$2; want=$3; shift 3
@@ -176,5 +176,9 @@ manifest c0 05 ea > "$T/mb"
 refuse "experts of half the count" qwen4-tensor 1 "$H" mlp "$T" "$T/mb" $L "$T/r"
 manifest c0 01 0a > "$T/mb"
 refuse "a blob that holds another tensor where the router is" qwen4-store 1 "$H" mlp "$T" "$T/mb" $L "$T/r"
+# the down matrix of the hyper-connection with its last byte 0xFF: a code that is not a number or a block scale that is not, whichever the blob holds last; written as stored
+cp "$T/blobs/sha256-02" "$T/blobs/sha256-e2"; printf '\377' | dd of="$T/blobs/sha256-e2" bs=1 seek=$(($(wc -c < "$T/blobs/sha256-02") - 1)) conv=notrunc 2> /dev/null
+sed 's/sha256:02"/sha256:e2"/' "$T/m" > "$T/mb"
+refuse "an MXFP8 byte that is not a number" qwen4-code 1 "$H" mlp "$T" "$T/mb" $L "$T/r"
 [ "$fail" -eq 0 ] && echo "qwen4_mlp: ok"
 exit $fail

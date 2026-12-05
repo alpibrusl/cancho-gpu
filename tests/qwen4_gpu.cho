@@ -20,17 +20,18 @@ edition 5;
 // `scan` reads every tensor layer of the manifest: its header, its format and its shapes against each other, and every MXFP8 value's f16; it prints a line a format, with how many values were rounded.
 //
 // `mlp` writes the files of the MLP half of a layer (models/qwen4_mlp.model, docs/qwen4.md section 10) into `dir`: the hyper-connection's norm weights with their 1 added
-// (hc.norm.f32) and its three matrices as f16 (hc.down, hc.up, hc.inject); the router as f32 (route.f32); the shared expert's three matrices as f16 (sh.gate, sh.up, sh.down) and
+// (hc.norm.f32), two of its three MXFP8 matrices as stored (hc.down, hc.up: .q8, .s, .g, `fp8_raw`) and the third as f16 (hc.inject.f16); the router as f32 (route.f32); the
+// shared expert's three matrices as stored (sh.gate, sh.up, sh.down) and
 // its gate's row, BF16 in the file, as f16 (sh.gate1.f16); the experts' two tensors whole as codes, scales and a scale a row (ex.gu, ex.down: .q4, .s, .g); and three tables the
 // step reads (ar.f32, sl.f32, zero_d.f32). The sizes are the model's config.json's; ones the step does not take are a refusal.
 //
 // `attn` writes the files of the attention half of a layer (models/qwen4_attn.model, docs/qwen4.md section 11), which lists them: a gated-delta layer's (la.*: its MXFP8 matrices as
-// f16, its BF16 ones as f32, the convolution turned to a row a tap, exp(A_log), and the zeros its carried states start from) when the manifest has the layer's `linear_attn`
-// tensors, else a full-attention layer's (fa.*: the three BF16 projections as f32, the two norms' weights with their 1 added, o_proj as f16); and the layer's attention
+// stored, its BF16 ones as f32, the convolution turned to a row a tap, exp(A_log), and the zeros its carried states start from) when the manifest has the layer's `linear_attn`
+// tensors, else a full-attention layer's (fa.*: the three BF16 projections as f32, the two norms' weights with their 1 added, o_proj as stored); and the layer's attention
 // hyper-connection (hc.*) with either. `tables` writes a run's cos.f32, sin.f32 and mask.f32 into `dir`: the angles of `steps` positions and the mask of a cache of `positions`.
 //
 // `layers` writes every file of the 40-layer step (models/qwen4_step.model, docs/qwen4.md section 12) into `dir`: each layer's `attn` files as a<i>.<name> and its `mlp` files as
-// m<i>.<name>, the PLE's as ple.<name>, the mixer's hyper-connection as mix.<name> and the head as head.f16. `run` writes a run's tables from its ids: x0.f32 (each id's
+// m<i>.<name>, the PLE's as ple.<name>, the mixer's hyper-connection as mix.<name> and the head as head (as stored). `run` writes a run's tables from its ids: x0.f32 (each id's
 // embedding row, four times), ple.f32 (the n-gram rows the PLE's hash of the last three ids names, decoded: a row a step) and `tables`' three.
 //
 // `layers` also writes what the step that generates reads (GEN=1, docs/qwen4.md section 13): emb.f16 (the embedding matrix), rank.f32 and zmk.f32 (the arg max's). `tables` also writes ciota.f32 and cslot.f32, the numbers of the vocabulary's chunks of 64 and of the 64 the sampler's gather takes (section 15). `drive` is
@@ -227,6 +228,85 @@ fn fp8_out[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, b
         done = done + k;
     }
     return rounded;
+}
+
+// An MXFP8 tensor as the store holds it (docs/qwen4.md section 16, P2), what `dequant_mx8` reads: its codes as they lie to `path`.q8, each block's E8M0 scale as the f32 power of
+// two it is to `path`.s (a scale for each 32 of a row), and 1 a row to `path`.g. 0, or -1 with a refusal: a code that is not a number (0x7F or 0xFF) or a scale that is not (255),
+// qwen4-code.
+fn fp8_raw[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, blob: int, name: int, r: int, path: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let s = qstore.part(m, t, blob, name, ".scale");
+    let rows = qstore.dim(m, r, 0);
+    let rb = 4 * qstore.dim(m, r, 1);
+    let sb = qstore.dim(m, s, 1);
+    if rb > qstore.in_cap() || 4 * sb > qstore.in_cap() {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "a row of `$` is longer than this program reads at once", name));
+    }
+    let codes = m[store + 4];
+    let scales = codes + qstore.in_cap();
+    let out = scales + qstore.in_cap();
+    let (pq, ps, pg) = (text.cat(m, t, path, text.lit(m, t, ".q8")), text.cat(m, t, path, text.lit(m, t, ".s")), text.cat(m, t, path, text.lit(m, t, ".g")));
+    var done = 0;
+    while done < rows {
+        var k = qstore.in_cap() / rb;
+        if k > qstore.in_cap() / (4 * sb) {
+            k = qstore.in_cap() / (4 * sb);
+        }
+        if k > rows - done {
+            k = rows - done;
+        }
+        if qstore.fetch(m, t, fs, blob, m[r + 3] + done * rb, codes, k * rb, name) < 0 || qstore.fetch(m, t, fs, blob, m[s + 3] + done * sb, scales, k * sb, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < k * rb {
+            if int_of(t[codes + i]) & 127 == 127 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a code that is not a number", name));
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < k * sb {
+            let e = int_of(t[scales + i]);
+            if e == 255 {
+                return err.fail(m, t, "qwen4-code", text.f1(m, t, "`$` has a block scale that is not a number", name));
+            }
+            // 2^(e - 127) as f32: the exponent field e, or 2^-127 (the subnormal 0x00400000) for e = 0
+            var bits = e << 23;
+            if e == 0 {
+                bits = 4194304;
+            }
+            t[out + 4 * i] = byte_of(bits & 255);
+            t[out + 4 * i + 1] = byte_of(bits >> 8 & 255);
+            t[out + 4 * i + 2] = byte_of(bits >> 16 & 255);
+            t[out + 4 * i + 3] = byte_of(bits >> 24 & 255);
+            i = i + 1;
+        }
+        if put(m, t, fs, pq, done == 0, codes, k * rb) < 0 || put(m, t, fs, ps, done == 0, out, 4 * k * sb) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    // the row scales: 1.0f, 0x3F800000, a row
+    done = 0;
+    while done < rows {
+        var k = qstore.in_cap() / 4;
+        if k > rows - done {
+            k = rows - done;
+        }
+        var i = 0;
+        while i < k {
+            t[out + 4 * i] = byte_of(0);
+            t[out + 4 * i + 1] = byte_of(0);
+            t[out + 4 * i + 2] = byte_of(128);
+            t[out + 4 * i + 3] = byte_of(63);
+            i = i + 1;
+        }
+        if put(m, t, fs, pg, done == 0, out, 4 * k) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return 0;
 }
 
 // A BF16 tensor to `path`: as f32 (`op` 0), as f32 with 1 added (1: a norm's weights, which the file keeps as what they differ from 1 by), as f16 (2), or as the f32 nearest
@@ -452,7 +532,8 @@ fn scan[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs("
     return 0;
 }
 
-// One tensor of a layer to a file of `dir`: `want` is its format (MXFP8 as f16; BF16 with `op` as `bf16_out` takes it), `rows` and `cols` its shape. How many values are not
+// One tensor of a layer to a file of `dir`: `want` is its format (MXFP8 as f16 with `op` 0, as the store holds it with `op` 1 to `file`.q8, .s and .g; BF16 with `op` as
+// `bf16_out` takes it), `rows` and `cols` its shape. How many values are not
 // exactly what was written, or -1 with a refusal. What it allocates is given back.
 fn one[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: int, suffix: &static [byte], dir: int, file: &static [byte], want: int, op: int, rows: int, cols: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
     let mark = m[mem.top_slot()];
@@ -476,7 +557,9 @@ fn one[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre: 
     }
     let path = text.cat(m, t, dir, text.lit(m, t, file));
     var rounded = 0;
-    if want == qstore.k_fp8() {
+    if want == qstore.k_fp8() && op == 1 {
+        rounded = fp8_raw(m, t, fs, store, m[n + 1], m[n + 2], r, path);
+    } else if want == qstore.k_fp8() {
         rounded = fp8_out(m, t, fs, store, m[n + 1], m[n + 2], r, path);
     } else {
         rounded = bf16_out(m, t, fs, store, m[n + 1], m[n + 2], r, path, op);
@@ -617,12 +700,12 @@ fn mlp_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
     if x < 0 {
         return 0 - 1;
     }
-    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_down.weight", dir, "hc.down.f16", qstore.k_fp8(), 0, md, hc * d);
+    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_down.weight", dir, "hc.down", qstore.k_fp8(), 1, md, hc * d);
     if x < 0 {
         return 0 - 1;
     }
     rounded = rounded + x;
-    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_up.weight", dir, "hc.up.f16", qstore.k_fp8(), 0, hc * d, md);
+    x = one(m, t, fs, store, pre, "mlp_hyper_connection.input_mix_weight_up.weight", dir, "hc.up", qstore.k_fp8(), 1, hc * d, md);
     if x < 0 {
         return 0 - 1;
     }
@@ -636,17 +719,17 @@ fn mlp_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
     if x < 0 {
         return 0 - 1;
     }
-    x = one(m, t, fs, store, pre, "mlp.shared_expert.gate_proj.weight", dir, "sh.gate.f16", qstore.k_fp8(), 0, eh, d);
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.gate_proj.weight", dir, "sh.gate", qstore.k_fp8(), 1, eh, d);
     if x < 0 {
         return 0 - 1;
     }
     rounded = rounded + x;
-    x = one(m, t, fs, store, pre, "mlp.shared_expert.up_proj.weight", dir, "sh.up.f16", qstore.k_fp8(), 0, eh, d);
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.up_proj.weight", dir, "sh.up", qstore.k_fp8(), 1, eh, d);
     if x < 0 {
         return 0 - 1;
     }
     rounded = rounded + x;
-    x = one(m, t, fs, store, pre, "mlp.shared_expert.down_proj.weight", dir, "sh.down.f16", qstore.k_fp8(), 0, d, eh);
+    x = one(m, t, fs, store, pre, "mlp.shared_expert.down_proj.weight", dir, "sh.down", qstore.k_fp8(), 1, d, eh);
     if x < 0 {
         return 0 - 1;
     }
@@ -736,12 +819,12 @@ fn hyper[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pre
         return 0 - 1;
     }
     var rounded = 0;
-    x = one(m, t, fs, store, pre, "input_mix_weight_down.weight", dir, "hc.down.f16", qstore.k_fp8(), 0, md, 4 * d);
+    x = one(m, t, fs, store, pre, "input_mix_weight_down.weight", dir, "hc.down", qstore.k_fp8(), 1, md, 4 * d);
     if x < 0 {
         return 0 - 1;
     }
     rounded = rounded + x;
-    x = one(m, t, fs, store, pre, "input_mix_weight_up.weight", dir, "hc.up.f16", qstore.k_fp8(), 0, 4 * d, md);
+    x = one(m, t, fs, store, pre, "input_mix_weight_up.weight", dir, "hc.up", qstore.k_fp8(), 1, 4 * d, md);
     if x < 0 {
         return 0 - 1;
     }
@@ -803,17 +886,17 @@ fn attn_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
     let c = 4 * nk * 128;
     var x = 0;
     if qstore.has_layer(m, t, store, text.cat(m, t, pre, text.lit(m, t, "linear_attn.in_proj_qkv.weight"))) {
-        x = one(m, t, fs, store, pre, "linear_attn.in_proj_qkv.weight", dir, "la.qkv.f16", qstore.k_fp8(), 0, c, d);
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_qkv.weight", dir, "la.qkv", qstore.k_fp8(), 1, c, d);
         if x < 0 {
             return 0 - 1;
         }
         rounded = rounded + x;
-        x = one(m, t, fs, store, pre, "linear_attn.in_proj_z.weight", dir, "la.z.f16", qstore.k_fp8(), 0, c / 2, d);
+        x = one(m, t, fs, store, pre, "linear_attn.in_proj_z.weight", dir, "la.z", qstore.k_fp8(), 1, c / 2, d);
         if x < 0 {
             return 0 - 1;
         }
         rounded = rounded + x;
-        x = one(m, t, fs, store, pre, "linear_attn.out_proj.weight", dir, "la.out.f16", qstore.k_fp8(), 0, d, c / 2);
+        x = one(m, t, fs, store, pre, "linear_attn.out_proj.weight", dir, "la.out", qstore.k_fp8(), 1, d, c / 2);
         if x < 0 {
             return 0 - 1;
         }
@@ -832,7 +915,7 @@ fn attn_layer[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
         }
         io.write_all(io, text.bytes(t, text.n3(m, t, "layer $, gated delta: $ key heads and $ value heads of 128; ", layer, nk, nv)));
     } else {
-        x = one(m, t, fs, store, pre, "self_attn.o_proj.weight", dir, "fa.o.f16", qstore.k_fp8(), 0, d, nq * qd);
+        x = one(m, t, fs, store, pre, "self_attn.o_proj.weight", dir, "fa.o", qstore.k_fp8(), 1, d, nq * qd);
         if x < 0 {
             return 0 - 1;
         }
@@ -956,11 +1039,11 @@ fn tables[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
 // with their 1 added (nk.f32, nq.f32, nc.f32), the convolution turned (conv.f32) and the zeros its nine carried rows start from (zero.f32). How many values were rounded, or -1.
 fn ple_files[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, layer: int, dir: int, d: int, pe: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
     let pre = text.n1(m, t, "model.language_model.layers.$.ple.", layer);
-    let a = one(m, t, fs, store, pre, "key_proj.weight", dir, "key.f16", qstore.k_fp8(), 0, 4 * d, pe);
+    let a = one(m, t, fs, store, pre, "key_proj.weight", dir, "key", qstore.k_fp8(), 1, 4 * d, pe);
     if a < 0 {
         return 0 - 1;
     }
-    let b = one(m, t, fs, store, pre, "value_proj.weight", dir, "value.f16", qstore.k_fp8(), 0, d, pe);
+    let b = one(m, t, fs, store, pre, "value_proj.weight", dir, "value", qstore.k_fp8(), 1, d, pe);
     if b < 0 {
         return 0 - 1;
     }
@@ -1021,7 +1104,7 @@ fn layers[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs
     if x < 0 {
         return 0 - 1;
     }
-    let y = one(m, t, fs, store, text.lit(m, t, ""), "lm_head.weight", dir, "head.f16", qstore.k_fp8(), 0, vocab, d);
+    let y = one(m, t, fs, store, text.lit(m, t, ""), "lm_head.weight", dir, "head", qstore.k_fp8(), 1, vocab, d);
     if y < 0 {
         return 0 - 1;
     }

@@ -781,6 +781,11 @@ tests/chx/matvec_i8_rows.chx n=1024 k=2560
 tests/chx/matvec_i8_rows.chx n=16 k=64 --run
 tests/chx/matvec_i8_rows.chx n=8 k=16 --run
 tests/chx/dq_i8.chx n=8 k=64 bn=4 --run
+# P2 (docs/qwen4.md section 16): `dequant_mx8`, OCP MXFP8 as the store holds it, an E4M3 byte a weight and an f32 scale for each 32. matvec_mx8_rows: the size of Qwen4's
+# gated-delta input product (8,192 x 2,048 there; rows the emulators run in seconds here), and two small ones run.
+tests/chx/matvec_mx8_rows.chx n=1024 k=2048
+tests/chx/matvec_mx8_rows.chx n=16 k=64 --run
+tests/chx/matvec_mx8_rows.chx n=8 k=32 --run
 # S11 (docs/kolibri.md section 26): `pick`, an index a kernel reads from a parameter. pick_block: two blocks of a table by two numbers. The expert kernels above pick their
 # experts so (ne experts resident).
 tests/chx/pick_block.chx ne=384 n=512 k=64
