@@ -81,7 +81,7 @@ kernel void expert8_down_fp4_b_4_2_64_16_4_8(
     for (uint k = 0; k < 1u; ++k) {
         const uint e = k * 256u + tid;
         if (e < 8u) {
-            v18[k] = float(float(float(p5_m[((uint)(2) + (((e)) / 8u % 1u)) * 64u + ((uint)(0 + 8 * gid) + (((e)) / 1u % 8u)) * 1u])) + float(v17[k]));
+            v18[k] = float(float(float(p5_m[((uint)(0) + (((e)) / 8u % 1u)) * 64u + ((uint)(0 + 8 * gid) + (((e)) / 1u % 8u)) * 1u])) + float(v17[k]));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

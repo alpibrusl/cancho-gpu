@@ -1,4 +1,4 @@
-// Written by scripts/gen-qwen4-kernels.sh: do not edit. The 8 experts' down products of token b of a pass of r, each weighed by the router's weight and added to row b of m, in slot
+// Written by scripts/gen-qwen4-kernels.sh: do not edit. The 8 experts' down products of token b of a pass of r, each weighed by the router's weight and added to the row m (the same for every token: Qwen4 adds the shared expert after), in slot
 // order, as one launch (docs/qwen4.md section 17, P4): mo = (((m + wt[0] (a[0] d0^T)) + wt[1] (a[1] d1^T)) + ...), NVFP4 weights. a is expert8_gu_fp4_b.chx's output; the
 // matrices are the layer's, all ne experts, and the kernel picks the token's by sel, as expert8_gu_fp4_b.chx does.
 algo expert8_down_fp4_b(r, b, n, k, ne)
@@ -7,7 +7,7 @@ algo expert8_down_fp4_b(r, b, n, k, ne)
   in  s:   i8[ne * n, k / 16]
   in  g:   f32[ne * n]
   in  wt:  f32[r * 8, 1]
-  in  m:   f32[r, n]
+  in  m:   f32[1, n]
   in  sel: f32[r * 8]
   out mo:  f32[1, n]
   tile bn
@@ -21,7 +21,7 @@ algo expert8_down_fp4_b(r, b, n, k, ne)
   pick p5 under ne from sel[b * 8 + 5]
   pick p6 under ne from sel[b * 8 + 6]
   pick p7 under ne from sel[b * 8 + 7]
-  let acc0 = load m[b, i * bn ; 1, bn]
+  let acc0 = load m[0, i * bn ; 1, bn]
   let x0 = load a[0, 0 ; 1, k]
   let q0 = load q[p0 * n + i * bn, 0 ; bn, k / 2]
   let h0 = load s[p0 * n + i * bn, 0 ; bn, k / 16]

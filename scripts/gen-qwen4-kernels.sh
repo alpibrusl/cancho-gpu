@@ -17,8 +17,8 @@ for K in 8; do
     par="n, k, ne"; xs="1, k"; xl="load x"; ss="${K}"; ws="${K}, 1"; ms="1, n"; mr=0; at() { echo "$1"; }
     whom="a token"; what="one token"; row="the row m"; seln="sel[e]"; sec="section 16, P1"
   else
-    par="r, b, n, k, ne"; xs="r, k"; xl="load x[b, 0 ; 1, k]"; ss="r * ${K}"; ws="r * ${K}, 1"; ms="r, n"; mr=b; at() { echo "b * ${K} + $1"; }
-    whom="token b of a pass of r"; what="$whom"; row="row b of m"; seln="sel[b * ${K} + e]"; sec="section 17, P4"
+    par="r, b, n, k, ne"; xs="r, k"; xl="load x[b, 0 ; 1, k]"; ss="r * ${K}"; ws="r * ${K}, 1"; ms="1, n"; mr=0; at() { echo "b * ${K} + $1"; }
+    whom="token b of a pass of r"; what="$whom"; row="the row m (the same for every token: Qwen4 adds the shared expert after)"; seln="sel[b * ${K} + e]"; sec="section 17, P4"
   fi
   {
     echo "// Written by scripts/gen-qwen4-kernels.sh: do not edit. The $K experts $whom takes, each expert's gate and up products and the activation, as one launch (docs/qwen4.md"
