@@ -34,9 +34,9 @@ near() { # every value within 1e-4 of the larger of 1 and the value: ok, or what
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_step.model}
 if out=$("$H" layers "$T" "$T/m" "$T/w" 2> "$T/err.txt") && [ "$(printf '%s\n' "$out" | tail -1)" = "$NL layers, the PLE before layer 1, a head of $V rows; 0 values of the PLE, the mixer, the head and the embedding rounded to f16" ] \
-  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 15 + 10 + 4 * 18 + 7 + 3 + 1 + 3)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.f16" | tr -d ' ')" = $((V * D * 2)) ] \
+  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 25 + 16 + 4 * 28 + 11 + 7 + 3 + 3)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.q8" | tr -d ' ')" = $((V * D)) ] && [ "$(wc -c < "$T/w/head.s" | tr -d ' ')" = $((V * D / 8)) ] \
   && [ "$(wc -c < "$T/w/emb.f16" | tr -d ' ')" = $((V * D * 2)) ] && [ "$(wc -c < "$T/w/rank.f32" | tr -d ' ')" = $((V * 4)) ] && [ "$(wc -c < "$T/w/zmk.f32" | tr -d ' ')" = $((V * 4)) ]; then
-  echo "ok   layers: the step's 141 files from the toy store, and no other"
+  echo "ok   layers: the step's 227 files from the toy store, and no other"
 else echo "FAIL layers: \`$(printf '%s\n' "${out:-}" | tail -1)\` $(head -c 300 "$T/err.txt") $(ls "$T/w" | wc -l) files"; fail=1; fi
 # shellcheck disable=SC2086
 if out=$("$H" run "$T" "$T/m" 64 "$T/x" $IDS 2> "$T/err.txt") && [ "$out" = "$NS steps: the embedding rows, the PLE's rows (before layer 1), $((QD / 8)) angles a step and a mask of 64 positions" ] \
@@ -141,7 +141,7 @@ gmutant "every expert's gate and up from slot 0's choice" expert8_gu_fp4.chx 'fr
 gmutant "an expert's up rows where its gate rows are" expert8_gu_fp4.chx 'let d2 = load q\[p2 \* 2 \* n + n + i' 'let d2 = load q[p2 * 2 * n + 0 + i'
 gmutant "an expert's down product from slot 0's choice" expert8_down_fp4.chx 'pick p5 under ne from sel\[5\]' 'pick p5 under ne from sel[0]'
 gmutant "slot 1's down product weighed by slot 0's weight" expert8_down_fp4.chx 'load wt\[1, 0' 'load wt[0, 0'
-gmutant "the head's rows where the embedding is read" model 'table emb.x $W/emb.f16' 'table emb.x $W/head.f16'
+gmutant "MXFP8's codes read as signed bytes" matvec_mx8_rows.chx 'dequant_mx8 q s g 32' 'dequant_i8 q s g 32'
 gmutant "the embedding in the first stream alone" emb_streams.chx 'store b -> y\[i, 0\]' 'store b -> y[0, 0]'
 gmutant "the PLE's value from layer 0's mixed row and not the request's rows" model 'link pe.y -> Pv.x' 'link H0m.y -> Pv.x'
 gmutant "the PLE's key from layer 0's mixed row and not the request's rows" model 'link pe.y -> Pk.x' 'link H0m.y -> Pk.x'

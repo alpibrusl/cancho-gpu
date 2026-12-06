@@ -379,7 +379,7 @@ fn op[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [] int {
     if k == kinds.op_binary() {
         return binary(m, t, g, x, o);
     }
-    if k == kinds.op_dequant_fp4() || k == kinds.op_dequant_q4() || k == kinds.op_dequant_i8() {
+    if k == kinds.op_dequant_fp4() || k == kinds.op_dequant_q4() || kinds.bytes_dq(k) {
         return dequant_fp4(m, t, g, x, o);
     }
     if k == kinds.op_scale() || k == kinds.op_unary() {
@@ -830,7 +830,7 @@ fn dequant_fp4[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [
     let q4 = m[o] == kinds.op_dequant_q4();
     let (q, sc, gs, group) = (m[o + 1], m[o + 2], m[o + 3], m[o + 4]);
     let (lq, ls, lg) = (gen.lazy(m, g, q), gen.lazy(m, g, sc), gen.lazy(m, g, gs));
-    if m[o] == kinds.op_dequant_i8() {
+    if kinds.bytes_dq(m[o]) {
         return dequant_i8(m, t, g, x, o);
     }
     if lq >= 0 && ls >= 0 && lg >= 0 {
@@ -889,7 +889,8 @@ fn dequant_fp4[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [
     return gen.owned1(m, t, g, count, text.f4(m, t, "$[k] = $ * fp8_e4m3((uint)(uchar)($) & 0xFFu) * $;", name, sh, sv, gv));
 }
 
-// `dequant_i8` (docs/kolibri.md section 25): a code a byte. Lazy, its three operands as they are loaded, with a record for a product's split reduction.
+// `dequant_i8` (docs/kolibri.md section 25) and `dequant_mx8` (docs/qwen4.md section 16): a code a byte, signed or E4M3. Lazy, its three operands as they are loaded, with a record
+// for a product's split reduction.
 fn dequant_i8[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [] int {
     let (q, sc, gs, group) = (m[o + 1], m[o + 2], m[o + 3], m[o + 4]);
     let (lq, ls, lg) = (gen.lazy(m, g, q), gen.lazy(m, g, sc), gen.lazy(m, g, gs));
@@ -904,13 +905,18 @@ fn dequant_i8[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> []
         let (qe, se, ge) = (m[lq + 1], m[ls + 1], m[lg + 1]);
         let gi = text.f4(m, t, "(@I@ / $u) * $u + (@I@ % $u) / $u", n(m, t, c), n(m, t, per_row), n(m, t, c), n(m, t, group));
         let row_of = gen.at_index(m, t, ge, text.f1(m, t, "(@I@) / $u", n(m, t, per_row)));
-        let e = text.f3(m, t, "(float((char)($)) * float($) * float($))", qe, gen.at_index(m, t, se, gi), gen.at_index(m, t, row_of, gi));
-        gen.set_dq(m, g, x, matmul.dq_i8(m, text.f1(m, t, "float($)", se), ge, c, group, qe, c, gen.view_of(m, g, ir.var_of(q))));
+        let mx = m[o] == kinds.op_dequant_mx8();
+        let e = text.f3(m, t, "($ * float($) * float($))", matmul.code_of(m, t, gen.dia(m, g), mx, qe, 1), gen.at_index(m, t, se, gi), gen.at_index(m, t, row_of, gi));
+        var rec = matmul.dq_i8(m, text.f1(m, t, "float($)", se), ge, c, group, qe, c, gen.view_of(m, g, ir.var_of(q)));
+        if mx {
+            rec = matmul.as_mx8(m, rec);
+        }
+        gen.set_dq(m, g, x, rec);
         gen.set_loc(m, g, x, gen.mk_loc(m, gen.l_lazy(), e, reg(m, kinds.f32(), mem.of2(m, r, c)), 0));
         return 0;
     }
     // codes, scales or row scales that a kernel computed: nothing needs them, so there is no form for them
-    return fail(m, t, "dequant_i8 takes codes and scales as they are loaded");
+    return fail(m, t, "dequant_i8 and dequant_mx8 take codes and scales as they are loaded");
 }
 
 fn unary[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [] int {

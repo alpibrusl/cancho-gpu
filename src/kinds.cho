@@ -179,6 +179,13 @@ pub fn e_dequant_i8() -> [] int {
     return 31;
 }
 
+// `dequant_mx8 q s g G`: OCP MXFP8 (E4M3) codes, a byte a weight, `e4m3(code) * s[group] * g[row]` with f32 scales: `dequant_i8` with another code (docs/qwen4.md section 16, P2).
+// The host writes a block's E8M0 scale as the f32 power of two it is. E4M3's codes 0x7F and 0xFF are NaN: the interpreter reads them so, a kernel as 480 and -480, and the host
+// refuses them before either (qwen4-code).
+pub fn e_dequant_mx8() -> [] int {
+    return 33;
+}
+
 pub fn e_add_window() -> [] int {
     return 4;
 }
@@ -344,6 +351,15 @@ pub fn op_dequant_q4() -> [] int {
 
 pub fn op_dequant_i8() -> [] int {
     return 17;
+}
+
+pub fn op_dequant_mx8() -> [] int {
+    return 18;
+}
+
+// `dequant_i8` or `dequant_mx8`: a code a byte, its group's scale an f32 as it is.
+pub fn bytes_dq(k: int) -> [] bool {
+    return k == op_dequant_i8() || k == op_dequant_mx8();
 }
 
 // `gather a ix`: the rows of the 2-d tile `a` that the row `ix` names, one after another: row e of the result is row `ix[e]` of `a` (docs/kolibri.md section 23). An entry of

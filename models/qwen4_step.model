@@ -6,9 +6,10 @@
 #
 # Layer i is a full-attention layer when i % FI == FI - 1 and a gated-delta layer otherwise. Its programs are A<i>... (the attention half) and M<i>... (the MLP half); the streams
 # after it are M<i>out.ho. The PLE (P...) reads the streams before layer PLE, which must be 1 or more, and gives that layer Pl.y instead.
-# The step's files (the host's, `qwen4_gpu layers`): a<i>.<name> and m<i>.<name>, the names of models/qwen4_attn.model and models/qwen4_mlp.model; ple.key.f16 (4 D by PE),
-# ple.value.f16 (D by PE), ple.nk.f32, ple.nq.f32 and ple.nc.f32 (the three norms' weights plus 1), ple.conv.f32 (4 rows of 4 D) and ple.zero.f32 (its 9 carried rows at the
-# start); mix.hc.norm.f32, mix.hc.down.f16 and mix.hc.up.f16 (the mixer before the head) and head.f16 (V by D).
+# The step's files (the host's, `qwen4_gpu layers`): a<i>.<name> and m<i>.<name>, the names of models/qwen4_attn.model and models/qwen4_mlp.model; ple.key (4 D by PE, MXFP8),
+# ple.value (D by PE, MXFP8), ple.nk.f32, ple.nq.f32 and ple.nc.f32 (the three norms' weights plus 1), ple.conv.f32 (4 rows of 4 D) and ple.zero.f32 (its 9 carried rows at the
+# start); mix.hc.norm.f32, mix.hc.down and mix.hc.up (MXFP8: the mixer before the head) and head (V by D, MXFP8);
+# a matrix NAME of MXFP8 is NAME.q8, NAME.s and NAME.g: its E4M3 codes as the store holds them, each block of 32's scale as an f32, and 1 a row (docs/qwen4.md section 16, P2).
 # The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8) and mask.f32
 # (T rows of T).
 # GEN=1 (section 13, stage Q5a) is the step that generates: a request is `1 ID E0 ... E<PE-1>`, a step on the id ID whose n-gram rows are the PE numbers, and the answer the
@@ -74,14 +75,18 @@ end
 block hyper(h, pre, ret)
     program H${h}n $CHX/hc_norm.chx r=4 n=$D eps=0.000001
     resident H${h}n.w $W/$pre.hc.norm.f32 $F32
-    program H${h}d $CHX/matvec_rows_f16.chx n=$MD k=${4 * D}
+    program H${h}d $CHX/matvec_mx8_rows.chx n=$MD k=${4 * D}
     link H${h}n.y -> H${h}d.x
-    resident H${h}d.w $W/$pre.hc.down.f16 $F16
+    resident H${h}d.wq $W/$pre.hc.down.q8 $I8
+    resident H${h}d.ws $W/$pre.hc.down.s $F32
+    resident H${h}d.wg $W/$pre.hc.down.g $F32
     program H${h}a $CHX/silu_scaled.chx n=$MD c=0.25
     link H${h}d.y -> H${h}a.x
-    program H${h}u $CHX/matvec_rows_f16.chx n=${4 * D} k=$MD
+    program H${h}u $CHX/matvec_mx8_rows.chx n=${4 * D} k=$MD
     link H${h}a.y -> H${h}u.x
-    resident H${h}u.w $W/$pre.hc.up.f16 $F16
+    resident H${h}u.wq $W/$pre.hc.up.q8 $I8
+    resident H${h}u.ws $W/$pre.hc.up.s $F32
+    resident H${h}u.wg $W/$pre.hc.up.g $F32
     program H${h}m $CHX/hc_mix4.chx n=$D bn=$BN
     link H${h}u.y -> H${h}m.u
     link H${h}n.y -> H${h}m.x
@@ -94,23 +99,27 @@ end
 
 # the PLE (section 12): from the streams before layer PLE and the step's n-gram rows to the streams that layer reads, Pl.y
 block ple()
-    program Pk $CHX/matvec_rows_f16.chx n=${4 * D} k=$PE
+    program Pk $CHX/matvec_mx8_rows.chx n=${4 * D} k=$PE
     if GEN
         link pe.y -> Pk.x
     else
         table Pk.x $X/ple.f32 $NS $F32
     end
-    resident Pk.w $W/ple.key.f16 $F16
+    resident Pk.wq $W/ple.key.q8 $I8
+    resident Pk.ws $W/ple.key.s $F32
+    resident Pk.wg $W/ple.key.g $F32
     program Pkn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
     link Pk.y -> Pkn.x
     resident Pkn.w $W/ple.nk.f32 $F32
-    program Pv $CHX/matvec_rows_f16.chx n=$D k=$PE
+    program Pv $CHX/matvec_mx8_rows.chx n=$D k=$PE
     if GEN
         link pe.y -> Pv.x
     else
         table Pv.x $X/ple.f32 $NS $F32
     end
-    resident Pv.w $W/ple.value.f16 $F16
+    resident Pv.wq $W/ple.value.q8 $I8
+    resident Pv.ws $W/ple.value.s $F32
+    resident Pv.wg $W/ple.value.g $F32
     program Pq $CHX/hc_norm.chx r=4 n=$D eps=0.000001
     link M${PLE - 1}out.ho -> Pq.x
     resident Pq.w $W/ple.nq.f32 $F32
@@ -137,12 +146,16 @@ block attn(i)
     use hyper(2 * i, "a$i", 1)
     use streams("H${2 * i}n.x", i)
     if i % FI != FI - 1
-        program A${i}qkv $CHX/matvec_rows_f16.chx n=${4 * NK * 128} k=$D
+        program A${i}qkv $CHX/matvec_mx8_rows.chx n=${4 * NK * 128} k=$D
         link H${2 * i}m.y -> A${i}qkv.x
-        resident A${i}qkv.w $W/a$i.la.qkv.f16 $F16
-        program A${i}zz $CHX/matvec_rows_f16.chx n=${2 * NK * 128} k=$D
+        resident A${i}qkv.wq $W/a$i.la.qkv.q8 $I8
+        resident A${i}qkv.ws $W/a$i.la.qkv.s $F32
+        resident A${i}qkv.wg $W/a$i.la.qkv.g $F32
+        program A${i}zz $CHX/matvec_mx8_rows.chx n=${2 * NK * 128} k=$D
         link H${2 * i}m.y -> A${i}zz.x
-        resident A${i}zz.w $W/a$i.la.z.f16 $F16
+        resident A${i}zz.wq $W/a$i.la.z.q8 $I8
+        resident A${i}zz.ws $W/a$i.la.z.s $F32
+        resident A${i}zz.wg $W/a$i.la.z.g $F32
         program A${i}pa $CHX/matvec_rows.chx n=${2 * NK} k=$D
         link H${2 * i}m.y -> A${i}pa.x
         resident A${i}pa.w $W/a$i.la.a.f32 $F32
@@ -173,9 +186,11 @@ block attn(i)
         link A${i}ds.y -> A${i}gn.x
         link A${i}zz.y -> A${i}gn.z
         resident A${i}gn.w $W/a$i.la.norm.f32 $F32
-        program A${i}op $CHX/matvec_rows_f16.chx n=$D k=${2 * NK * 128}
+        program A${i}op $CHX/matvec_mx8_rows.chx n=$D k=${2 * NK * 128}
         link A${i}gn.y -> A${i}op.x
-        resident A${i}op.w $W/a$i.la.out.f16 $F16
+        resident A${i}op.wq $W/a$i.la.out.q8 $I8
+        resident A${i}op.ws $W/a$i.la.out.s $F32
+        resident A${i}op.wg $W/a$i.la.out.g $F32
     else
         program A${i}qp $CHX/matvec_rows.chx n=${2 * NQ * QD} k=$D
         link H${2 * i}m.y -> A${i}qp.x
@@ -216,9 +231,11 @@ block attn(i)
         program A${i}ag $CHX/attn_gate_q.chx r=$NQ n=$QD
         link A${i}ap.o -> A${i}ag.o
         link A${i}qp.y -> A${i}ag.qg
-        program A${i}op $CHX/matvec_rows_f16.chx n=$D k=${NQ * QD}
+        program A${i}op $CHX/matvec_mx8_rows.chx n=$D k=${NQ * QD}
         link A${i}ag.y -> A${i}op.x
-        resident A${i}op.w $W/a$i.fa.o.f16 $F16
+        resident A${i}op.wq $W/a$i.fa.o.q8 $I8
+        resident A${i}op.ws $W/a$i.fa.o.s $F32
+        resident A${i}op.wg $W/a$i.fa.o.g $F32
     end
     program A${i}out $CHX/hc_ret4.chx n=$D bn=$BN
     use streams("A${i}out.h", i)
@@ -258,18 +275,24 @@ block mlp(i)
     link M${i}pk.wt -> M${i}ed.wt
     resident M${i}ed.m $W/m$i.zero_d.f32 $F32
     link M${i}pk.idx -> M${i}ed.sel
-    program M${i}sg $CHX/matvec_rows_f16.chx n=$EH k=$D
+    program M${i}sg $CHX/matvec_mx8_rows.chx n=$EH k=$D
     link H${2 * i + 1}m.y -> M${i}sg.x
-    resident M${i}sg.w $W/m$i.sh.gate.f16 $F16
-    program M${i}su $CHX/matvec_rows_f16.chx n=$EH k=$D
+    resident M${i}sg.wq $W/m$i.sh.gate.q8 $I8
+    resident M${i}sg.ws $W/m$i.sh.gate.s $F32
+    resident M${i}sg.wg $W/m$i.sh.gate.g $F32
+    program M${i}su $CHX/matvec_mx8_rows.chx n=$EH k=$D
     link H${2 * i + 1}m.y -> M${i}su.x
-    resident M${i}su.w $W/m$i.sh.up.f16 $F16
+    resident M${i}su.wq $W/m$i.sh.up.q8 $I8
+    resident M${i}su.ws $W/m$i.sh.up.s $F32
+    resident M${i}su.wg $W/m$i.sh.up.g $F32
     program M${i}sa $CHX/swiglu.chx n=$EH
     link M${i}sg.y -> M${i}sa.g
     link M${i}su.y -> M${i}sa.u
-    program M${i}sd $CHX/matvec_rows_f16.chx n=$D k=$EH
+    program M${i}sd $CHX/matvec_mx8_rows.chx n=$D k=$EH
     link M${i}sa.y -> M${i}sd.x
-    resident M${i}sd.w $W/m$i.sh.down.f16 $F16
+    resident M${i}sd.wq $W/m$i.sh.down.q8 $I8
+    resident M${i}sd.ws $W/m$i.sh.down.s $F32
+    resident M${i}sd.wg $W/m$i.sh.down.g $F32
     program M${i}sv $CHX/matvec_few_f16.chx n=1 k=$D
     link H${2 * i + 1}m.y -> M${i}sv.x
     resident M${i}sv.w $W/m$i.sh.gate1.f16 $F16
@@ -304,9 +327,11 @@ end
 # the head: the mixer's hyper-connection (no return), then the logits
 use hyper(2 * NL, "mix", 0)
 link M${NL - 1}out.ho -> H${2 * NL}n.x
-program head $CHX/matvec_rows_f16.chx n=$V k=$D
+program head $CHX/matvec_mx8_rows.chx n=$V k=$D
 link H${2 * NL}m.y -> head.x
-resident head.w $W/head.f16 $F16
+resident head.wq $W/head.q8 $I8
+resident head.ws $W/head.s $F32
+resident head.wg $W/head.g $F32
 if GEN
     # the arg max, the first of equal maxima (docs/audio.md section 10), as an id from 0: AG chunks of 64 a threadgroup
     program smx $CHX/samp_max.chx r=1 nq=${V / 64} G=$AG

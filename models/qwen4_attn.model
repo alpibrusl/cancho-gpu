@@ -5,12 +5,13 @@
 #
 #     cancho-gpu-metal-session models/qwen4_attn.model CHX=<tests/chx> W=<the layer's files> X=<a run's tables> KIND=<0|1> NS=<steps in the tables> T=<cached positions>
 #
-# The layer's files (the host's, `qwen4_gpu attn`): hc.norm.f32 (the norm's weights plus 1), hc.down.f16 (MD by 4 D), hc.up.f16 (4 D by MD), hc.inject.f16 (4 by 4 D); for KIND=0
-# la.qkv.f16 (4 NK 128 by D), la.z.f16 (2 NK 128 by D), la.a.f32 and la.b.f32 (2 NK by D), la.conv.f32 (4 rows of 4 NK 128: tap j of every channel), la.aexp.f32 (exp(A_log)),
-# la.dtb.f32, la.norm.f32 (128, as the file has it), la.out.f16 (D by 2 NK 128), zero_cs.f32 and zero_s.f32 (the carried states at the start); for KIND=1 fa.q.f32 (2 NQ QD by
-# D: a head's query, then its gate), fa.k.f32 and fa.v.f32 (NKV QD by D), fa.qn.f32 and fa.kn.f32 (QD, plus 1), fa.o.f16 (D by NQ QD).
+# The layer's files (the host's, `qwen4_gpu attn`): hc.norm.f32 (the norm's weights plus 1), hc.down (MD by 4 D) and hc.up (4 D by MD), MXFP8, hc.inject.f16 (4 by 4 D); for KIND=0
+# la.qkv (4 NK 128 by D) and la.z (2 NK 128 by D), MXFP8, la.a.f32 and la.b.f32 (2 NK by D), la.conv.f32 (4 rows of 4 NK 128: tap j of every channel), la.aexp.f32 (exp(A_log)),
+# la.dtb.f32, la.norm.f32 (128, as the file has it), la.out (D by 2 NK 128, MXFP8), zero_cs.f32 and zero_s.f32 (the carried states at the start); for KIND=1 fa.q.f32 (2 NQ QD by
+# D: a head's query, then its gate), fa.k.f32 and fa.v.f32 (NKV QD by D), fa.qn.f32 and fa.kn.f32 (QD, plus 1), fa.o (D by NQ QD, MXFP8).
+# a matrix NAME of MXFP8 is NAME.q8, NAME.s and NAME.g: its E4M3 codes as the store holds them, each block of 32's scale as an f32, and 1 a row (docs/qwen4.md section 16, P2).
 # The run's (`qwen4_gpu tables`): x.f32 (NS rows of 4 D), and for KIND=1 cos.f32 and sin.f32 (NS rows of QD / 8: a quarter of a head is turned) and mask.f32 (T rows of T: row r is 0 on positions 0 .. r, -1e9 after).
-# F32= F16= (empty) reads every file as text, and D, MD, NK, NQ, NKV, QD, SC (QD^-1/2) make a small layer: tests/qwen4_attn.sh, in the gate.
+# F32= F16= I8= (empty) reads every file as text, and D, MD, NK, NQ, NKV, QD, SC (QD^-1/2) make a small layer: tests/qwen4_attn.sh, in the gate.
 text CHX = tests/chx
 text W = .
 text X = .
@@ -28,19 +29,24 @@ const TS = 64
 const BN = 256
 text F32 = f32
 text F16 = f16
+text I8 = i8
 
 # the hyper-connection in: hm.y is the row the block reads, hv.y the four return logits
 program hn $CHX/hc_norm.chx r=4 n=$D eps=0.000001
 table hn.x $X/x.f32 $NS $F32
 resident hn.w $W/hc.norm.f32 $F32
-program hd $CHX/matvec_rows_f16.chx n=$MD k=${4 * D}
+program hd $CHX/matvec_mx8_rows.chx n=$MD k=${4 * D}
 link hn.y -> hd.x
-resident hd.w $W/hc.down.f16 $F16
+resident hd.wq $W/hc.down.q8 $I8
+resident hd.ws $W/hc.down.s $F32
+resident hd.wg $W/hc.down.g $F32
 program ha $CHX/silu_scaled.chx n=$MD c=0.25
 link hd.y -> ha.x
-program hu $CHX/matvec_rows_f16.chx n=${4 * D} k=$MD
+program hu $CHX/matvec_mx8_rows.chx n=${4 * D} k=$MD
 link ha.y -> hu.x
-resident hu.w $W/hc.up.f16 $F16
+resident hu.wq $W/hc.up.q8 $I8
+resident hu.ws $W/hc.up.s $F32
+resident hu.wg $W/hc.up.g $F32
 program hm $CHX/hc_mix4.chx n=$D bn=$BN
 link hu.y -> hm.u
 link hn.y -> hm.x
@@ -50,12 +56,16 @@ resident hv.w $W/hc.inject.f16 $F16
 
 if KIND == 0
     # the four projections, the convolution over the last four inputs, and the heads' queries, keys and values
-    program qkv $CHX/matvec_rows_f16.chx n=${4 * NK * 128} k=$D
+    program qkv $CHX/matvec_mx8_rows.chx n=${4 * NK * 128} k=$D
     link hm.y -> qkv.x
-    resident qkv.w $W/la.qkv.f16 $F16
-    program zz $CHX/matvec_rows_f16.chx n=${2 * NK * 128} k=$D
+    resident qkv.wq $W/la.qkv.q8 $I8
+    resident qkv.ws $W/la.qkv.s $F32
+    resident qkv.wg $W/la.qkv.g $F32
+    program zz $CHX/matvec_mx8_rows.chx n=${2 * NK * 128} k=$D
     link hm.y -> zz.x
-    resident zz.w $W/la.z.f16 $F16
+    resident zz.wq $W/la.z.q8 $I8
+    resident zz.ws $W/la.z.s $F32
+    resident zz.wg $W/la.z.g $F32
     program pa $CHX/matvec_rows.chx n=${2 * NK} k=$D
     link hm.y -> pa.x
     resident pa.w $W/la.a.f32 $F32
@@ -87,9 +97,11 @@ if KIND == 0
     link ds.y -> gn.x
     link zz.y -> gn.z
     resident gn.w $W/la.norm.f32 $F32
-    program op $CHX/matvec_rows_f16.chx n=$D k=${2 * NK * 128}
+    program op $CHX/matvec_mx8_rows.chx n=$D k=${2 * NK * 128}
     link gn.y -> op.x
-    resident op.w $W/la.out.f16 $F16
+    resident op.wq $W/la.out.q8 $I8
+    resident op.ws $W/la.out.s $F32
+    resident op.wg $W/la.out.g $F32
 else
     # the queries (a head's query and its gate), normed and turned by the position
     program qp $CHX/matvec_rows.chx n=${2 * NQ * QD} k=$D
@@ -133,9 +145,11 @@ else
     program ag $CHX/attn_gate_q.chx r=$NQ n=$QD
     link ap.o -> ag.o
     link qp.y -> ag.qg
-    program op $CHX/matvec_rows_f16.chx n=$D k=${NQ * QD}
+    program op $CHX/matvec_mx8_rows.chx n=$D k=${NQ * QD}
     link ag.y -> op.x
-    resident op.w $W/fa.o.f16 $F16
+    resident op.wq $W/fa.o.q8 $I8
+    resident op.ws $W/fa.o.s $F32
+    resident op.wg $W/fa.o.g $F32
 end
 
 # the return to the streams
