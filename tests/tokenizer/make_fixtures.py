@@ -235,7 +235,7 @@ def reject():
     out["tok-pre-tokenizer.json"] = bad(d)
     d = json.loads(good); d["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = "\\p{L}+"
     out["tok-pre-tokenizer-regex.json"] = bad(d)
-    out["tok-gguf-model.gguf"] = gguf_tokenizer(model="llama")
+    out["tok-gguf-model.gguf"] = gguf_tokenizer(model="bert")  # neither gpt2 nor llama (src/spm.cho reads llama)
     out["tok-gguf-pre.gguf"] = gguf_tokenizer(pre="llama-bpe")
     out["tok-gguf-pre-missing.gguf"] = gguf_tokenizer(pre=None)
     out["tok-gguf-missing.gguf"] = gguf_tokenizer(drop_merges=True)
