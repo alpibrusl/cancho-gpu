@@ -356,8 +356,8 @@ fn atom[&m, &t](m: &!m [int], t: &!t [byte], p: int) -> [] int {
         if g < 0 {
             return 0 - 1;
         }
-        let gat = here(m, t, p);
-        let group = want_count(m, t, p, gat, "a group size is a number");
+        // The group size: a number or one of the algo's constants, which the elaboration folds to a count (docs/chx.md).
+        let group = atom(m, t, p);
         if group < 0 {
             return 0 - 1;
         }

@@ -1,0 +1,86 @@
+edition 5;
+module lchat;
+
+// `lchat` -- ChatML, the prompt of a conversation for a Llama GGUF whose template is ChatML (docs/eurollm.md section 7, E7), with the messages of kolibri/kchat.cho (a record of role, content,
+// reasoning; the roles are kchat's numbers). The EuroLLM files carry two forms of it, read from their `tokenizer.chat_template`:
+//
+//     form 1 (`chatml`, the 9B's and the 22B's):  <|im_start|>ROLE\nTEXT<|im_end|>\n  for each message, TEXT without the blanks around it (Jinja's `trim`)
+//     form 2 (`chatml-sys`, the 1.7B's):          <|im_start|>system\nSYSTEM<|im_end|>\n  always (SYSTEM the first message's when it is a system message, else empty), then each other
+//                                                 message as form 1's, its TEXT as it is
+//
+// and after them the assistant's opening `<|im_start|>assistant\n`, which form 1 writes for `add_generation_prompt` and form 2's server adds. A tool's answer is a message of the role `tool`.
+// **[read, not measured]** the 1.7B's template strips the newline after each `<|im_end|>` of a message (its `{%- endif -%}`); this writes the newline, as ChatML does and as the 9B's
+// template does: one token of a difference, to be held to what Ollama renders when the server is compared with it.
+
+import mem;
+import text;
+import kchat;
+
+fn put[&m, &t](m: &!m [int], t: &!t [byte], s: &static [byte]) -> [] int {
+    return text.put_str(m, t, text.lit(m, t, s));
+}
+
+fn is_blank(c: int) -> [] bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+// `h` without the blanks at its ends.
+fn trim[&t](t: &!t [byte], h: int) -> [] int {
+    var a = 0;
+    var b = text.size(h);
+    while a < b && is_blank(text.at(t, h, a)) {
+        a = a + 1;
+    }
+    while b > a && is_blank(text.at(t, h, b - 1)) {
+        b = b - 1;
+    }
+    return text.handle(text.start(h) + a, b - a);
+}
+
+fn role_name[&m, &t](m: &!m [int], t: &!t [byte], role: int) -> [] int {
+    if role == kchat.system() {
+        return put(m, t, "system");
+    }
+    if role == kchat.assistant() {
+        return put(m, t, "assistant");
+    }
+    if role == kchat.tool() {
+        return put(m, t, "tool");
+    }
+    return put(m, t, "user");
+}
+
+// The prompt of the messages `msgs` (a list of kchat's records) in form `form` (1 or 2), with the assistant's opening after them: a text in the pool.
+pub fn render[&m, &t](m: &!m [int], t: &!t [byte], msgs: int, form: int) -> [] int {
+    let from = text.begin(m);
+    let n = mem.size(m, msgs);
+    var k = 0;
+    if form == 2 {
+        put(m, t, "<|im_start|>system\n");
+        if n > 0 && m[mem.get(m, msgs, 0)] == kchat.system() {
+            text.put_str(m, t, m[mem.get(m, msgs, 0) + 1]);
+            k = 1;
+        }
+        put(m, t, "<|im_end|>\n");
+    }
+    while k < n {
+        let msg = mem.get(m, msgs, k);
+        if form == 2 && m[msg] == kchat.system() {
+            // form 2 writes the first message's system text once, and no other
+            k = k + 1;
+        } else {
+            put(m, t, "<|im_start|>");
+            role_name(m, t, m[msg]);
+            put(m, t, "\n");
+            if form == 1 {
+                text.put_str(m, t, trim(t, m[msg + 1]));
+            } else {
+                text.put_str(m, t, m[msg + 1]);
+            }
+            put(m, t, "<|im_end|>\n");
+            k = k + 1;
+        }
+    }
+    put(m, t, "<|im_start|>assistant\n");
+    return text.finish(m, from);
+}

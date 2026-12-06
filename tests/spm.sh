@@ -102,6 +102,12 @@ printf 'dec "abc"\ndec "\\xc3\\xa9"\ndec "a<|im_end|> b"\n' > "$T/want-dec.txt"
 if ! "$BIN" detokenize "$T/toy.gguf" "$T/ids.txt" > "$T/out" 2> "$T/err" || ! cmp -s "$T/out" "$T/want-dec.txt"; then
   echo "spm: detokenize differs:"; cat "$T/out" "$T/err" | head -6; fail=1
 fi
+# --more: the same ids as an answer that continues a prompt keep their first space (the server's answers, kolibri/kserve.cho).
+printf '263 265 263 276\n1 272 276\n' > "$T/ids.txt"
+printf 'dec " b c"\ndec " abc"\n' > "$T/want-dec.txt"
+if ! "$BIN" detokenize "$T/toy.gguf" "$T/ids.txt" --more > "$T/out" 2> "$T/err" || ! cmp -s "$T/out" "$T/want-dec.txt"; then
+  echo "spm: detokenize --more differs:"; cat "$T/out" "$T/err" | head -6; fail=1
+fi
 printf '1 281\n' > "$T/ids.txt"
 status=0; "$BIN" detokenize "$T/toy.gguf" "$T/ids.txt" > /dev/null 2> "$T/err" || status=$?
 { [ "$status" -eq 1 ] && grep -q '^error\[tok-id\]' "$T/err"; } || { echo "spm: an id outside the vocabulary: expected error[tok-id]"; fail=1; }
@@ -122,5 +128,5 @@ done
 for r in $(grep -ho '"tok-[a-z-]*"' "$ROOT/src/spm.cho" | tr -d '"' | sort -u); do
   grep -q ":$r[ ;]" "$0" || { echo "spm: the rule $r has no variant of the toy"; fail=1; }
 done
-echo "spm: $n records of the toy as written by hand, detokenize, $refused variants refused"
+echo "spm: $n records of the toy as written by hand, detokenize and --more, $refused variants refused"
 exit $fail

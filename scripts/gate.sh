@@ -51,6 +51,7 @@ CANCHO="$CANCHO" tests/qwen3_tts_step.sh
 CANCHO="$CANCHO" tests/qwen3_tts_front.sh
 tests/tokenizer.sh
 tests/spm.sh
+tests/llama_rope.sh
 python3 tests/tokenizer_hf.py "${CANCHO_GPU:-build/cancho-gpu}"
 python3 tests/detokenize_hf.py "${CANCHO_GPU:-build/cancho-gpu}"
 python3 tests/chat_w1.py "${CANCHO_GPU:-build/cancho-gpu}"
@@ -98,6 +99,7 @@ CANCHO="$CANCHO" tests/qwen4_step.sh build/cancho-gpu-session
 CANCHO="$CANCHO" tests/qwen4_serve.sh
 CANCHO="$CANCHO" tests/qwen4_draw.sh
 tests/kstep.sh build/cancho-gpu-session
+tests/llama_step.sh build/cancho-gpu-session
 sh tests/model.sh build/cancho-gpu-session
 python3 tests/samp_dev.py build/cancho-gpu-session
 python3 tests/carry_dev.py build/cancho-gpu-session

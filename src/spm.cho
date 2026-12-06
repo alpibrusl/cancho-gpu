@@ -566,6 +566,16 @@ fn hex_value(c: int) -> [] int {
 // whole is dropped when the file puts a `▁` before a stretch, so the text of `encode` comes back. Then decoded lossily
 // as UTF-8, once over all of it (a character can be split across byte tokens). `(start, length)` in the pool.
 pub fn decode[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int) -> [] (int, int) {
+    return decode_from(m, t, tk, ids, true);
+}
+
+// The same for ids that continue a prompt (a model's answer): no space is dropped, since the `▁` the file puts first
+// was the prompt's, and a token of the answer that starts with one means a space (llama.cpp's and Ollama's pieces).
+pub fn decode_more[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int) -> [] (int, int) {
+    return decode_from(m, t, tk, ids, false);
+}
+
+fn decode_from[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int, whole: bool) -> [] (int, int) {
     let raw = m[mem.text_slot()];
     var i = 0;
     if mem.size(m, ids) > 0 && m[tk + f_add_bos()] == 1 && mem.get(m, ids, 0) == m[tk + f_bos()] {
@@ -602,7 +612,7 @@ pub fn decode[&m, &t](m: &!m [int], t: &!t [byte], tk: int, ids: int) -> [] (int
     }
     var raw_from = raw;
     let raw_end = m[mem.text_slot()];
-    if m[tk + f_space()] == 1 && raw_from < raw_end && t[raw_from] == byte_of(' ') {
+    if whole && m[tk + f_space()] == 1 && raw_from < raw_end && t[raw_from] == byte_of(' ') {
         raw_from = raw_from + 1;
     }
     let start = raw_end;

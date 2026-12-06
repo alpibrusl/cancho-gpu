@@ -1,0 +1,43 @@
+// What follows the fused q/k/v product of a Llama layer (docs/eurollm.md section 5): dec_post_g.chx with no norm of the heads and the head's size a parameter. The product's
+// output y, r rows of (nq + 2 nkv) heads of hd, is read as the query heads, the key heads, the value heads; each q and k head is rotated (rotate_half: the halves of a head are
+// (x1, x2), out = (x1 c - x2 s, x2 c + x1 s)) with the cos and sin of the row's own position (cs, sn: [r, hd / 2]); the values are copied. A GGUF of the `llama` architecture
+// stores q's and k's rows for llama.cpp's rotary of adjacent pairs; the host puts them back in the halves' order before the product (section 5), and this kernel stays the
+// rotate_half the other models use. EuroLLM 1.7B: nq 16, nkv 8, hd 128.
+algo dec_post_h(r, nq, nkv, hd)
+  in  y:  f32[r * (nq + 2 * nkv), hd]
+  in  cs: f32[r, hd / 2]
+  in  sn: f32[r, hd / 2]
+  out q:  f32[r * nq, hd]
+  out kn: f32[r * nkv, hd]
+  out vn: f32[r * nkv, hd]
+{
+  grid i over r
+  let c  = load cs[i, 0 ; 1, hd / 2]
+  let s  = load sn[i, 0 ; 1, hd / 2]
+  let q1 = load y[i * (nq + 2 * nkv), 0 ; nq, hd / 2]
+  let q2 = load y[i * (nq + 2 * nkv), hd / 2 ; nq, hd / 2]
+  let t1 = &q1 * &c
+  let t2 = &q2 * &s
+  let lo = t1 - t2
+  let t3 = q2 * &c
+  let t4 = q1 * &s
+  let hi = t3 + t4
+  store lo -> q[i * nq, 0]
+  store hi -> q[i * nq, hd / 2]
+  let k1 = load y[i * (nq + 2 * nkv) + nq, 0 ; nkv, hd / 2]
+  let k2 = load y[i * (nq + 2 * nkv) + nq, hd / 2 ; nkv, hd / 2]
+  let u1 = &k1 * &c
+  let u2 = &k2 * &s
+  let klo = u1 - u2
+  let u3 = k2 * c
+  let u4 = k1 * s
+  let khi = u3 + u4
+  store klo -> kn[i * nkv, 0]
+  store khi -> kn[i * nkv, hd / 2]
+  let v0 = load y[i * (nq + 2 * nkv) + nq + nkv, 0 ; nkv, hd]
+  store v0 -> vn[i * nkv, 0]
+}
+
+schedule dec_post_h for apple-m-series { threads 128 }
+schedule dec_post_h for nvidia-ada     { threads 128 }
+schedule dec_post_h for amd-cdna3      { threads 128 }

@@ -3,7 +3,8 @@
 # under a half either way and its bytes 48 to 55, so an index it makes is always 0 and a byte never negative). Each run is held to the interpreter by the device program
 # itself; here the difference must be nothing, or for a product no more than 1e-5 of the peak, and where awk can say the answer it does.
 #  1. pick_block.chx (docs/kolibri.md section 26): blocks picked by numbers that are in range, past it on either side, and between two whole numbers;
-#  2. matvec_i8_rows.chx (section 25): codes over the whole range of a signed byte, a scale a group, a scale a row;
+#  2. matvec_i8_rows.chx (section 25): codes over the whole range of a signed byte, a scale a group, a scale a row; and (docs/eurollm.md section 4) ggml's Q8_0, groups of 32,
+#     through it and through matmul_i8_pass.chx's 4 rows, each against awk's sums;
 #  3. expert2_gu.chx, expert2_down.chx, expert2_down41.chx: a token's experts picked out of tables whose every expert is other numbers.
 # CUDA's emulator, then HIP's. Needs scripts/build-emu.sh and scripts/build-device.sh.
 set -u
@@ -40,11 +41,26 @@ for be in cuda hip; do
   awk 'BEGIN { for (r = 0; r < 8; r++) for (g = 0; g < 2; g++) printf "%s ", (1 + (r * 3 + g * 5) % 7) / 64; print "" }' > "$T/ws.txt"
   awk 'BEGIN { for (r = 0; r < 8; r++) printf "%s ", 1 + r / 4; print "" }' > "$T/wg.txt"
   awk 'BEGIN { for (c = 0; c < 32; c++) printf "%s ", ((c * 11 + 3) % 17 - 8) / 8; print "" }' > "$T/x.txt"
-  dev $be tests/chx/matvec_i8_rows.chx n=8 k=32 --in x "$T/x.txt" --in wq "$T/wq.txt" --in ws "$T/ws.txt" --in wg "$T/wg.txt" --out y
+  dev $be tests/chx/matvec_i8_rows.chx n=8 k=32 gs=16 --in x "$T/x.txt" --in wq "$T/wq.txt" --in ws "$T/ws.txt" --in wg "$T/wg.txt" --out y
   agrees "$be: matvec_i8_rows with codes from -128 to 127 is the interpreter's" 0.00001
   want=$(awk 'BEGIN { for (r = 0; r < 8; r++) { z = 0; for (c = 0; c < 32; c++) z += (((c * 11 + 3) % 17 - 8) / 8) * ((r * 37 + c * 61 + 5) % 256 - 128) * ((1 + (r * 3 + int(c / 16) * 5) % 7) / 64) * (1 + r / 4); printf "%.3f ", z } }')
   got=$(tail -1 "$T/out.txt" | awk '{ for (i = 1; i <= NF; i++) printf "%.3f ", $i }')
   if [ "$got" = "$want" ] && grep -q -- "-" "$T/wq.txt"; then echo "ok   $be: and awk's sums of code times scale times row scale"; else echo "FAIL $be: matvec_i8_rows: \`$got\`, wanted \`$want\`"; fail=1; fi
+  # --- 2b. ggml's Q8_0 (docs/eurollm.md section 4): groups of 32, row scales ones; one row, and a pass of 4 rows 2 a threadgroup
+  awk 'BEGIN { for (r = 0; r < 8; r++) for (c = 0; c < 64; c++) printf "%d ", (r * 41 + c * 67 + 9) % 256 - 128; print "" }' > "$T/q8.txt"
+  awk 'BEGIN { for (r = 0; r < 8; r++) for (g = 0; g < 2; g++) printf "%s ", (1 + (r * 5 + g * 3) % 11) / 128; print "" }' > "$T/s8.txt"
+  awk 'BEGIN { for (r = 0; r < 8; r++) printf "1 "; print "" }' > "$T/one8.txt"
+  awk 'BEGIN { for (j = 0; j < 4; j++) for (c = 0; c < 64; c++) printf "%s ", ((j * 7 + c * 13 + 1) % 19 - 9) / 8; print "" }' > "$T/x4.txt"
+  q8() { awk -v m="$1" 'BEGIN { for (j = 0; j < m; j++) for (r = 0; r < 8; r++) { z = 0; for (c = 0; c < 64; c++) z += (((j * 7 + c * 13 + 1) % 19 - 9) / 8) * ((r * 41 + c * 67 + 9) % 256 - 128) * ((1 + (r * 5 + int(c / 32) * 3) % 11) / 128); printf "%.3f ", z } }'; }
+  awk '{ for (i = 1; i <= 64; i++) printf "%s ", $i; print "" }' "$T/x4.txt" > "$T/x1.txt"
+  dev $be tests/chx/matvec_i8_rows.chx n=8 k=64 gs=32 --in x "$T/x1.txt" --in wq "$T/q8.txt" --in ws "$T/s8.txt" --in wg "$T/one8.txt" --out y
+  agrees "$be: matvec_i8_rows with groups of 32 is the interpreter's" 0.00001
+  got=$(tail -1 "$T/out.txt" | awk '{ for (i = 1; i <= NF; i++) printf "%.3f ", $i }')
+  if [ "$got" = "$(q8 1)" ]; then echo "ok   $be: and awk's sums of Q8_0's code times its group's scale"; else echo "FAIL $be: matvec_i8_rows gs=32: \`$got\`, wanted \`$(q8 1)\`"; fail=1; fi
+  dev $be tests/chx/matmul_i8_pass.chx m=4 n=8 k=64 bm=2 gs=32 --in x "$T/x4.txt" --in wq "$T/q8.txt" --in ws "$T/s8.txt" --in wg "$T/one8.txt" --out y
+  agrees "$be: matmul_i8_pass, 4 rows 2 a threadgroup, groups of 32, is the interpreter's" 0.00001
+  got=$(tail -1 "$T/out.txt" | awk '{ for (i = 1; i <= NF; i++) printf "%.3f ", $i }')
+  if [ "$got" = "$(q8 4)" ]; then echo "ok   $be: and awk's sums for each of the 4 rows"; else echo "FAIL $be: matmul_i8_pass: \`$(printf '%s' "$got" | cut -c1-120)\`, wanted \`$(q8 4 | cut -c1-120)\`"; fail=1; fi
   # --- 3. a token's two experts out of tables of eight, every expert other bytes: the token is row 1 of 4, its experts sel[2] and sel[3]
   awk 'BEGIN { for (r = 0; r < 256; r++) for (c = 0; c < 32; c++) printf "%d ", (int(r / 32) * 53 + r * 7 + c * 29) % 256 - 128; print "" }' > "$T/gq.txt"
   awk 'BEGIN { for (r = 0; r < 256; r++) for (c = 0; c < 32; c++) printf "%d ", (int(r / 32) * 91 + r * 3 + c * 13 + 7) % 256 - 128; print "" }' > "$T/uq.txt"
