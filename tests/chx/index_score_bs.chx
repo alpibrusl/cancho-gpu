@@ -1,0 +1,20 @@
+// index_score_b.chx with the scale a parameter (docs/qwen4.md section 18.2): row b's first g query heads against key head 0 of the entries sp * ts .. (sp + 1) * ts, times scale.
+algo index_score_bs(r, nq, g, nkv, t, ts, d, scale)
+  in  q: f32[r * nq, d]
+  in  k: f32[t, nkv * d]
+  out s: f32[r, t]
+{
+  grid sp over t / ts, b over r
+  let qt = load q[b * nq, 0 ; g, d]
+  let kt = load k[sp * ts, 0 ; ts, d]
+  let pr = matmul_nt qt kt
+  let rl = relu pr
+  let z  = zeros f32[1, g]
+  let on = z + 1.0
+  let cs = matmul on rl
+  store cs * scale -> s[b, sp * ts]
+}
+
+schedule index_score_bs for apple-m-series { threads 512 }
+schedule index_score_bs for nvidia-ada     { threads 128 }
+schedule index_score_bs for amd-cdna3      { threads 128 }

@@ -10,11 +10,12 @@
 # ple.value (D by PE, MXFP8), ple.nk.f32, ple.nq.f32 and ple.nc.f32 (the three norms' weights plus 1), ple.conv.f32 (4 rows of 4 D) and ple.zero.f32 (its 9 carried rows at the
 # start); mix.hc.norm.f32, mix.hc.down and mix.hc.up (MXFP8: the mixer before the head) and head (V by D, MXFP8);
 # a matrix NAME of MXFP8 is NAME.q8, NAME.s and NAME.g: its E4M3 codes as the store holds them, each block of 32's scale as an f32, and 1 a row (docs/qwen4.md section 16, P2).
-# The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8) and mask.f32
-# (T rows of T).
+# The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8), gcos.f32 and
+# gsin.f32 (T / 4 rows of QD / 8: the angles of positions 0, 4, 8 ..). A full-attention layer's indexer reads a<i>.fa.ixq.f32, .fa.ixk.f32, .fa.iqn.f32 and .fa.ikn.f32
+# (`qwen4_gpu layers`, or `qwen4_gpu indexer` into a directory written before them).
 # GEN=1 (section 13, stage Q5a) is the step that generates: a request is `1 ID E0 ... E<PE-1>`, a step on the id ID whose n-gram rows are the PE numbers, and the answer the
 # id of the largest logit, the first of equal ones (with CAND=1 the sampler's candidates after it, section 15: KC chunk bases and KC * 64 logits; with ANS=1 the V logits last). It reads emb.f16 (V rows of D: the embedding matrix), rank.f32 (V - j at column j) and zmk.f32 (V zeros) of W too, and of X
-# only the angles and the mask.
+# only the angles (the mask is no longer read: section 18).
 # ANS=1 answers the streams after the last layer and the V logits; ANS=0 the last layer's K experts (the head still runs: for timing). SAVE=1 writes the streams after every
 # layer as $X/out<i>.f32, after the PLE as $X/ple_out.f32, and the logits as $X/logits.f32, at a checkpoint. F32= F16= I8= (empty) reads every file as text, and the sizes make
 # a small model: tests/qwen4_step.sh, in the gate.
@@ -31,6 +32,7 @@ const NQ = 16
 const NKV = 2
 const QD = 256
 text SC = 0.0625
+text ISC = 0.08838834764831845
 const NL = 40
 const FI = 4
 const PLE = 1
@@ -48,6 +50,14 @@ const AG = 2
 const CAND = 0
 const PASS = 0
 const PB = 16
+# the indexer of a full-attention layer (docs/qwen4.md section 18): IXH query heads and a key head of IXD, scored at scale ISC; the ITOP groups of 4 positions with the largest
+# scores, and the tail; IK positions gathered for the attention (every one that can be chosen, a multiple of TS), IGB a threadgroup; the scores ITS a threadgroup
+const IXH = 4
+const IXD = 128
+const ITOP = 512
+const ITS = 64
+const IGB = 8
+const IK = (4 * ITOP + 3 + TS - 1) / TS * TS
 const PBM = 4
 const KC = 64
 const CB = 8
@@ -220,17 +230,47 @@ block attn(i)
         link H${2 * i}m.y -> A${i}vp.x
         resident A${i}vp.w $W/a$i.fa.v.f32 $F32
         store A${i}vp.y V$i $T
-        program A${i}as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$QD scale=$SC
+        # the indexer (section 18.2): its queries normed and rotated; its raw key into a roll; every group's key from the roll, normed and rotated at the group's first position;
+        # the groups' scores, by which the session chooses the positions the attention reads, gathered
+        program A${i}iq $CHX/matvec_rows.chx n=${IXH * IXD} k=$D
+        link H${2 * i}m.y -> A${i}iq.x
+        resident A${i}iq.w $W/a$i.fa.ixq.f32 $F32
+        program A${i}in $CHX/rmsnorm_rows.chx r=$IXH n=$IXD eps=0.000001
+        link A${i}iq.y -> A${i}in.x
+        resident A${i}in.w $W/a$i.fa.iqn.f32 $F32
+        program A${i}ir $CHX/rope.chx r=$IXH h=${QD / 8} p=${IXD - QD / 4}
+        link A${i}in.y -> A${i}ir.x
+        table A${i}ir.cs $X/cos.f32 $NS $F32
+        table A${i}ir.sn $X/sin.f32 $NS $F32
+        program A${i}ik $CHX/matvec_rows.chx n=$IXD k=$D
+        link H${2 * i}m.y -> A${i}ik.x
+        resident A${i}ik.w $W/a$i.fa.ixk.f32 $F32
+        store A${i}ik.y IK$i $T
+        program A${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
+        window A${i}gk.x IK$i
+        resident A${i}gk.nw $W/a$i.fa.ikn.f32 $F32
+        program A${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
+        link A${i}gk.y -> A${i}gr.x
+        resident A${i}gr.cs $X/gcos.f32 $F32
+        resident A${i}gr.sn $X/gsin.f32 $F32
+        program A${i}is $CHX/index_score_s.chx nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
+        link A${i}ir.y -> A${i}is.q
+        link A${i}gr.y -> A${i}is.k
+        program A${i}gv $CHX/gather_kv.chx t=$T n=$IK c=${NKV * QD} bn=$IGB
+        window A${i}gv.k K$i
+        window A${i}gv.v V$i
+        choose A${i}gv.ix by A${i}is.s $ITOP 0 0 index group 4
+        program A${i}as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$IK ts=$TS d=$QD scale=$SC
         link A${i}rq.y -> A${i}as.q
-        window A${i}as.k K$i
-        table A${i}as.mask $X/mask.f32 $T $F32 hold
-        program A${i}st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS
+        link A${i}gv.ko -> A${i}as.k
+        link A${i}gv.mk -> A${i}as.mask
+        program A${i}st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS
         link A${i}as.sc -> A${i}st.sc
-        program A${i}ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$QD
+        program A${i}ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS dw=16 d=$QD
         link A${i}as.sc -> A${i}ap.sc
         link A${i}st.m -> A${i}ap.m
         link A${i}st.z -> A${i}ap.z
-        window A${i}ap.v V$i
+        link A${i}gv.vo -> A${i}ap.v
         program A${i}ag $CHX/attn_gate_q.chx r=$NQ n=$QD
         link A${i}ap.o -> A${i}ag.o
         link A${i}qp.y -> A${i}ag.qg
@@ -471,17 +511,46 @@ block pattn(i)
         link QH${2 * i}m.y -> QA${i}vp.x
         resident QA${i}vp.w $W/a$i.fa.v.f32 $F32
         store QA${i}vp.y V$i $T
-        program QA${i}as $CHX/attention_scores_pbs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$QD scale=$SC
+        # the step's indexer for PB tokens: their raw keys stored first, so that the group keys are of the roll after them; a row chooses among the groups complete to it
+        program QA${i}iq $CHX/matmul_rows_pass.chx m=$PB n=${IXH * IXD} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}iq.x
+        resident QA${i}iq.w $W/a$i.fa.ixq.f32 $F32
+        program QA${i}in $CHX/rmsnorm_rows.chx r=${PB * IXH} n=$IXD eps=0.000001
+        link QA${i}iq.y -> QA${i}in.x
+        resident QA${i}in.w $W/a$i.fa.iqn.f32 $F32
+        program QA${i}ir $CHX/rope_rows.chx m=$PB r=$IXH h=${QD / 8} p=${IXD - QD / 4}
+        link QA${i}in.y -> QA${i}ir.x
+        table QA${i}ir.cs $X/cos.f32 $NS $F32 span
+        table QA${i}ir.sn $X/sin.f32 $NS $F32 span
+        program QA${i}ik $CHX/matmul_rows_pass.chx m=$PB n=$IXD k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}ik.x
+        resident QA${i}ik.w $W/a$i.fa.ixk.f32 $F32
+        store QA${i}ik.y IK$i $T
+        program QA${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
+        window QA${i}gk.x IK$i
+        resident QA${i}gk.nw $W/a$i.fa.ikn.f32 $F32
+        program QA${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
+        link QA${i}gk.y -> QA${i}gr.x
+        resident QA${i}gr.cs $X/gcos.f32 $F32
+        resident QA${i}gr.sn $X/gsin.f32 $F32
+        program QA${i}is $CHX/index_score_bs.chx r=$PB nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
+        link QA${i}ir.y -> QA${i}is.q
+        link QA${i}gr.y -> QA${i}is.k
+        program QA${i}gv $CHX/gather_kv.chx t=$T n=${PB * IK} c=${NKV * QD} bn=$IGB
+        window QA${i}gv.k K$i
+        window QA${i}gv.v V$i
+        choose QA${i}gv.ix by QA${i}is.s $ITOP 0 0 index group 4
+        program QA${i}as $CHX/attention_scores_pgs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK ts=$TS d=$QD scale=$SC
         link QA${i}rq.y -> QA${i}as.q
-        window QA${i}as.k K$i
-        table QA${i}as.mask $X/mask.f32 $T $F32 span
-        program QA${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$T cs=$TS
+        link QA${i}gv.ko -> QA${i}as.k
+        link QA${i}gv.mk -> QA${i}as.mask
+        program QA${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$IK cs=$TS
         link QA${i}as.sc -> QA${i}st.sc
-        program QA${i}ap $CHX/attention_pvl_pb.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$QD
+        program QA${i}ap $CHX/attention_pvl_pg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS dw=16 d=$QD
         link QA${i}as.sc -> QA${i}ap.sc
         link QA${i}st.m -> QA${i}ap.m
         link QA${i}st.z -> QA${i}ap.z
-        window QA${i}ap.v V$i
+        link QA${i}gv.vo -> QA${i}ap.v
         program QA${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
         link QA${i}ap.o -> QA${i}ag.o
         link QA${i}qp.y -> QA${i}ag.qg

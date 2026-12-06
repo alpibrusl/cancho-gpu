@@ -3,11 +3,13 @@
 # DIR/want.txt (what the step must answer on IDS); `bin` turns such a file into its bytes; `config` writes a config.json; `manifest` a manifest of DIR/names.txt. $T is the
 # caller's directory.
 D=64; MD=32; NE=64; EH=32; K=8; NK=4; NQ=4; NKV=2; QD=64; NL=4; V=64; PE=64; HPN=2; PER=8; EOS=5; THETA=10000
+# the indexer (docs/qwen4.md section 18): IXH query heads and a key of IXD; a budget of ITOP groups of 4, so that a run of 8 tokens or more chooses
+IXH=2; IXD=32; ITOP=1
 bin() { awk '{ printf "\\%03o", $1; if (NR % 512 == 0) printf "\n" } END { printf "\n" }' "$1" | while IFS= read -r line; do printf "$line"; done > "$2"; }
 # every blob's bytes as numbers a line ($T/txt/<digest>), names.txt (a digest and its tensor's name a line, for the manifest), and want.txt: the 4 D values after the last
 # layer and the V logits, step after step
 toy() { # the ids, the directory (which has txt/)
-awk -v D=$D -v MD=$MD -v NE=$NE -v EH=$EH -v K=$K -v NK=$NK -v NQ=$NQ -v NKV=$NKV -v QD=$QD -v NL=$NL -v V=$V -v PE=$PE -v HPN=$HPN -v PER=$PER -v EOS=$EOS -v THETA=$THETA -v IDS="$1" -v T="$2" '
+awk -v D=$D -v MD=$MD -v NE=$NE -v EH=$EH -v K=$K -v NK=$NK -v NQ=$NQ -v NKV=$NKV -v QD=$QD -v NL=$NL -v V=$V -v PE=$PE -v HPN=$HPN -v PER=$PER -v EOS=$EOS -v THETA=$THETA -v IXH=$IXH -v IXD=$IXD -v ITOP=$ITOP -v IDS="$1" -v T="$2" '
 function byte(m, i,   b) { b = (37 * i + 101 * int(i / 61) + 11 + 53 * m) % 256; return b % 128 == 127 ? b - 1 : b }
 function e2m1(c,   k, v) { k = c % 8; v = k == 0 ? 0 : k == 1 ? 0.5 : k == 2 ? 1 : k == 3 ? 1.5 : k == 4 ? 2 : k == 5 ? 3 : k == 6 ? 4 : 6; return c >= 8 ? -v : v }
 function e4m3(b,   e, f, v) { e = int(b / 8) % 16; f = b % 8; v = e == 0 ? f / 8 * 2^-6 : (1 + f / 8) * 2^(e - 7); return b >= 128 ? -v : v }
@@ -76,7 +78,7 @@ function linear(l, m, t,   ch, c, v, j, i, hv, r, ss, qs, ks, bt, g, pa, pb, kv,
 # the first QD / 4 of a head turned by position t
 function rot(t,   c, an, lo, hi) { for (c = 0; c < QD / 8; c++) { an = t * THETA ^ (-c / (QD / 8)); lo = hd[c] * cos(an) - hd[c + QD / 8] * sin(an); hi = hd[c + QD / 8] * cos(an) + hd[c] * sin(an); hd[c] = lo; hd[c + QD / 8] = hi } }
 # layer l, a full-attention layer, at step t, from x to y; its tensors are m + 15 .. m + 20
-function full(l, m, t,   hq, hk, j, c, v, w, ss, p, mx, tot, r) {
+function full(l, m, t,   hq, hk, j, c, v, w, ss, p, mx, tot, r, cg, g, a, best, keep, seen) {
   for (hq = 0; hq < NQ; hq++) { ss = 0
     for (j = 0; j < 2 * QD; j++) { v = 0; for (c = 0; c < D; c++) v += bv(m + 15, (hq * 2 * QD + j) * D + c) * x[c]; qg[hq, j] = v; if (j < QD) ss += v * v }
     for (j = 0; j < QD; j++) hd[j] = qg[hq, j] / sqrt(ss / QD + 0.000001) * (1 + bv(m + 18, j))
@@ -85,10 +87,27 @@ function full(l, m, t,   hq, hk, j, c, v, w, ss, p, mx, tot, r) {
     for (j = 0; j < QD; j++) { v = 0; w = 0; for (c = 0; c < D; c++) { v += bv(m + 16, (hk * QD + j) * D + c) * x[c]; w += bv(m + 17, (hk * QD + j) * D + c) * x[c] } kk[j] = v; ss += v * v; VC[l, t, hk, j] = w }
     for (j = 0; j < QD; j++) hd[j] = kk[j] / sqrt(ss / QD + 0.000001) * (1 + bv(m + 19, j))
     rot(t); for (j = 0; j < QD; j++) KC[l, t, hk, j] = hd[j] }
+  # the indexer (docs/qwen4.md section 18.1): its IXH query heads normed and turned at t; its raw key kept; each complete group has as key the mean of its 4 raw keys, normed and turned
+  # at the first position of the group; the score of a group is the sum over the heads of relu(q . k) / sqrt(IXD); the ITOP best groups when more are complete (a tie to the earlier), and the
+  # positions of the group not yet complete
+  for (hq = 0; hq < IXH; hq++) { ss = 0
+    for (j = 0; j < IXD; j++) { v = 0; for (c = 0; c < D; c++) v += bv(m + 50, (hq * IXD + j) * D + c) * x[c]; hd[j] = v; ss += v * v }
+    for (j = 0; j < IXD; j++) hd[j] = hd[j] / sqrt(ss / IXD + 0.000001) * (1 + bv(m + 51, j))
+    rot(t); for (j = 0; j < IXD; j++) IQ[hq, j] = hd[j] }
+  for (j = 0; j < IXD; j++) { v = 0; for (c = 0; c < D; c++) v += bv(m + 50, (IXH * IXD + j) * D + c) * x[c]; RK[l, t, j] = v }
+  cg = int((t + 1) / 4)
+  for (g = 0; g < cg; g++) { ss = 0
+    for (j = 0; j < IXD; j++) { hd[j] = (RK[l, 4 * g, j] + RK[l, 4 * g + 1, j] + RK[l, 4 * g + 2, j] + RK[l, 4 * g + 3, j]) / 4; ss += hd[j] * hd[j] }
+    for (j = 0; j < IXD; j++) hd[j] = hd[j] / sqrt(ss / IXD + 0.000001) * (1 + bv(m + 52, j))
+    rot(4 * g); v = 0; for (hq = 0; hq < IXH; hq++) { w = 0; for (j = 0; j < IXD; j++) w += IQ[hq, j] * hd[j]; if (w > 0) v += w }
+    gsc[g] = v / sqrt(IXD); keep[g] = (cg <= ITOP) }
+  if (cg > ITOP) for (a = 0; a < ITOP; a++) { best = -1; for (g = 0; g < cg; g++) if (!keep[g] && (best < 0 || gsc[g] > gsc[best])) best = g; keep[best] = 1 }
+  for (p = 0; p <= t; p++) seen[p] = (p >= 4 * cg) || keep[int(p / 4)]
+  if (cg > ITOP) CHOSE++
   for (hq = 0; hq < NQ; hq++) { hk = int(hq / (NQ / NKV)); mx = -1e30
-    for (p = 0; p <= t; p++) { v = 0; for (j = 0; j < QD; j++) v += KC[l, p, hk, j] * q[hq, j]; sc[p] = v / sqrt(QD); if (sc[p] > mx) mx = sc[p] }
-    tot = 0; for (p = 0; p <= t; p++) { sc[p] = exp(sc[p] - mx); tot += sc[p] }
-    for (j = 0; j < QD; j++) { v = 0; for (p = 0; p <= t; p++) v += sc[p] / tot * VC[l, p, hk, j]; of[hq * QD + j] = v * sig(qg[hq, QD + j]) } }
+    for (p = 0; p <= t; p++) { if (!seen[p]) continue; v = 0; for (j = 0; j < QD; j++) v += KC[l, p, hk, j] * q[hq, j]; sc[p] = v / sqrt(QD); if (sc[p] > mx) mx = sc[p] }
+    tot = 0; for (p = 0; p <= t; p++) { if (!seen[p]) continue; sc[p] = exp(sc[p] - mx); tot += sc[p] }
+    for (j = 0; j < QD; j++) { v = 0; for (p = 0; p <= t; p++) if (seen[p]) v += sc[p] / tot * VC[l, p, hk, j]; of[hq * QD + j] = v * sig(qg[hq, QD + j]) } }
   for (r = 0; r < D; r++) { v = 0; for (c = 0; c < NQ * QD; c++) v += v8(m + 20, D, NQ * QD, r, c) * of[c]; y[r] = v }
 }
 # the router of layer l (its row e at column c), and the MLP half from x to y: its tensors are m + 25 .. m + 31
@@ -148,7 +167,8 @@ BEGIN {
       for (r = 0; r < D; r++) for (c = 0; c < CH / 2; c++) OL[l, r, c] = v8(m + 7, D, CH / 2, r, c)
     } else { P = R "layers." l ".self_attn."
       blobb(P "q_proj.weight", 2 * NQ * QD "," D, 2 * NQ * QD * D, m + 15); blobb(P "k_proj.weight", NKV * QD "," D, NKV * QD * D, m + 16); blobb(P "v_proj.weight", NKV * QD "," D, NKV * QD * D, m + 17)
-      blobb(P "q_norm.weight", QD, QD, m + 18); blobb(P "k_norm.weight", QD, QD, m + 19); blob8(P "o_proj.weight", m + 20, D, NQ * QD) }
+      blobb(P "q_norm.weight", QD, QD, m + 18); blobb(P "k_norm.weight", QD, QD, m + 19); blob8(P "o_proj.weight", m + 20, D, NQ * QD)
+      blobb(P "indexer.index_qk_proj.weight", (IXH + 1) * IXD "," D, (IXH + 1) * IXD * D, m + 50); blobb(P "indexer.q_layernorm.weight", IXD, IXD, m + 51); blobb(P "indexer.k_layernorm.weight", IXD, IXD, m + 52) }
     P = R "layers." l "."
     blobb(P "mlp_hyper_connection.hc_norm.weight", 4 * D, 4 * D, m + 21); blob8(P "mlp_hyper_connection.input_mix_weight_down.weight", m + 22, MD, 4 * D)
     blob8(P "mlp_hyper_connection.input_mix_weight_up.weight", m + 23, 4 * D, MD); blob8(P "mlp_hyper_connection.block_inject_weight.weight", m + 24, 4, 4 * D)
@@ -182,13 +202,14 @@ BEGIN {
       back(); hyper(m + 20, 1); moe(l, m); back() }
     for (c = 0; c < 4 * D; c++) printf "%.9g\n", h[c] > (T "/want.txt")
     hyper(470, 0); for (r = 0; r < V; r++) { v = 0; for (c = 0; c < D; c++) v += v8(480, V, D, r, c) * x[c]; printf "%.9g\n", v > (T "/want.txt") } }
-  printf "%d\n", NEG > (T "/neg.txt")
+  printf "%d\n", NEG > (T "/neg.txt"); printf "%d\n", CHOSE > (T "/chose.txt")
 }'
 }
 config() { # the layers, the vocabulary, the n-gram's tokens
   printf '{"text_config":{"hidden_size":%s,"hc_count":4,"hc_lowrank":%s,"num_experts":%s,"num_experts_per_tok":%s,"moe_intermediate_size":%s,"shared_expert_intermediate_size":%s,' "$D" "$MD" "$NE" "$K" "$EH" "$EH"
   printf '"linear_num_key_heads":%s,"linear_num_value_heads":%s,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,' "$NK" "$((2 * NK))"
   printf '"num_attention_heads":%s,"num_key_value_heads":%s,"head_dim":%s,"rope_parameters":{"rope_theta":%s},' "$NQ" "$NKV" "$QD" "$THETA"
+  printf '"indexer_n_heads":%s,"indexer_kv_heads":1,"indexer_head_dim":%s,"indexer_compress_ratio":4,"indexer_budget":%s,' "$IXH" "$IXD" "$((4 * ITOP))"
   printf '%s"vocab_size":%s,"ple_embed_dim":%s,"eos_token_id":%s,"heads_per_ngram":%s,"ngram_size":%s}}' "$1" "$2" "$PE" "$EOS" "$HPN" "$3"; }
 # the manifest: the config $1, and every tensor's first blob but for the names of $2 (dropped), $3 (its last blob instead) and $4 (named a second time as a tensor of layer 2)
 manifest() {

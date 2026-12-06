@@ -7,6 +7,7 @@ module qserve;
 //
 //     POST /api/generate           {"prompt": "...", "system": "...", "raw": false, "think": false, "options": {"num_predict": 256}}
 //     POST /v1/chat/completions    {"messages": [...], "max_tokens": 256, "reasoning_effort": "high"}
+//     POST /api/chat               {"messages": [...], "stream": false, "options": {"num_predict": 256}} (Ollama's, as the eval's harness sends it: docs/qwen4.md section 18.2)
 //     GET  /health, /v1/models, /api/tags
 //
 // The session's request is `1 ID E0 E1 ...`: an id and the row of the PLE's n-gram table that the last three ids name (qwen4/qstore.cho), which the server reads from the store
@@ -552,7 +553,7 @@ fn messages_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) 
 // A job: one request the model answers
 // ---------------------------------------------------------------------
 //
-// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
+// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions, 3 /api/chat), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
 // 4 what is awaited (0 nothing, 1 a restart's answer, 2 a step's, 3 a pass's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
 // 9 whether the session starts again first, 10 whether the answer opens with the model's reasoning, 11 the model's name as the request gave it (or the server's), 12 when it
 // was made (seconds), 13 the serial, 14 the k of a request that draws (0: the arg max), 15 the state of its generator. A request that draws has its temperature and its
@@ -644,15 +645,26 @@ pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, r
         if qchat.prefilled(m, msgs) {
             thinks = 0;
         }
-        most = member_int(m, t, tape, hs, n, 0, "max_tokens", most);
-        most = member_int(m, t, tape, hs, n, 0, "max_completion_tokens", most);
+        if route == 3 {
+            // Ollama's /api/chat: the most new tokens in `options`, as /api/generate has them
+            let copts = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
+            if copts >= 0 && json.is_object(m[tape..tape + words], copts) {
+                most = member_int(m, t, tape, hs, n, copts, "num_predict", most);
+                if most < 0 {
+                    most = m[cfg + c_ctx()];
+                }
+            }
+        } else {
+            most = member_int(m, t, tape, hs, n, 0, "max_tokens", most);
+            most = member_int(m, t, tape, hs, n, 0, "max_completion_tokens", most);
+        }
     }
     // the sampler's settings (section 15), where the session gathers candidates: in `options` for /api/generate, at the top of a chat request
     var draws = 0;
     var seed = 0 - 1;
     if m[cfg + c_chunks()] > 0 {
         var obj = 0;
-        if route == 1 {
+        if route == 1 || route == 3 {
             obj = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
             if obj >= 0 && !json.is_object(m[tape..tape + words], obj) {
                 obj = 0 - 1;
@@ -963,6 +975,13 @@ pub fn body[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
         }
         return text.f6(m, t, "{\"model\":\"$\",\"response\":\"$\"$,\"done\":true,\"done_reason\":\"$\",\"prompt_eval_count\":$,\"eval_count\":$}", chat.escape(m, t, m[j + 11]), chat.escape(m, t, content), think, text.lit(m, t, finish), text.num(m, t, np), text.num(m, t, m[j + 6]));
     }
+    if m[j] == 3 {
+        var think = text.empty();
+        if reasoning >= 0 {
+            think = text.f1(m, t, ",\"thinking\":\"$\"", chat.escape(m, t, reasoning));
+        }
+        return text.f6(m, t, "{\"model\":\"$\",\"message\":{\"role\":\"assistant\",\"content\":\"$\"$},\"done\":true,\"done_reason\":\"$\",\"prompt_eval_count\":$,\"eval_count\":$}", chat.escape(m, t, m[j + 11]), chat.escape(m, t, content), think, text.lit(m, t, finish), text.num(m, t, np), text.num(m, t, m[j + 6]));
+    }
     return chat.completion_json(m, t, text.n1(m, t, "chatcmpl-$", m[j + 13]), m[j + 12], m[j + 11], reasoning, content, text.lit(m, t, finish), np, m[j + 6], m[j + 2]);
 }
 
@@ -1015,9 +1034,11 @@ pub fn open[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, 
         route = 1;
     } else if text.is(t, path, "/v1/chat/completions") {
         route = 2;
+    } else if text.is(t, path, "/api/chat") {
+        route = 3;
     }
     if route == 0 {
-        return (404, chat.error_json(m, t, text.lit(m, t, "no such route: POST /api/generate, POST /v1/chat/completions, GET /v1/models, GET /api/tags, GET /health"), "invalid_request_error"));
+        return (404, chat.error_json(m, t, text.lit(m, t, "no such route: POST /api/generate, POST /api/chat, POST /v1/chat/completions, GET /v1/models, GET /api/tags, GET /health"), "invalid_request_error"));
     }
     if !post {
         return (405, chat.error_json(m, t, text.lit(m, t, "this route takes POST"), "invalid_request_error"));

@@ -183,6 +183,12 @@ body '{"prompt":"hi","raw":true,"options":{"num_predict":2}}'
 ask POST $G "$T/b.json"; is "POST /api/generate" "$code $chunked $(field done) $(field eval_count)" "200 1 true 2"
 body '{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}'
 ask POST $O "$T/b.json"; is "POST /v1/chat/completions" "$code $chunked $(field object | head -1)" "200 1 chat.completion"
+oc=$(text_of content)
+body '{"model":"m","stream":false,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"options":{"num_predict":2,"temperature":0.2}}'
+ask POST /api/chat "$T/b.json"; ac="$code $(field done) $(field eval_count) $(field role) $(text_of content)"
+body '{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":2}'
+ask POST $O "$T/b.json"; is "POST /api/chat (Ollama's, as the eval's harness sends it): the answer of /v1/chat/completions to the same messages" "$ac" "200 true 2 assistant $(text_of content)"
+[ -n "$oc" ] || { echo "FAIL the chat's answer is empty: /api/chat is compared with nothing"; fail=1; }
 # refusals, each a 400 with its message and nothing asked of the session
 refuse() { # name, route, body, a text of the message
   body "$3"; ask POST "$2" "$T/b.json"
@@ -211,6 +217,8 @@ refuse "an image" $O '{"messages":[{"role":"user","content":[{"type":"image_url"
 refuse "a content that is a number" $O '{"messages":[{"role":"user","content":3}]}' "a string or an array"
 refuse "a reasoning that is a number" $O '{"messages":['"$U"',{"role":"assistant","content":"b","reasoning":3},'"$U"']}' "must be a string"
 refuse "a thinking that is a number" $O '{"messages":['"$U"',{"role":"assistant","content":"b","thinking":3},'"$U"']}' "must be a string"
+refuse "a stream on /api/chat" /api/chat '{"messages":['"$U"'],"stream":true}' "a stream is not built"
+refuse "num_predict 0 on /api/chat" /api/chat '{"messages":['"$U"'],"options":{"num_predict":0}}' "1 or more"
 refuse "max_tokens 0" $O '{"messages":['"$U"'],"max_tokens":0}' "1 or more"
 refuse "reasoning_effort that is none of them" $O '{"messages":['"$U"'],"reasoning_effort":"some"}' "the effort is"
 refuse "a stream" $O '{"messages":['"$U"'],"stream":true}' "stream is not built"
