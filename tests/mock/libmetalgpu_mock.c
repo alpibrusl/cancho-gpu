@@ -92,7 +92,14 @@ int64_t cgpu_zero(int64_t buf) {
     return 0;
 }
 
+/* A launch marked to run beside those since the last barrier (docs/qwen4.md section 16, P3): a line `overlap` before its `launch` line (tests/overlap.sh). */
 int64_t cgpu_overlap(void) {
+    const char *path = getenv("CANCHOGPU_METAL_MOCK_LOG");
+    FILE *log = path ? fopen(path, "a") : NULL;
+    if (log) {
+        fprintf(log, "overlap\n");
+        fclose(log);
+    }
     return 0;
 }
 
