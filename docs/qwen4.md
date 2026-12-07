@@ -551,4 +551,4 @@ So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positio
 | Ollama `qwen4-32k` | 0 of 9 | 0 of 9 |
 | **Ours** | 0 of 9 | **2 of 9**: base64 on the first try, crc32 on the third |
 
-Condition B is where the two differ, and it is the long one: what the needle shows, the eval shows too. A task took 13 to 60 minutes here; the system prompt is kept between requests (a later request read 12,250 of its 12,404 tokens from the cache), so the time is the generation, about 5 tokens a second at these lengths.
+Condition B is where the two differ, and it is the long one: what the needle shows, the eval shows too. A task took 13 to 60 minutes here; the system prompt is kept between requests (a later request read 12,250 of its 12,404 tokens from the cache), so most of the time is the generation: 1 to 2.4 new tokens a second over a whole task (word_freq under A, 5,611 tokens in 2,378 s; crc32 under B, 1,188 in 1,246 s).
