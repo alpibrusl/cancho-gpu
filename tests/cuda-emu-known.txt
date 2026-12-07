@@ -70,3 +70,8 @@ matvec_rows_f16_n=8192_k=2048|noref|the interpreter's memory cannot hold the ten
 matvec_rows_n=8192_k=2048|noref|the interpreter's memory cannot hold the tensors (Qwen4-35B-A3B's projection of 2,048 to 8,192, docs/qwen4.md 11)
 matvec_rows_f16_n=248320_k=2048|noref|the interpreter's memory cannot hold the tensors (Qwen4-35B-A3B's head, 248,320 rows of 2,048: docs/qwen4.md 12)
 matvec_i8_rows_n=11264_k=2048_gs=32|noref|the interpreter's memory cannot hold the tensors (EuroLLM 1.7B gate and up, docs/eurollm.md section 4)
+matmul_q4f_pass_m=16_n=16384_k=6144_bm=4|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
+matvec_q4f_rows_n=16384_k=6144|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
+matvec_q4f_rows_n=6144_k=16384|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
+matvec_q4f_rows_n=6144_k=6144|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
+matvec_q4f_rows_n=8192_k=6144|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)

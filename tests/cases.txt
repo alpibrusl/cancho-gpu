@@ -901,3 +901,12 @@ tests/chx/dec_post_h.chx r=2 nq=4 nkv=2 hd=16 --run
 # context of 8,192, and a small one run with heads of 32 (tests/llama_step.sh's size).
 tests/chx/attention_scores_pbs.chx r=16 nkv=8 g=2 t=8192 ts=64 d=128 scale=0.088388346
 tests/chx/attention_scores_pbs.chx r=2 nkv=2 g=2 t=64 ts=64 d=32 scale=0.17677669 --run
+# Section 12 (docs/eurollm.md): Q4_K as four bits with f32 scales. matvec_q4f_rows at the 22B's shapes (q, k and v's 8,192 x 6,144, o's 6,144 x 6,144, gate's 16,384 x 6,144,
+# down's 6,144 x 16,384) and small; matmul_q4f_pass at a pass of 16 and small; group_sum at G=32 over a pass.
+tests/chx/matvec_q4f_rows.chx n=8192 k=6144
+tests/chx/matvec_q4f_rows.chx n=6144 k=6144
+tests/chx/matvec_q4f_rows.chx n=16384 k=6144
+tests/chx/matvec_q4f_rows.chx n=6144 k=16384
+tests/chx/matvec_q4f_rows.chx n=16 k=64 --run
+tests/chx/matmul_q4f_pass.chx m=16 n=16384 k=6144 bm=4
+tests/chx/matmul_q4f_pass.chx m=4 n=32 k=64 bm=2 --run

@@ -524,8 +524,9 @@ fn source_row(i: int, perm: int) -> [] int {
 }
 
 // The matrix tensor `name` (its rows of k, k its first dimension), added to `base`.q, .s and (with `off`) .c, the files emptied first when `fresh`; or, `f32path` not -1, its values
-// as f32 rows to that file. `perm` > 0 puts each run of `perm` rows in the halves' order. Answers the number of rows, or -1 with a refusal.
-fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, name: int, base: int, fresh: bool, off: bool, perm: int, f32path: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+// as f32 rows to that file. `perm` > 0 puts each run of `perm` rows in the halves' order. With `four` (a Q4_K tensor, section 12) it is written as `base`.q4 (two codes a byte, the low
+// nibble first), .s (an f32 a 32: `d sc`) and .c (an f32 a 32: `8 d sc - dmin m`, for `dequant_q4`'s `code - 8`). Answers the number of rows, or -1 with a refusal.
+fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, name: int, base: int, fresh: bool, off: bool, perm: int, f32path: int, four: bool) -> [fs_read(""), file_read, fs_write(""), file_write] int {
     let r = find(m, t, m[file + 3], name, true);
     if r < 0 {
         return 0 - 1;
@@ -534,6 +535,9 @@ fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, nam
     let bv = kind_values(ty);
     if bv == 0 {
         return err.fail(m, t, "llama-kind", text.f2(m, t, "the tensor `$` has ggml type $, which this program does not convert (Q8_0, Q4_K, Q6_K)", name, text.num(m, t, ty)));
+    }
+    if four && ty != 12 {
+        return err.fail(m, t, "llama-kind", text.f2(m, t, "the tensor `$` has ggml type $, and the 4-bit form takes Q4_K only", name, text.num(m, t, ty)));
     }
     let bb = kind_bytes(ty);
     let k = cols(m, t, r);
@@ -563,6 +567,7 @@ fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, nam
     let qp = text.f1(m, t, "$.q", base);
     let sp = text.f1(m, t, "$.s", base);
     let cp = text.f1(m, t, "$.c", base);
+    let q4p = text.f1(m, t, "$.q4", base);
     var done = 0;
     while done < rows {
         var nr = rows - done;
@@ -583,7 +588,26 @@ fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, nam
             }
             i = i + 1;
         }
-        if f32path >= 0 {
+        if four {
+            // in place, each written index no later than the ones it reads: two codes a byte; a 32's scale (both 16s have it) and its offset with the 8 of `code - 8` taken in
+            var v = 0;
+            while v < nr * k {
+                t[co + v / 2] = byte_of(int_of(t[co + v]) | int_of(t[co + v + 1]) << 4);
+                v = v + 2;
+            }
+            var gi = 0;
+            while gi < nr * k / 32 {
+                let s32 = word_at(t, so + 8 * gi);
+                let c32 = word_at(t, oo + 8 * gi);
+                put32(t, so + 4 * gi, s32);
+                put32(t, oo + 4 * gi, 8.0 * s32 + c32);
+                gi = gi + 1;
+            }
+            let first = fresh && done == 0;
+            if put(m, t, fs, q4p, first, co, nr * k / 2) < 0 || put(m, t, fs, sp, first, so, nr * k / 8) < 0 || put(m, t, fs, cp, first, oo, nr * k / 8) < 0 {
+                return 0 - 1;
+            }
+        } else if f32path >= 0 {
             var v = 0;
             while v < nr * k {
                 var c = int_of(t[co + v]);
@@ -611,6 +635,41 @@ fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, nam
     return rows;
 }
 
+// llama.cpp's `use_more_bits`: the layers whose `attn_v` and `ffn_down` a Q4_K_M file keeps as Q6_K (section 12). models/llama_step.model computes the same.
+fn more_bits(l: int, nl: int) -> [] bool {
+    return l < nl / 8 || l >= 7 * nl / 8 || (l - nl / 8) % 3 == 2;
+}
+
+// The ggml type of the tensor `name`, or -1 when the file has none.
+fn kind_of[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: int) -> [] int {
+    let r = find(m, t, g, name, false);
+    if r < 0 {
+        return 0 - 1;
+    }
+    return m[r + 4];
+}
+
+// 1 when every layer's matrices are Q4_K but `attn_v` and `ffn_down` on the layers of `more_bits`, which are Q6_K (Q4_K_M's layout: section 12's 4-bit form applies); else 0.
+fn q4_layout[&m, &t](m: &!m [int], t: &!t [byte], g: int, nl: int) -> [] int {
+    var l = 0;
+    while l < nl {
+        let mark = m[mem.top_slot()];
+        let tmark = m[mem.text_slot()];
+        var vd = 12;
+        if more_bits(l, nl) {
+            vd = 14;
+        }
+        let ok = kind_of(m, t, g, blk(m, t, l, ".attn_q.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_k.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_output.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".ffn_gate.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".ffn_up.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_v.weight")) == vd && kind_of(m, t, g, blk(m, t, l, ".ffn_down.weight")) == vd;
+        m[mem.top_slot()] = mark;
+        m[mem.text_slot()] = tmark;
+        if !ok {
+            return 0;
+        }
+        l = l + 1;
+    }
+    return 1;
+}
+
 fn blk[&m, &t](m: &!m [int], t: &!t [byte], l: int, tail: &static [byte]) -> [] int {
     return text.cat3(m, t, text.lit(m, t, "blk."), text.num(m, t, l), text.lit(m, t, tail));
 }
@@ -619,7 +678,7 @@ fn out_name[&m, &t](m: &!m [int], t: &!t [byte], dir: int, first: &static [byte]
     return text.cat3(m, t, text.f2(m, t, "$/$", dir, text.lit(m, t, first)), text.num(m, t, l), text.lit(m, t, tail));
 }
 
-// The model's sizes, read and checked: `[nl, d, nq, nkv, hd, ff, v, off, ctx, eps bits, base bits]`, or -1 with a refusal.
+// The model's sizes, read and checked: `[nl, d, nq, nkv, hd, ff, v, off, ctx, eps bits, base bits, q4]` (q4: `q4_layout`), or -1 with a refusal.
 fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
     if !meta_is(m, t, g, "general.architecture", "llama") {
         return err.fail(m, t, "llama-meta", text.lit(m, t, "the file's `general.architecture` is not `llama`"));
@@ -674,7 +733,8 @@ fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
         }
         i = i + 1;
     }
-    let out = mem.grab(m, 11);
+    let q4 = q4_layout(m, t, g, nl);
+    let out = mem.grab(m, 12);
     m[out] = nl;
     m[out + 1] = d;
     m[out + 2] = nq;
@@ -686,6 +746,7 @@ fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
     m[out + 8] = ctx;
     m[out + 9] = f32.bits32(f32.round(eps));
     m[out + 10] = f32.bits32(f32.round(base));
+    m[out + 11] = q4;
     return out;
 }
 
@@ -725,6 +786,7 @@ fn sizes[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
     io.write_all(io, text.bytes(t, f32.debug(m, t, f32.round(1.0 / math.sqrt(float_of(m[z + 4]))))));
     io.write_all(io, " ");
     say_num(m, t, io, "OFF", m[z + 7]);
+    say_num(m, t, io, "Q4", m[z + 11]);
     io.write_all(io, "\ncontext ");
     io.write_all(io, text.bytes(t, text.num(m, t, m[z + 8])));
     io.write_all(io, "\nends ");
@@ -774,6 +836,7 @@ fn weights[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f F
     let ff = m[z + 5];
     let v = m[z + 6];
     let off = m[z + 7] == 1;
+    let q4 = m[z + 11] == 1;
     var perm = hd;
     if keep {
         perm = 0;
@@ -800,14 +863,14 @@ fn weights[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f F
     if find(m, t, g, hn, false) < 0 {
         hn = text.lit(m, t, "token_embd.weight");
     }
-    let hr = matrix(m, t, fs, file, hn, text.f1(m, t, "$/head", dir), true, off, 0, 0 - 1);
+    let hr = matrix(m, t, fs, file, hn, text.f1(m, t, "$/head", dir), true, off, 0, 0 - 1, false);
     if hr < 0 {
         return 0 - 1;
     }
     if hr != v {
         return err.fail(m, t, "llama-tensor", text.n2(m, t, "the head has $ rows, not the vocabulary's $", hr, v));
     }
-    if matrix(m, t, fs, file, text.lit(m, t, "token_embd.weight"), text.f1(m, t, "$/emb", dir), true, false, 0, text.f1(m, t, "$/emb.f32", dir)) < 0 {
+    if matrix(m, t, fs, file, text.lit(m, t, "token_embd.weight"), text.f1(m, t, "$/emb", dir), true, false, 0, text.f1(m, t, "$/emb.f32", dir), false) < 0 {
         return 0 - 1;
     }
     io.write_all(io, "the head and the embedding\n");
@@ -818,13 +881,15 @@ fn weights[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f F
         bad = copy_f32(m, t, fs, file, blk(m, t, l, ".attn_norm.weight"), out_name(m, t, dir, "a", l, ".norm.f32"), d) < 0;
         bad = bad || copy_f32(m, t, fs, file, blk(m, t, l, ".ffn_norm.weight"), out_name(m, t, dir, "m", l, ".norm.f32"), d) < 0;
         let qkv = out_name(m, t, dir, "a", l, ".qkv");
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_q.weight"), qkv, true, off, perm, 0 - 1) != nq * hd;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_k.weight"), qkv, false, off, perm, 0 - 1) != nkv * hd;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_v.weight"), qkv, false, off, 0, 0 - 1) != nkv * hd;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_output.weight"), out_name(m, t, dir, "a", l, ".o"), true, off, 0, 0 - 1) != d;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_gate.weight"), out_name(m, t, dir, "m", l, ".gate"), true, off, 0, 0 - 1) != ff;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_up.weight"), out_name(m, t, dir, "m", l, ".up"), true, off, 0, 0 - 1) != ff;
-        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_down.weight"), out_name(m, t, dir, "m", l, ".down"), true, off, 0, 0 - 1) != d;
+        // section 12: 4-bit where the layer's matrix is all Q4_K (q, k and v's fused one and `down` but on the layers of `more_bits`; `o`, `gate`, `up` everywhere)
+        let fl = q4 && !more_bits(l, nl);
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_q.weight"), qkv, true, off, perm, 0 - 1, fl) != nq * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_k.weight"), qkv, false, off, perm, 0 - 1, fl) != nkv * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_v.weight"), qkv, false, off, 0, 0 - 1, fl) != nkv * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_output.weight"), out_name(m, t, dir, "a", l, ".o"), true, off, 0, 0 - 1, q4) != d;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_gate.weight"), out_name(m, t, dir, "m", l, ".gate"), true, off, 0, 0 - 1, q4) != ff;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_up.weight"), out_name(m, t, dir, "m", l, ".up"), true, off, 0, 0 - 1, q4) != ff;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_down.weight"), out_name(m, t, dir, "m", l, ".down"), true, off, 0, 0 - 1, fl) != d;
         if bad {
             if !err.failed(m) {
                 err.fail(m, t, "llama-tensor", text.n1(m, t, "a matrix of layer $ is not the shape the file's sizes say", l));

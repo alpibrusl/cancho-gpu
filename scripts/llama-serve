@@ -4,7 +4,7 @@
 #
 #     scripts/llama-serve <gguf> [--weights DIR] [--ctx N] [--port N] [--temperature T] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]
 #
-# It writes the model's weights as the device reads them to DIR (default ~/.cache/cancho-media/<the file's name>-w) on the first run, the session's tables to a temporary
+# It writes the model's weights as the device reads them to DIR (default ~/.cache/cancho-media/<the file's name>-w, or -w4 for a Q4_K_M file: docs/eurollm.md section 12) on the first run, the session's tables to a temporary
 # directory, starts build/cancho-gpu-kolibri (the server of kolibri/kserve.cho, which drives any session file of the same requests) with models/llama_step.model, and stays until it ends.
 # A prompt is read 16 tokens a pass and answered a token a step, greedy unless `--temperature T` (a number above 0: then the 40 largest and top-p 0.95, the session's own; a request's
 # are not read). A conversation is at most N positions (`--ctx`, default the file's context length but at most 8,192: the session's mask is N rows of N f32, 256 MB at 8,192, and every
@@ -35,13 +35,14 @@ done
 [ -x "$L" ] || { echo "llama-serve: build/llama_gpu is not built: CANCHO=<pinned cancho> scripts/build-llama.sh" >&2; exit 2; }
 [ -x "$SERVER" ] || { echo "llama-serve: $SERVER is not built: CANCHO=<pinned cancho> scripts/build-kolibri-serve.sh" >&2; exit 2; }
 base=$(basename "$G" .gguf)
-[ -n "$W" ] || W=$CACHE/$base-w
 [ -n "$name" ] || name=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._:\n-' '-')
 # the file's sizes, context and template, or its refusal (the end tokens, its eos and its padding token, are the server's to read)
 "$L" sizes "$G" > /dev/null || exit $?
 defs=$("$L" sizes "$G" | sed -n 1p)
 fctx=$("$L" sizes "$G" | awk '$1 == "context" { print $2 }')
 form=$("$L" sizes "$G" | awk '$1 == "chat" { print $2 }')
+# a file of Q4_K_M's layout is written with its Q4_K matrices four bits a weight (docs/eurollm.md section 12), to a directory of its own: one of the other form is never read as this
+case " $defs " in *" Q4=1 "*) [ -n "$W" ] || W=$CACHE/$base-w4 ;; *) [ -n "$W" ] || W=$CACHE/$base-w ;; esac
 [ "$form" != none ] || { echo "llama-serve: the file's chat template is not ChatML, the one form this server writes" >&2; exit 2; }
 if [ -z "$ctx" ]; then ctx=$fctx; [ "$ctx" -le 8192 ] || ctx=8192; fi
 [ "$ctx" -ge 64 ] || usage "--ctx is at least 64"
