@@ -29,6 +29,10 @@ extern "C" __global__ void matmul_i8_pass_16_4096_2048_4_32_8(
         float s[1][4];
         s[0][0] = 0.0f; s[0][1] = 0.0f; s[0][2] = 0.0f; s[0][3] = 0.0f;
         for (uint p0 = lane * 16u; p0 < 2048u; p0 += 512u) {
+            float sgr[1], mgr[1];
+            { const uint j = min(sgid * 1u + 0u, 7u); const uint grp = j * 64u + p0 / 32u; sgr[0] = float(float(p2_ws[(uint)(0 + 8 * gid) * 64u + (uint)(0) * 1u + ((grp))])) * float(float(p3_wg[(uint)(0 + 8 * gid) * 1u + ((j))])); mgr[0] = 0.0f; }
+            float run[1][4];
+            run[0][0] = 0.0f; run[0][1] = 0.0f; run[0][2] = 0.0f; run[0][3] = 0.0f;
             for (uint u = 0; u < 16u; u += 1u) {
                 const uint p = p0 + u;
                 float xa[4][1];
@@ -38,13 +42,14 @@ extern "C" __global__ void matmul_i8_pass_16_4096_2048_4_32_8(
                 xa[3][0] = float(float(p0_x[(uint)(0 + 4 * gid2) * 2048u + (uint)(0) * 1u + ((p + 6144u))]));
                 {
                     const uint j = min(sgid * 1u + 0u, 7u);
-                    const float w0 = float((float((char)(char(p1_wq[(uint)(0 + 8 * gid) * 2048u + (uint)(0) * 1u + ((j * 2048u + p))]))) * float(float(p2_ws[(uint)(0 + 8 * gid) * 64u + (uint)(0) * 1u + ((((j * 2048u + p) / 2048u) * 64u + ((j * 2048u + p) % 2048u) / 32u))])) * float(float(p3_wg[(uint)(0 + 8 * gid) * 1u + ((((((j * 2048u + p) / 2048u) * 64u + ((j * 2048u + p) % 2048u) / 32u)) / 64u))]))));
-                    s[0][0] += xa[0][0] * w0;
-                    s[0][1] += xa[1][0] * w0;
-                    s[0][2] += xa[2][0] * w0;
-                    s[0][3] += xa[3][0] * w0;
+                    const float bq = float((char)(char(p1_wq[(uint)(0 + 8 * gid) * 2048u + (uint)(0) * 1u + ((j * 2048u + p0 + u))]))); const float w0 = (bq);
+                    run[0][0] += xa[0][0] * w0;
+                    run[0][1] += xa[1][0] * w0;
+                    run[0][2] += xa[2][0] * w0;
+                    run[0][3] += xa[3][0] * w0;
                 }
             }
+            s[0][0] += run[0][0] * sgr[0]; s[0][1] += run[0][1] * sgr[0]; s[0][2] += run[0][2] * sgr[0]; s[0][3] += run[0][3] * sgr[0];
         }
         for (uint d = 16u; d > 0; d /= 2) s[0][0] += __shfl_down_sync(0xffffffffu, s[0][0], d);
         for (uint d = 16u; d > 0; d /= 2) s[0][1] += __shfl_down_sync(0xffffffffu, s[0][1], d);
