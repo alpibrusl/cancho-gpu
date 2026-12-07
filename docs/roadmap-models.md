@@ -365,3 +365,19 @@ One machine; every 27B number is arithmetic on a model calibrated on the 7B run 
 
 ## 10. M11: weights written by a model, run in cancho (design: `weight-space.md`)
 A design, written before any run, for testing the claims of "Sparks of Weight-Space Programming" (2026-11-02) with what this repository has: a free diagnostic on M8's outputs (does the tuned model loop?), a reduced reproduction of the Qwen3.5-0.8B edit, and a comparison on the SO-101 forward kinematics of weights written by a model against the same network trained by cancho-gpu. Nothing is built.
+
+## 11. Backlog: models to integrate
+
+Asked for, not designed or started. Each needs its own design (a section of its own, written before the code) when it is taken up.
+
+### 11.1 EuroLLM (utter-project) **[read: each model's `config.json` on Hugging Face, 2026-12-05]**
+
+| model | architecture | layers | width | heads (q / kv), head | MLP | vocabulary | positions, rope θ | weights |
+|---|---|---|---|---|---|---|---|---|
+| [EuroLLM-22B-Instruct-2512](https://huggingface.co/utter-project/EuroLLM-22B-Instruct-2512) | `LlamaForCausalLM` | 54 | 6,144 | 48 / 8, 128 | SwiGLU, 16,384 | 128,000 | 32,768, 1,000,000 | bf16, embeddings not tied |
+| [EuroLLM-9B](https://huggingface.co/utter-project/EuroLLM-9B) | **not read**: the repository is gated (its terms must be accepted on a signed-in account), so its `config.json` was not fetched | | | | | | | |
+| [EuroLLM-1.7B](https://huggingface.co/utter-project/EuroLLM-1.7B) | `LlamaForCausalLM` | 24 | 2,048 | 16 / 8, 128 | SwiGLU, 5,632 | 128,000 | 4,096, 10,000 | bf16, embeddings not tied |
+
+* **What they need of cancho-gpu**: they are dense Llama decoders (RMSNorm, RoPE, grouped-query attention, SwiGLU, no biases), which is G12's generic llama-family runner of section 2, not a new kind of layer: no experts, no recurrence, no hyper-connections. The 1.7B is the small one to build and test that runner on; the 22B at bf16 is about 44 GB, so it wants one of G13's weight formats (the MXFP8 product of `docs/qwen4.md` section 16, P2, or a 4-bit one) to serve at Qwen4's sizes.
+* **Open before a design**: the 9B's shape (behind the gate); each model's tokenizer (a 128,000-entry vocabulary; which `tokenizer.json` model and pre-tokenizer) and chat template; the 22B-Instruct's licence and its terms of use.
+* **Taken up: the 1.7B, in [`eurollm.md`](eurollm.md)** (2026-12-05): from its Q8_0 GGUF, held to Ollama on the same file, with a Llama step the 9B and 22B can share.

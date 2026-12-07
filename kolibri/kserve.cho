@@ -6,7 +6,7 @@ module kserve;
 // whole. It never runs a kernel: `cancho-gpu-kolibri` gives its lines to the Metal session's engine, `cancho-gpu-kolibri-cpu` to the CPU session's, and the gate runs the second on a session
 // that is no model.
 //
-// The routes: POST /api/generate (Ollama's), POST /v1/chat/completions (OpenAI's, with tools: docs/kolibri.md section 21), GET /health, /v1/models, /api/tags. A connection carries
+// The routes: POST /api/generate and POST /api/chat (Ollama's; /api/chat with `stream: false`), POST /v1/chat/completions (OpenAI's, with tools: docs/kolibri.md section 21), GET /health, /v1/models, /api/tags. A connection carries
 // one request.
 //
 // The server remembers the ids the session has run (`have`): a request's ids are compared with them, and the session goes back to where they part and runs the rest.
@@ -15,7 +15,8 @@ module kserve;
 // (0: as long as the context, so it never wraps), 5 its window, 6 whether the session samples (a request line then carries a number to draw with), 7 and 8 the end tokens (-1: the file's),
 // 9 trace, 10 the GGUF's path, 11 the model file's, 12 the model file's definitions, 13 the tokenizer, 14 `have`, 15 how many ids of it are run, 16 the requests so far, 17 the default of
 // new tokens. For the caches kept in a file (docs/kolibri.md section 28): 19 the file's path (-1: none), 20 the fewest tokens of a prompt worth keeping, 21 the ids the file
-// holds, 22 how many, 23 the GGUF's bytes.
+// holds, 22 how many, 23 the GGUF's bytes. 24 the chat template (0 Kolibri's, kolibri/kchat.cho; 1 and 2 ChatML's two forms, llama/lchat.cho: `--chat`), 25 1 when the tokenizer is
+// SentencePiece (a GGUF whose tokenizer is `llama`: src/spm.cho), 0 for byte-level BPE.
 
 import std.io;
 import std.json;
@@ -27,6 +28,8 @@ import chat;
 import fileio;
 import gguf;
 import bpe;
+import spm;
+import lchat;
 import kchat;
 import ktool;
 import kdraw;
@@ -97,6 +100,14 @@ pub fn c_gguf_bytes() -> [] int {
     return 23;
 }
 
+pub fn c_chat() -> [] int {
+    return 24;
+}
+
+pub fn c_spm() -> [] int {
+    return 25;
+}
+
 // The largest request taken, in bytes.
 pub fn max_request() -> [] int {
     return 4194304;
@@ -108,7 +119,7 @@ fn head_cap() -> [] int {
 }
 
 pub fn usage_text() -> [] &static [byte] {
-    return " <gguf> <model file> [--port N] [--name MODEL] [--api-key KEY] [--ctx STEPS] [--ring SLOTS] [--window KEYS] [--pass TOKENS] [--greedy] [--end ID] [--max-new N] [--cache FILE] [--cache-min TOKENS] [--loopback] [--trace] [NAME=value ...]\n";
+    return " <gguf> <model file> [--port N] [--name MODEL] [--api-key KEY] [--ctx STEPS] [--ring SLOTS] [--window KEYS] [--pass TOKENS] [--greedy] [--end ID] [--max-new N] [--cache FILE] [--cache-min TOKENS] [--chat kolibri|chatml|chatml-sys] [--loopback] [--trace] [NAME=value ...]\n";
 }
 
 // A whole number of at most 9 digits, or -1.
@@ -133,7 +144,9 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
     if arg_count(args) < 3 {
         return 0 - 1;
     }
-    let cfg = mem.grab(m, 25);
+    let cfg = mem.grab(m, 26);
+    m[cfg + c_chat()] = 0;
+    m[cfg + c_spm()] = 0;
     m[cfg + c_cache()] = 0 - 1;
     m[cfg + 20] = 2048;
     m[cfg + c_port()] = 11434;
@@ -172,6 +185,18 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
             ai = ai + 1;
         } else if text.is(t, w, "--cache") && ai + 1 < arg_count(args) {
             m[cfg + c_cache()] = text.from_bytes(m, t, arg(args, ai + 1));
+            ai = ai + 1;
+        } else if text.is(t, w, "--chat") && ai + 1 < arg_count(args) {
+            let form = text.from_bytes(m, t, arg(args, ai + 1));
+            if text.is(t, form, "kolibri") {
+                m[cfg + c_chat()] = 0;
+            } else if text.is(t, form, "chatml") {
+                m[cfg + c_chat()] = 1;
+            } else if text.is(t, form, "chatml-sys") {
+                m[cfg + c_chat()] = 2;
+            } else {
+                return 0 - 1;
+            }
             ai = ai + 1;
         } else if text.is(t, w, "--cache-min") && v >= 1 {
             m[cfg + 20] = v;
@@ -239,7 +264,13 @@ pub fn load[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int) ->
     if g < 0 {
         return 0 - 1;
     }
-    let tk = bpe.from_gguf(m, t, g);
+    var tk = 0 - 1;
+    if spm.is_spm(m, t, g) {
+        tk = spm.from_gguf(m, t, g);
+        m[cfg + c_spm()] = 1;
+    } else {
+        tk = bpe.from_gguf(m, t, g);
+    }
     if tk < 0 {
         return 0 - 1;
     }
@@ -257,6 +288,30 @@ pub fn load[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int) ->
     m[cfg + 22] = 0;
     m[cfg + c_gguf_bytes()] = size;
     return 0;
+}
+
+// The ids of the text t[from .. to] by the GGUF's tokenizer, or -1 with a refusal.
+pub fn encode_ids[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, from: int, to: int) -> [] int {
+    if m[cfg + c_spm()] == 1 {
+        return spm.encode(m, t, m[cfg + 13], from, to);
+    }
+    return bpe.encode(m, t, m[cfg + 13], from, to);
+}
+
+// The text of an answer's ids `ids` by the GGUF's tokenizer, as a continuation of its prompt (SentencePiece's first space kept): its start and length.
+pub fn decode_ids[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, ids: int) -> [] (int, int) {
+    if m[cfg + c_spm()] == 1 {
+        return spm.decode_more(m, t, m[cfg + 13], ids);
+    }
+    return bpe.decode(m, t, m[cfg + 13], ids);
+}
+
+// The prompt of the messages `msgs` in the server's template (`--chat`): Kolibri's with its effort and tools, or ChatML's form 1 or 2.
+fn render[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, msgs: int, effort: int, tools: int) -> [] int {
+    if m[cfg + c_chat()] > 0 {
+        return lchat.render(m, t, msgs, m[cfg + c_chat()]);
+    }
+    return kchat.render(m, t, msgs, effort, tools);
 }
 
 // ---------------------------------------------------------------------
@@ -767,7 +822,7 @@ fn messages_of[&m, &t](m: &!m [int], t: &!t [byte], tape: int, hs: int, n: int) 
 // A job: one request the model answers
 // ---------------------------------------------------------------------
 //
-// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
+// A record of 16: 0 the route (1 /api/generate, 2 /v1/chat/completions, 3 /api/chat), 1 the prompt's ids (a list), 2 where the session starts (the ids before it are kept), 3 the next step,
 // 4 what is awaited (0 nothing, 1 a seek's answer, 2 a step's, 3 a pass's), 5 the new ids (an array), 6 how many, 7 the most, 8 why it ended (0 not yet, 1 an end token, 2 the limit),
 // 9 the state the numbers to draw with come from, 10 the effort, 11 the model's name as the request gave it (or the server's), 12 when it was made (seconds), 13 the serial, 14 whether
 // the prompt has a tools block (the answer is then read for calls).
@@ -805,9 +860,13 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
     if !json.is_object(m[tape..tape + words], 0) {
         return bad(m, t, "the body must be a JSON object");
     }
-    let effort = effort_of(m, t, tape, hs, n);
+    var effort = effort_of(m, t, tape, hs, n);
     if effort < 0 {
         return 0 - 1;
+    }
+    // ChatML has no reasoning: an answer is all content
+    if m[cfg + c_chat()] > 0 {
+        effort = 0;
     }
     var prompt = 0 - 1;
     var most = m[cfg + 17];
@@ -834,7 +893,7 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
                 mem.push(m, msgs, kchat.message(m, kchat.system(), sys, 0 - 1));
             }
             mem.push(m, msgs, kchat.message(m, kchat.user(), p, 0 - 1));
-            prompt = kchat.render(m, t, msgs, effort, 0 - 1);
+            prompt = render(m, t, cfg, msgs, effort, 0 - 1);
         }
         let opts = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
         if opts >= 0 && json.is_object(m[tape..tape + words], opts) {
@@ -848,6 +907,10 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
     } else {
         let st = json.get(t[hs..hs + n], m[tape..tape + words], 0, "stream");
         if st >= 0 && json.is_bool(m[tape..tape + words], st) && json.to_bool(m[tape..tape + words], st) {
+            return bad(m, t, "a stream is not built: send `stream: false`");
+        }
+        // Ollama's /api/chat streams unless told not to
+        if route == 3 && !(st >= 0 && json.is_bool(m[tape..tape + words], st)) {
             return bad(m, t, "a stream is not built: send `stream: false`");
         }
         let nc = member_int(m, t, tape, hs, n, 0, "n", 1);
@@ -865,10 +928,23 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
         if mem.size(m, tools) > 0 {
             tooled = 1;
         }
-        prompt = kchat.render(m, t, msgs, effort, tools);
+        if tooled == 1 && m[cfg + c_chat()] > 0 {
+            return bad(m, t, "this model's template (ChatML) has no tools: send none");
+        }
+        prompt = render(m, t, cfg, msgs, effort, tools);
         most = member_int(m, t, tape, hs, n, 0, "max_tokens", most);
         most = member_int(m, t, tape, hs, n, 0, "max_completion_tokens", most);
         seed = member_int(m, t, tape, hs, n, 0, "seed", seed);
+        if route == 3 {
+            let copts = json.get(t[hs..hs + n], m[tape..tape + words], 0, "options");
+            if copts >= 0 && json.is_object(m[tape..tape + words], copts) {
+                most = member_int(m, t, tape, hs, n, copts, "num_predict", most);
+                seed = member_int(m, t, tape, hs, n, copts, "seed", seed);
+                if most < 0 {
+                    most = m[cfg + c_ctx()];
+                }
+            }
+        }
     }
     if err.failed(m) {
         return 0 - 1;
@@ -887,7 +963,7 @@ pub fn job[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, route: int, hs: int, n
     if !fits(m, t, encode_words(text.size(prompt)), 8 * text.size(prompt)) {
         return 0 - 1;
     }
-    let ids = bpe.encode(m, t, m[cfg + 13], text.start(prompt), text.start(prompt) + text.size(prompt));
+    let ids = encode_ids(m, t, cfg, text.start(prompt), text.start(prompt) + text.size(prompt));
     if ids < 0 {
         return 0 - 1;
     }
@@ -1049,7 +1125,7 @@ pub fn body[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
         mem.push(m, ids, m[m[j + 5] + k]);
         k = k + 1;
     }
-    let (s, l) = bpe.decode(m, t, m[cfg + 13], ids);
+    let (s, l) = decode_ids(m, t, cfg, ids);
     // an answer cut by the limit may end inside a character
     let all = text.handle(s, chat.utf8_prefix(t, s, l));
     var reasoning = 0 - 1;
@@ -1063,6 +1139,9 @@ pub fn body[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
     var finish = "stop";
     if m[j + 8] == 2 {
         finish = "length";
+    }
+    if m[j] == 3 {
+        return text.f6(m, t, "{\"model\":\"$\",\"message\":{\"role\":\"assistant\",\"content\":\"$\"$},\"done\":true,\"done_reason\":\"$\",\"prompt_eval_count\":$,\"eval_count\":$}", chat.escape(m, t, m[j + 11]), chat.escape(m, t, content), text.empty(), text.lit(m, t, finish), text.num(m, t, np), text.num(m, t, m[j + 6]));
     }
     if m[j] == 1 {
         var think = text.empty();
@@ -1133,9 +1212,11 @@ pub fn open[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, from: int, he: int, b
         route = 1;
     } else if text.is(t, path, "/v1/chat/completions") {
         route = 2;
+    } else if text.is(t, path, "/api/chat") {
+        route = 3;
     }
     if route == 0 {
-        return (404, chat.error_json(m, t, text.lit(m, t, "no such route: POST /api/generate, POST /v1/chat/completions, GET /v1/models, GET /api/tags, GET /health"), "invalid_request_error"));
+        return (404, chat.error_json(m, t, text.lit(m, t, "no such route: POST /api/generate, POST /api/chat, POST /v1/chat/completions, GET /v1/models, GET /api/tags, GET /health"), "invalid_request_error"));
     }
     if !post {
         return (405, chat.error_json(m, t, text.lit(m, t, "this route takes POST"), "invalid_request_error"));

@@ -777,10 +777,22 @@ tests/chx/attention_pvl_pg.chx r=4 nkv=4 g=12 t=320 cs=64 dw=16 d=128
 tests/chx/attention_pvl_pg.chx r=3 nkv=2 g=2 t=16 cs=8 dw=16 d=128 --run
 # S10 (docs/kolibri.md section 25): `dequant_i8`, weights that are a byte a code with an f32 scale for each 16. matvec_i8_rows: Kolibri 1.1's head (128,000 x 2,560 there; rows the
 # emulators run in seconds here), and a small one run; dq_i8: the dequantisation alone, to a tile.
-tests/chx/matvec_i8_rows.chx n=1024 k=2560
-tests/chx/matvec_i8_rows.chx n=16 k=64 --run
-tests/chx/matvec_i8_rows.chx n=8 k=16 --run
+tests/chx/matvec_i8_rows.chx n=1024 k=2560 gs=16
+tests/chx/matvec_i8_rows.chx n=16 k=64 gs=16 --run
+tests/chx/matvec_i8_rows.chx n=8 k=16 gs=16 --run
 tests/chx/dq_i8.chx n=8 k=64 bn=4 --run
+# E2 (docs/eurollm.md section 4): the group a constant of the kernel, ggml's Q8_0 its 32. EuroLLM 1.7B's products (q, k and v fused: 4,096 rows; gate and up: 11,264; down:
+# 2,048 over 5,632; the head: 128,000 there, 2,048 here) one row and a pass of 16 at 4 rows a threadgroup; small ones run, a group of 32 and a group of 16.
+tests/chx/matvec_i8_rows.chx n=4096 k=2048 gs=32
+tests/chx/matvec_i8_rows.chx n=11264 k=2048 gs=32
+tests/chx/matvec_i8_rows.chx n=2048 k=5632 gs=32
+tests/chx/matvec_i8_rows.chx n=16 k=128 gs=32 --run
+tests/chx/matmul_i8_pass.chx m=16 n=4096 k=2048 bm=4 gs=32
+tests/chx/matmul_i8_pass.chx m=16 n=2048 k=5632 bm=4 gs=32
+tests/chx/matmul_i8_pass.chx m=4 n=32 k=64 bm=2 gs=32 --run
+tests/chx/matmul_i8_pass.chx m=4 n=16 k=64 bm=2 gs=16 --run
+# a group size the kernel cannot have: refused (rule offset, the scales' shape)
+tests/chx/matvec_i8_rows.chx n=8 k=32 gs=0
 # S11 (docs/kolibri.md section 26): `pick`, an index a kernel reads from a parameter. pick_block: two blocks of a table by two numbers. The expert kernels above pick their
 # experts so (ne experts resident).
 tests/chx/pick_block.chx ne=384 n=512 k=64
@@ -880,3 +892,12 @@ tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8
 tests/chx/gather_chunks.chx k=64 n=3880 bk=8 invt=1
 tests/chx/emb_streams.chx n=64 r=4 --run
+# E3 (docs/eurollm.md section 5): dec_post_h, a Llama layer's rotary after the fused q/k/v product: no norm, the head's size a constant. EuroLLM 1.7B (16 over 8 heads of 128), a
+# step and a pass of 16; a small one run (tests/llama_rope.sh holds it to llama.cpp's rotary on given rows).
+tests/chx/dec_post_h.chx r=1 nq=16 nkv=8 hd=128
+tests/chx/dec_post_h.chx r=16 nq=16 nkv=8 hd=128
+tests/chx/dec_post_h.chx r=2 nq=4 nkv=2 hd=16 --run
+# E4 (docs/eurollm.md section 6): attention_scores_pbs, a pass's scores with the scale a parameter (a Llama step whose heads are any width). The 1.7B's pass of 16 over a
+# context of 8,192, and a small one run with heads of 32 (tests/llama_step.sh's size).
+tests/chx/attention_scores_pbs.chx r=16 nkv=8 g=2 t=8192 ts=64 d=128 scale=0.088388346
+tests/chx/attention_scores_pbs.chx r=2 nkv=2 g=2 t=64 ts=64 d=32 scale=0.17677669 --run
