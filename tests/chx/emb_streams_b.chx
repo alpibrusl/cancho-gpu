@@ -1,0 +1,14 @@
+// emb_streams.chx for r tokens at once (docs/qwen4.md section 17, P4): token b's embedding row, x's row b, as its s rows of f32, rows s b .. s b + s - 1 of y.
+algo emb_streams_b(r, n, s)
+  in  x: f16[r, n]
+  out y: f32[r * s, n]
+{
+  grid i over s, b over r
+  let a = load x[b, 0 ; 1, n]
+  let c = stage f32 a
+  store c -> y[s * b + i, 0]
+}
+
+schedule emb_streams_b for apple-m-series { threads 64 }
+schedule emb_streams_b for nvidia-ada     { threads 64 }
+schedule emb_streams_b for amd-cdna3      { threads 64 }

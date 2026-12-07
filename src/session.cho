@@ -69,7 +69,8 @@ pub fn s_tables() -> [] int {
 // word 3 its blocks and word 4 its name.
 // Way 4 is a `choose` (docs/resident.md section 34): the parameter is a mask the session writes from an output's numbers. Word 2 is a scratch of as many numbers in the interpreter's
 // memory, word 3 how many largest are taken, words 10 and 11 the program and the output of the scores, 12 the entries taken at the start, 13 those at the end, 14 the mask's length.
-// Word 6 is 1 for `choose ... index` (docs/kolibri.md section 23): the parameter is then the list of the entries chosen, not their mask, and word 14 the scores' length.
+// Word 6 is 1 for `choose ... index` (docs/kolibri.md section 23): the parameter is then the list of the entries chosen, not their mask, and word 14 the scores' length; G for
+// `choose ... index group G` (docs/qwen4.md section 18.2), whose scores are of groups of G entries.
 pub fn t_way() -> [] int {
     return 9;
 }
@@ -121,17 +122,23 @@ pub fn choose_mask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], ses
     let progs = m[sess + s_progs()];
     let j = m[sess + s_count()];
     let rows = m[tb + t_span()];
-    if j + rows - 1 >= m[tb + 14] {
-        return err.fail(m, t, "session", text.n2(m, t, "a chosen mask has $ entries: repetition $ is past them", m[tb + 14], j + rows - 1));
+    if j + rows - 1 >= m[tb + 14] * choose.per(m[tb + 6]) {
+        return err.fail(m, t, "session", text.n2(m, t, "a chosen mask has $ entries: repetition $ is past them", m[tb + 14] * choose.per(m[tb + 6]), j + rows - 1));
     }
     let g = mem.get(m, m[mem.get(m, progs, m[tb]) + 2], m[tb + 1]);
     let sg = mem.get(m, m[mem.get(m, progs, m[tb + 10]) + 2], m[tb + 11]);
     // a phase of stride S: S masks one after another, row b the mask of repetition j + b from row b of the scores
     var b = 0;
     while b < rows {
-        if m[tb + 6] == 1 {
+        if m[tb + 6] >= 1 {
             let room = m[g + 3] / rows;
-            if choose.index(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * room, m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13], room) < 0 {
+            var r = 0;
+            if m[tb + 6] > 1 {
+                r = choose.index_groups(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * room, m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13], room, m[tb + 6]);
+            } else {
+                r = choose.index(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * room, m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13], room);
+            }
+            if r < 0 {
                 return err.fail(m, t, "session", text.lit(m, t, "a chosen list has no room for the entries chosen"));
             }
         } else {
@@ -144,6 +151,9 @@ pub fn choose_mask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], ses
 
 // Whether the `choose` record `tb` reads its scores at the session's repetition (a device session reads them back only then).
 pub fn choose_reads[&m](m: &!m [int], sess: int, tb: int) -> [] bool {
+    if m[tb + 6] > 1 {
+        return choose.reads_groups(m[sess + s_count()] + m[tb + t_span()] - 1, m[tb + 3], m[tb + 12], m[tb + 13], m[tb + 6]);
+    }
     return choose.reads(m[sess + s_count()] + m[tb + t_span()] - 1, m[tb + 3], m[tb + 12], m[tb + 13]);
 }
 
@@ -350,6 +360,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     let window_raw = mem.list(m);
     let save_raw = mem.list(m);
     let alias_raw = mem.list(m);
+    let share_raw = mem.list(m);
     // (name, stride, line, programs listed so far when it began): phase 0 is the session's own programs
     let phases = mem.list(m);
     mem.push(m, phases, mem.rec4(m, text.lit(m, t, ""), 1, 0, 0));
@@ -538,9 +549,11 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
                 }
                 mem.push(m, store_raw, mem.rec5(m, pn, an, mem.get(m, words, 2), truncate(blocks), lineno));
             } else if text.is(t, head, "choose") {
-                let listed = nw == 8 && text.is(t, mem.get(m, words, 7), "index");
-                if nw != 7 && !listed || !text.is(t, mem.get(m, words, 2), "by") {
-                    return bad(m, t, lineno, text.lit(m, t, "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index]"));
+                let listed = (nw == 8 || nw == 10) && text.is(t, mem.get(m, words, 7), "index");
+                let (okg, gv) = runcmd.number(m, t, mem.get(m, words, nw - 1));
+                let grouped = nw == 10 && text.is(t, mem.get(m, words, 8), "group") && okg && gv >= 2.0 && gv <= 65536.0 && float_of(truncate(gv)) == gv;
+                if nw != 7 && !listed || nw == 10 && !grouped || !text.is(t, mem.get(m, words, 2), "by") {
+                    return bad(m, t, lineno, text.lit(m, t, "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index [group G]], G 2 to 65536"));
                 }
                 let (pn, an) = dotted(m, t, mem.get(m, words, 1));
                 let (spn, san) = dotted(m, t, mem.get(m, words, 3));
@@ -556,6 +569,9 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
                 m[craw + 8] = 0;
                 if listed {
                     m[craw + 8] = 1;
+                }
+                if grouped {
+                    m[craw + 8] = truncate(gv);
                 }
                 var w = 4;
                 while w < 7 {
@@ -602,6 +618,10 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
                     return bad(m, t, lineno, text.lit(m, t, "alias takes PROGRAM.OUT on both sides"));
                 }
                 mem.push(m, alias_raw, mem.rec5(m, sp, sa, dp, da, lineno));
+            } else if text.is(t, head, "share") {
+                if phase.share_line(m, t, words, share_raw, lineno) < 0 {
+                    return 0 - 1;
+                }
             } else if text.is(t, head, "steps") {
                 if nw != 1 {
                     return bad(m, t, lineno, text.lit(m, t, "steps takes nothing"));
@@ -611,7 +631,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
                 }
                 steps = 1;
             } else {
-                return bad(m, t, lineno, text.f1(m, t, "`$` is not a directive (program, resident, link, input, answer, carry, table, store, window, choose, steps, save, alias, phase)", head));
+                return bad(m, t, lineno, text.f1(m, t, "`$` is not a directive (program, resident, link, input, answer, carry, table, store, window, choose, steps, save, alias, share, phase)", head));
             }
         }
     }
@@ -1017,6 +1037,11 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
         i = i + 1;
     }
 
+    // Shares (docs/resident.md section 35.1): a parameter of one phase that is the buffer of a resident one of another, and so may be carried to.
+    let shares = phase.shares(m, t, fm, progs, supplied, share_raw);
+    if shares < 0 {
+        return 0 - 1;
+    }
     // Carries: (source program, source param, destination program, destination param); the destination is a resident parameter listed at or before the source.
     let carries = mem.list(m);
     i = 0;
@@ -1111,9 +1136,10 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
         let g = mem.get(m, m[mem.get(m, progs, pi) + 2], ai);
         let sg = mem.get(m, m[mem.get(m, progs, sp) + 2], sa);
         let pst = phase.stride(m, phases, progs, pi);
-        if m[raw + 8] == 1 {
-            // a list: room in each row for every entry that can be chosen
-            if m[g + 3] % pst != 0 || m[sg + 3] % pst != 0 || m[g + 3] / pst < m[raw + 4] + m[raw + 5] + m[raw + 6] {
+        if m[raw + 8] >= 1 {
+            // a list: room in each row for every entry that can be chosen (of groups of G: G a group, and the G - 1 of the tail)
+            let gs = choose.per(m[raw + 8]);
+            if m[g + 3] % pst != 0 || m[sg + 3] % pst != 0 || m[g + 3] / pst < gs * (m[raw + 4] + m[raw + 5] + m[raw + 6]) + gs - 1 {
                 return bad(m, t, m[raw + 7], text.f2(m, t, "`$` has $ entries: a chosen list is a row for each of its phase's stride, with room for the largest taken, those at the start and those at the end", m[raw + 1], text.num(m, t, m[g + 3])));
             }
         } else if m[sg + 3] != m[g + 3] {
@@ -1386,7 +1412,8 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     if phase.answered(m, t, phases, progs, answers) < 0 {
         return 0 - 1;
     }
-    let sess = mem.rec(m, 13);
+    let sess = mem.rec(m, 14);
+    m[sess + phase.s_shares()] = shares;
     m[sess + s_phases()] = phases;
     m[sess + s_phase()] = 0;
     m[sess + s_progs()] = progs;

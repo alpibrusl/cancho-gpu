@@ -10,11 +10,12 @@
 # ple.value (D by PE, MXFP8), ple.nk.f32, ple.nq.f32 and ple.nc.f32 (the three norms' weights plus 1), ple.conv.f32 (4 rows of 4 D) and ple.zero.f32 (its 9 carried rows at the
 # start); mix.hc.norm.f32, mix.hc.down and mix.hc.up (MXFP8: the mixer before the head) and head (V by D, MXFP8);
 # a matrix NAME of MXFP8 is NAME.q8, NAME.s and NAME.g: its E4M3 codes as the store holds them, each block of 32's scale as an f32, and 1 a row (docs/qwen4.md section 16, P2).
-# The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8) and mask.f32
-# (T rows of T).
+# The run's (`qwen4_gpu run`): x0.f32 (NS rows of 4 D), ple.f32 (NS rows of PE: the n-gram rows the PLE's hash names), cos.f32 and sin.f32 (NS rows of QD / 8), gcos.f32 and
+# gsin.f32 (T / 4 rows of QD / 8: the angles of positions 0, 4, 8 ..). A full-attention layer's indexer reads a<i>.fa.ixq.f32, .fa.ixk.f32, .fa.iqn.f32 and .fa.ikn.f32
+# (`qwen4_gpu layers`, or `qwen4_gpu indexer` into a directory written before them).
 # GEN=1 (section 13, stage Q5a) is the step that generates: a request is `1 ID E0 ... E<PE-1>`, a step on the id ID whose n-gram rows are the PE numbers, and the answer the
 # id of the largest logit, the first of equal ones (with CAND=1 the sampler's candidates after it, section 15: KC chunk bases and KC * 64 logits; with ANS=1 the V logits last). It reads emb.f16 (V rows of D: the embedding matrix), rank.f32 (V - j at column j) and zmk.f32 (V zeros) of W too, and of X
-# only the angles and the mask.
+# only the angles (the mask is no longer read: section 18).
 # ANS=1 answers the streams after the last layer and the V logits; ANS=0 the last layer's K experts (the head still runs: for timing). SAVE=1 writes the streams after every
 # layer as $X/out<i>.f32, after the PLE as $X/ple_out.f32, and the logits as $X/logits.f32, at a checkpoint. F32= F16= I8= (empty) reads every file as text, and the sizes make
 # a small model: tests/qwen4_step.sh, in the gate.
@@ -31,6 +32,7 @@ const NQ = 16
 const NKV = 2
 const QD = 256
 text SC = 0.0625
+text ISC = 0.08838834764831845
 const NL = 40
 const FI = 4
 const PLE = 1
@@ -46,6 +48,17 @@ const SAVE = 0
 const GEN = 0
 const AG = 2
 const CAND = 0
+const PASS = 0
+const PB = 16
+# the indexer of a full-attention layer (docs/qwen4.md section 18): IXH query heads and a key head of IXD, scored at scale ISC; the ITOP groups of 4 positions with the largest
+# scores, and the tail; IK positions gathered for the attention (every one that can be chosen, a multiple of TS), IGB a threadgroup; the scores ITS a threadgroup
+const IXH = 4
+const IXD = 128
+const ITOP = 512
+const ITS = 64
+const IGB = 8
+const IK = (4 * ITOP + 3 + TS - 1) / TS * TS
+const PBM = 4
 const KC = 64
 const CB = 8
 const GB = 8
@@ -217,17 +230,47 @@ block attn(i)
         link H${2 * i}m.y -> A${i}vp.x
         resident A${i}vp.w $W/a$i.fa.v.f32 $F32
         store A${i}vp.y V$i $T
-        program A${i}as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$QD scale=$SC
+        # the indexer (section 18.2): its queries normed and rotated; its raw key into a roll; every group's key from the roll, normed and rotated at the group's first position;
+        # the groups' scores, by which the session chooses the positions the attention reads, gathered
+        program A${i}iq $CHX/matvec_rows.chx n=${IXH * IXD} k=$D
+        link H${2 * i}m.y -> A${i}iq.x
+        resident A${i}iq.w $W/a$i.fa.ixq.f32 $F32
+        program A${i}in $CHX/rmsnorm_rows.chx r=$IXH n=$IXD eps=0.000001
+        link A${i}iq.y -> A${i}in.x
+        resident A${i}in.w $W/a$i.fa.iqn.f32 $F32
+        program A${i}ir $CHX/rope.chx r=$IXH h=${QD / 8} p=${IXD - QD / 4}
+        link A${i}in.y -> A${i}ir.x
+        table A${i}ir.cs $X/cos.f32 $NS $F32
+        table A${i}ir.sn $X/sin.f32 $NS $F32
+        program A${i}ik $CHX/matvec_rows.chx n=$IXD k=$D
+        link H${2 * i}m.y -> A${i}ik.x
+        resident A${i}ik.w $W/a$i.fa.ixk.f32 $F32
+        store A${i}ik.y IK$i $T
+        program A${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
+        window A${i}gk.x IK$i
+        resident A${i}gk.nw $W/a$i.fa.ikn.f32 $F32
+        program A${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
+        link A${i}gk.y -> A${i}gr.x
+        resident A${i}gr.cs $X/gcos.f32 $F32
+        resident A${i}gr.sn $X/gsin.f32 $F32
+        program A${i}is $CHX/index_score_s.chx nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
+        link A${i}ir.y -> A${i}is.q
+        link A${i}gr.y -> A${i}is.k
+        program A${i}gv $CHX/gather_kv.chx t=$T n=$IK c=${NKV * QD} bn=$IGB
+        window A${i}gv.k K$i
+        window A${i}gv.v V$i
+        choose A${i}gv.ix by A${i}is.s $ITOP 0 0 index group 4
+        program A${i}as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$IK ts=$TS d=$QD scale=$SC
         link A${i}rq.y -> A${i}as.q
-        window A${i}as.k K$i
-        table A${i}as.mask $X/mask.f32 $T $F32 hold
-        program A${i}st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS
+        link A${i}gv.ko -> A${i}as.k
+        link A${i}gv.mk -> A${i}as.mask
+        program A${i}st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS
         link A${i}as.sc -> A${i}st.sc
-        program A${i}ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$QD
+        program A${i}ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS dw=16 d=$QD
         link A${i}as.sc -> A${i}ap.sc
         link A${i}st.m -> A${i}ap.m
         link A${i}st.z -> A${i}ap.z
-        window A${i}ap.v V$i
+        link A${i}gv.vo -> A${i}ap.v
         program A${i}ag $CHX/attn_gate_q.chx r=$NQ n=$QD
         link A${i}ap.o -> A${i}ag.o
         link A${i}qp.y -> A${i}ag.qg
@@ -306,6 +349,291 @@ block mlp(i)
     link H${2 * i + 1}v.y -> M${i}out.v
 end
 
+# PASS=1 (section 17, P4): the phase `pass` of stride PB, the step's layers for PB tokens of a prompt at once. Its programs are the step's with a Q in front and their pass forms
+# (the products of PB rows, PBM a threadgroup; the small kernels' _b forms; a token's experts a program each; the recurrences over the tokens in one launch, whose states are the
+# step's by `share`); its tables are the step's, spanned. It writes the step's caches and states and stops after the last layer: a prompt's token before the last chooses nothing.
+# A request is `pass 1 ID0 .. ID<PB-1> E...`: the PB ids and their PB rows of PE n-gram numbers (GEN=1), or `pass 1` with the run's tables. It answers the streams after the last
+# layer with ANS=1, else the last layer's experts.
+block pstreams(dst, i)
+    if i == 0
+        if GEN
+            link Qemb.o -> $dst
+        else
+            table $dst $X/x0.f32 $NS $F32 span
+        end
+    else
+        if i == PLE
+            link QPl.y -> $dst
+        else
+            link QM${i - 1}out.ho -> $dst
+        end
+    end
+end
+
+block phyper(h, pre)
+    program QH${h}n $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    resident QH${h}n.w $W/$pre.hc.norm.f32 $F32
+    program QH${h}d $CHX/matmul_mx8_pass.chx m=$PB n=$MD k=${4 * D} bm=$PBM
+    link QH${h}n.y -> QH${h}d.x
+    resident QH${h}d.wq $W/$pre.hc.down.q8 $I8
+    resident QH${h}d.ws $W/$pre.hc.down.s $F32
+    resident QH${h}d.wg $W/$pre.hc.down.g $F32
+    program QH${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
+    link QH${h}d.y -> QH${h}a.x
+    program QH${h}u $CHX/matmul_mx8_pass.chx m=$PB n=${4 * D} k=$MD bm=$PBM
+    link QH${h}a.y -> QH${h}u.x
+    resident QH${h}u.wq $W/$pre.hc.up.q8 $I8
+    resident QH${h}u.ws $W/$pre.hc.up.s $F32
+    resident QH${h}u.wg $W/$pre.hc.up.g $F32
+    program QH${h}m $CHX/hc_mix4_b.chx r=$PB n=$D bn=$BN
+    link QH${h}u.y -> QH${h}m.u
+    link QH${h}n.y -> QH${h}m.x
+    program QH${h}v $CHX/matvec_few_f16_b.chx r=$PB n=4 k=${4 * D}
+    link QH${h}n.y -> QH${h}v.x
+    resident QH${h}v.w $W/$pre.hc.inject.f16 $F16
+end
+
+block pple()
+    program QPk $CHX/matmul_mx8_pass.chx m=$PB n=${4 * D} k=$PE bm=$PBM
+    if GEN
+        link Qpe.y -> QPk.x
+    else
+        table QPk.x $X/ple.f32 $NS $F32 span
+    end
+    resident QPk.wq $W/ple.key.q8 $I8
+    resident QPk.ws $W/ple.key.s $F32
+    resident QPk.wg $W/ple.key.g $F32
+    program QPkn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link QPk.y -> QPkn.x
+    resident QPkn.w $W/ple.nk.f32 $F32
+    program QPv $CHX/matmul_mx8_pass.chx m=$PB n=$D k=$PE bm=$PBM
+    if GEN
+        link Qpe.y -> QPv.x
+    else
+        table QPv.x $X/ple.f32 $NS $F32 span
+    end
+    resident QPv.wq $W/ple.value.q8 $I8
+    resident QPv.ws $W/ple.value.s $F32
+    resident QPv.wg $W/ple.value.g $F32
+    program QPq $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link QM${PLE - 1}out.ho -> QPq.x
+    resident QPq.w $W/ple.nq.f32 $F32
+    program QPg $CHX/ple_gate_b.chx t=$PB n=$D r=$PR
+    link QPkn.y -> QPg.k
+    link QPq.y -> QPg.q
+    link QPv.y -> QPg.v
+    program QPn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link QPg.gv -> QPn.x
+    resident QPn.w $W/ple.nc.f32 $F32
+    program QPc $CHX/conv_step_d3_r${PB}.chx c=${4 * D}
+    link QPn.y -> QPc.x
+    share Pc.cs QPc.cs
+    resident QPc.cw $W/ple.conv.f32 $F32
+    carry QPc.ns -> QPc.cs
+    program QPl $CHX/add3.chx n=${4 * D * PB} bn=$BN
+    link QM${PLE - 1}out.ho -> QPl.a
+    link QPg.gv -> QPl.b
+    link QPc.y -> QPl.c
+end
+
+block pattn(i)
+    use phyper(2 * i, "a$i")
+    use pstreams("QH${2 * i}n.x", i)
+    if i % FI != FI - 1
+        program QA${i}qkv $CHX/matmul_mx8_pass.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}qkv.x
+        resident QA${i}qkv.wq $W/a$i.la.qkv.q8 $I8
+        resident QA${i}qkv.ws $W/a$i.la.qkv.s $F32
+        resident QA${i}qkv.wg $W/a$i.la.qkv.g $F32
+        program QA${i}zz $CHX/matmul_mx8_pass.chx m=$PB n=${2 * NK * 128} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}zz.x
+        resident QA${i}zz.wq $W/a$i.la.z.q8 $I8
+        resident QA${i}zz.ws $W/a$i.la.z.s $F32
+        resident QA${i}zz.wg $W/a$i.la.z.g $F32
+        program QA${i}pa $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}pa.x
+        resident QA${i}pa.w $W/a$i.la.a.f32 $F32
+        program QA${i}pb $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}pb.x
+        resident QA${i}pb.w $W/a$i.la.b.f32 $F32
+        program QA${i}cv $CHX/conv_step_r${PB}.chx c=${4 * NK * 128}
+        link QA${i}qkv.y -> QA${i}cv.x
+        share A${i}cv.cs QA${i}cv.cs
+        resident QA${i}cv.cw $W/a$i.la.conv.f32 $F32
+        carry QA${i}cv.ns -> QA${i}cv.cs
+        program QA${i}sp $CHX/qkv_split2_b.chx r=$PB nk=$NK
+        link QA${i}cv.y -> QA${i}sp.c
+        program QA${i}gt $CHX/gates_rows.chx m=$PB h=${2 * NK}
+        link QA${i}pa.y -> QA${i}gt.a
+        link QA${i}pb.y -> QA${i}gt.b
+        resident QA${i}gt.aa $W/a$i.la.aexp.f32 $F32
+        resident QA${i}gt.dtb $W/a$i.la.dtb.f32 $F32
+        program QA${i}ds $CHX/delta_step1_r${PB}.chx nk=${2 * NK}
+        share A${i}ds.s QA${i}ds.s
+        link QA${i}sp.qn -> QA${i}ds.q
+        link QA${i}sp.kn -> QA${i}ds.k
+        link QA${i}sp.v -> QA${i}ds.v
+        link QA${i}gt.g -> QA${i}ds.g
+        link QA${i}gt.bt -> QA${i}ds.bt
+        carry QA${i}ds.so -> QA${i}ds.s
+        program QA${i}gn $CHX/gated_norm_sig.chx h=${PB * 2 * NK} n=128 eps=0.000001
+        link QA${i}ds.y -> QA${i}gn.x
+        link QA${i}zz.y -> QA${i}gn.z
+        resident QA${i}gn.w $W/a$i.la.norm.f32 $F32
+        program QA${i}op $CHX/matmul_mx8_pass.chx m=$PB n=$D k=${2 * NK * 128} bm=$PBM
+        link QA${i}gn.y -> QA${i}op.x
+        resident QA${i}op.wq $W/a$i.la.out.q8 $I8
+        resident QA${i}op.ws $W/a$i.la.out.s $F32
+        resident QA${i}op.wg $W/a$i.la.out.g $F32
+    else
+        program QA${i}qp $CHX/matmul_rows_pass.chx m=$PB n=${2 * NQ * QD} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}qp.x
+        resident QA${i}qp.w $W/a$i.fa.q.f32 $F32
+        program QA${i}qn $CHX/qnorm.chx r=${PB * NQ} n=$QD eps=0.000001
+        link QA${i}qp.y -> QA${i}qn.x
+        resident QA${i}qn.w $W/a$i.fa.qn.f32 $F32
+        program QA${i}rq $CHX/rope_rows.chx m=$PB r=$NQ h=${QD / 8} p=${QD - QD / 4}
+        link QA${i}qn.y -> QA${i}rq.x
+        table QA${i}rq.cs $X/cos.f32 $NS $F32 span
+        table QA${i}rq.sn $X/sin.f32 $NS $F32 span
+        program QA${i}kp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}kp.x
+        resident QA${i}kp.w $W/a$i.fa.k.f32 $F32
+        program QA${i}kn $CHX/rmsnorm_rows.chx r=${PB * NKV} n=$QD eps=0.000001
+        link QA${i}kp.y -> QA${i}kn.x
+        resident QA${i}kn.w $W/a$i.fa.kn.f32 $F32
+        program QA${i}rk $CHX/rope_rows.chx m=$PB r=$NKV h=${QD / 8} p=${QD - QD / 4}
+        link QA${i}kn.y -> QA${i}rk.x
+        table QA${i}rk.cs $X/cos.f32 $NS $F32 span
+        table QA${i}rk.sn $X/sin.f32 $NS $F32 span
+        store QA${i}rk.y K$i $T
+        program QA${i}vp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}vp.x
+        resident QA${i}vp.w $W/a$i.fa.v.f32 $F32
+        store QA${i}vp.y V$i $T
+        # the step's indexer for PB tokens: their raw keys stored first, so that the group keys are of the roll after them; a row chooses among the groups complete to it
+        program QA${i}iq $CHX/matmul_rows_pass.chx m=$PB n=${IXH * IXD} k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}iq.x
+        resident QA${i}iq.w $W/a$i.fa.ixq.f32 $F32
+        program QA${i}in $CHX/rmsnorm_rows.chx r=${PB * IXH} n=$IXD eps=0.000001
+        link QA${i}iq.y -> QA${i}in.x
+        resident QA${i}in.w $W/a$i.fa.iqn.f32 $F32
+        program QA${i}ir $CHX/rope_rows.chx m=$PB r=$IXH h=${QD / 8} p=${IXD - QD / 4}
+        link QA${i}in.y -> QA${i}ir.x
+        table QA${i}ir.cs $X/cos.f32 $NS $F32 span
+        table QA${i}ir.sn $X/sin.f32 $NS $F32 span
+        program QA${i}ik $CHX/matmul_rows_pass.chx m=$PB n=$IXD k=$D bm=$PBM
+        link QH${2 * i}m.y -> QA${i}ik.x
+        resident QA${i}ik.w $W/a$i.fa.ixk.f32 $F32
+        store QA${i}ik.y IK$i $T
+        program QA${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
+        window QA${i}gk.x IK$i
+        resident QA${i}gk.nw $W/a$i.fa.ikn.f32 $F32
+        program QA${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
+        link QA${i}gk.y -> QA${i}gr.x
+        resident QA${i}gr.cs $X/gcos.f32 $F32
+        resident QA${i}gr.sn $X/gsin.f32 $F32
+        program QA${i}is $CHX/index_score_bs.chx r=$PB nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
+        link QA${i}ir.y -> QA${i}is.q
+        link QA${i}gr.y -> QA${i}is.k
+        program QA${i}gv $CHX/gather_kv.chx t=$T n=${PB * IK} c=${NKV * QD} bn=$IGB
+        window QA${i}gv.k K$i
+        window QA${i}gv.v V$i
+        choose QA${i}gv.ix by QA${i}is.s $ITOP 0 0 index group 4
+        program QA${i}as $CHX/attention_scores_pgs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK ts=$TS d=$QD scale=$SC
+        link QA${i}rq.y -> QA${i}as.q
+        link QA${i}gv.ko -> QA${i}as.k
+        link QA${i}gv.mk -> QA${i}as.mask
+        program QA${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$IK cs=$TS
+        link QA${i}as.sc -> QA${i}st.sc
+        program QA${i}ap $CHX/attention_pvl_pg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS dw=16 d=$QD
+        link QA${i}as.sc -> QA${i}ap.sc
+        link QA${i}st.m -> QA${i}ap.m
+        link QA${i}st.z -> QA${i}ap.z
+        link QA${i}gv.vo -> QA${i}ap.v
+        program QA${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
+        link QA${i}ap.o -> QA${i}ag.o
+        link QA${i}qp.y -> QA${i}ag.qg
+        program QA${i}op $CHX/matmul_mx8_pass.chx m=$PB n=$D k=${NQ * QD} bm=$PBM
+        link QA${i}ag.y -> QA${i}op.x
+        resident QA${i}op.wq $W/a$i.fa.o.q8 $I8
+        resident QA${i}op.ws $W/a$i.fa.o.s $F32
+        resident QA${i}op.wg $W/a$i.fa.o.g $F32
+    end
+    program QA${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
+    use pstreams("QA${i}out.h", i)
+    link QA${i}op.y -> QA${i}out.y
+    link QH${2 * i}v.y -> QA${i}out.v
+end
+
+block pmlp(i)
+    use phyper(2 * i + 1, "m$i")
+    link QA${i}out.ho -> QH${2 * i + 1}n.x
+    program QM${i}rt $CHX/matmul_rows_pass.chx m=$PB n=$NE k=$D bm=$PBM
+    link QH${2 * i + 1}m.y -> QM${i}rt.x
+    resident QM${i}rt.w $W/m$i.route.f32 $F32
+    program QM${i}rk $CHX/moe_rank_b.chx r=$PB nq=${NE / 64}
+    link QM${i}rt.y -> QM${i}rk.yc
+    link QM${i}rt.y -> QM${i}rk.yr
+    resident QM${i}rk.ic $W/m$i.ar.f32 $F32
+    resident QM${i}rk.ir $W/m$i.ar.f32 $F32
+    program QM${i}pk $CHX/moe_soft_b.chx r=$PB n=$NE k=$K
+    link QM${i}rk.cnt -> QM${i}pk.cnt
+    link QM${i}rt.y -> QM${i}pk.lg
+    resident QM${i}pk.ar $W/m$i.ar.f32 $F32
+    resident QM${i}pk.sl $W/m$i.sl.f32 $F32
+    # a token's K experts, two programs a token (section 17.2): its row of the router's choice picks them
+    repeat b in 0 .. PB
+        program QM${i}eg$b $CHX/expert${K}_gu_fp4_b.chx r=$PB b=$b n=$EH k=$D ne=$NE
+        link QH${2 * i + 1}m.y -> QM${i}eg$b.x
+        resident QM${i}eg$b.q $W/m$i.ex.gu.q4 $I8
+        resident QM${i}eg$b.s $W/m$i.ex.gu.s $I8
+        resident QM${i}eg$b.g $W/m$i.ex.gu.g $F32
+        link QM${i}pk.idx -> QM${i}eg$b.sel
+        program QM${i}ed$b $CHX/expert${K}_down_fp4_b.chx r=$PB b=$b n=$D k=$EH ne=$NE
+        link QM${i}eg$b.y -> QM${i}ed$b.a
+        resident QM${i}ed$b.q $W/m$i.ex.down.q4 $I8
+        resident QM${i}ed$b.s $W/m$i.ex.down.s $I8
+        resident QM${i}ed$b.g $W/m$i.ex.down.g $F32
+        link QM${i}pk.wt -> QM${i}ed$b.wt
+        resident QM${i}ed$b.m $W/m$i.zero_d.f32 $F32
+        link QM${i}pk.idx -> QM${i}ed$b.sel
+    end
+    program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
+    repeat b in 0 .. PB
+        link QM${i}ed$b.mo -> QM${i}ec.y$b
+    end
+    program QM${i}sg $CHX/matmul_mx8_pass.chx m=$PB n=$EH k=$D bm=$PBM
+    link QH${2 * i + 1}m.y -> QM${i}sg.x
+    resident QM${i}sg.wq $W/m$i.sh.gate.q8 $I8
+    resident QM${i}sg.ws $W/m$i.sh.gate.s $F32
+    resident QM${i}sg.wg $W/m$i.sh.gate.g $F32
+    program QM${i}su $CHX/matmul_mx8_pass.chx m=$PB n=$EH k=$D bm=$PBM
+    link QH${2 * i + 1}m.y -> QM${i}su.x
+    resident QM${i}su.wq $W/m$i.sh.up.q8 $I8
+    resident QM${i}su.ws $W/m$i.sh.up.s $F32
+    resident QM${i}su.wg $W/m$i.sh.up.g $F32
+    program QM${i}sa $CHX/swiglu.chx n=${PB * EH}
+    link QM${i}sg.y -> QM${i}sa.g
+    link QM${i}su.y -> QM${i}sa.u
+    program QM${i}sd $CHX/matmul_mx8_pass.chx m=$PB n=$D k=$EH bm=$PBM
+    link QM${i}sa.y -> QM${i}sd.x
+    resident QM${i}sd.wq $W/m$i.sh.down.q8 $I8
+    resident QM${i}sd.ws $W/m$i.sh.down.s $F32
+    resident QM${i}sd.wg $W/m$i.sh.down.g $F32
+    program QM${i}sv $CHX/matvec_few_f16_b.chx r=$PB n=1 k=$D
+    link QH${2 * i + 1}m.y -> QM${i}sv.x
+    resident QM${i}sv.w $W/m$i.sh.gate1.f16 $F16
+    program QM${i}ms $CHX/axpy_gate_b.chx r=$PB n=$D bn=$BN
+    link QM${i}ec.o -> QM${i}ms.m
+    link QM${i}sd.y -> QM${i}ms.y
+    link QM${i}sv.y -> QM${i}ms.v
+    program QM${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
+    link QA${i}out.ho -> QM${i}out.h
+    link QM${i}ms.mo -> QM${i}out.y
+    link QH${2 * i + 1}v.y -> QM${i}out.v
+end
+
 # GEN=1 (section 13): the request's first number is the step's id, which picks its row of the embedding matrix, and the next PE are its n-gram rows
 if GEN
     program cur $CHX/copy_rows.chx n=1 d=1
@@ -376,6 +704,31 @@ if SAVE
     end
     save head.y $X/logits.f32 $F32
 end
+if PASS
+    phase pass $PB
+    # GEN=1: the request's PB ids pick the embedding's rows, a program a token, and its PB rows of PE n-gram numbers follow
+    if GEN
+        program Qcur $CHX/copy_rows.chx n=$PB d=1
+        input Qcur.x
+        repeat b in 0 .. PB
+            program Qe$b $CHX/emb_streams.chx n=$D r=4
+            table Qe$b.x $W/emb.f16 $V $F16 by Qcur.y $b
+        end
+        program Qemb $CHX/rows_cat${PB}.chx n=${4 * D} bn=$BN
+        repeat b in 0 .. PB
+            link Qe$b.y -> Qemb.y$b
+        end
+        program Qpe $CHX/copy_rows.chx n=$PB d=$PE
+        input Qpe.x
+    end
+    repeat i in 0 .. NL
+        if i == PLE
+            use pple()
+        end
+        use pattn(i)
+        use pmlp(i)
+    end
+end
 steps
 # GEN=1 answers the id the step chose, and with ANS=1 the V logits after it
 if GEN
@@ -393,5 +746,13 @@ else
         answer head.y
     else
         answer M${NL - 1}pk.idx
+    end
+end
+# PASS=1: a pass answers the streams after the last layer (ANS=1) or the last layer's experts, PB tokens'
+if PASS
+    if ANS
+        answer QM${NL - 1}out.ho
+    else
+        answer QM${NL - 1}pk.idx
     end
 end

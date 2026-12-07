@@ -1,0 +1,102 @@
+// Written by scripts/gen-qwen4-kernels.sh: do not edit. conv_step_d3.chx over the 4 tokens of a pass, in order, in one launch (docs/qwen4.md section 17.2b): token t's output is
+// what conv_step_d3.chx gives it after the tokens before it, with the same sums in the same order; ns is the last 9 rows of (cs, x), stored after every load of cs, so ns may be cs's buffer.
+algo conv_step_d3_r4(c)
+  in  x:  f32[4, c]
+  in  cs: f32[9, c]
+  in  cw: f32[4, c]
+  out y:  f32[4, c]
+  out ns: f32[9, c]
+  tile bc
+{
+  grid i over c / bc
+  let a0r = load cs[0, i * bc ; 1, bc]
+  let b0r = load cs[3, i * bc ; 1, bc]
+  let d0r = load cs[6, i * bc ; 1, bc]
+  let x0r = load x[0, i * bc ; 1, bc]
+  let w0a = load cw[0, i * bc ; 1, bc]
+  let w0b = load cw[1, i * bc ; 1, bc]
+  let w0c = load cw[2, i * bc ; 1, bc]
+  let w0d = load cw[3, i * bc ; 1, bc]
+  let a0 = a0r * w0a
+  let b0 = b0r * w0b
+  let d0 = d0r * w0c
+  let e0 = x0r * w0d
+  let ab0 = a0 + b0
+  let de0 = d0 + e0
+  let t0 = ab0 + de0
+  let sg0 = sigmoid &t0
+  store t0 * sg0 -> y[0, i * bc]
+  let a1r = load cs[1, i * bc ; 1, bc]
+  let b1r = load cs[4, i * bc ; 1, bc]
+  let d1r = load cs[7, i * bc ; 1, bc]
+  let x1r = load x[1, i * bc ; 1, bc]
+  let w1a = load cw[0, i * bc ; 1, bc]
+  let w1b = load cw[1, i * bc ; 1, bc]
+  let w1c = load cw[2, i * bc ; 1, bc]
+  let w1d = load cw[3, i * bc ; 1, bc]
+  let a1 = a1r * w1a
+  let b1 = b1r * w1b
+  let d1 = d1r * w1c
+  let e1 = x1r * w1d
+  let ab1 = a1 + b1
+  let de1 = d1 + e1
+  let t1 = ab1 + de1
+  let sg1 = sigmoid &t1
+  store t1 * sg1 -> y[1, i * bc]
+  let a2r = load cs[2, i * bc ; 1, bc]
+  let b2r = load cs[5, i * bc ; 1, bc]
+  let d2r = load cs[8, i * bc ; 1, bc]
+  let x2r = load x[2, i * bc ; 1, bc]
+  let w2a = load cw[0, i * bc ; 1, bc]
+  let w2b = load cw[1, i * bc ; 1, bc]
+  let w2c = load cw[2, i * bc ; 1, bc]
+  let w2d = load cw[3, i * bc ; 1, bc]
+  let a2 = a2r * w2a
+  let b2 = b2r * w2b
+  let d2 = d2r * w2c
+  let e2 = x2r * w2d
+  let ab2 = a2 + b2
+  let de2 = d2 + e2
+  let t2 = ab2 + de2
+  let sg2 = sigmoid &t2
+  store t2 * sg2 -> y[2, i * bc]
+  let a3r = load cs[3, i * bc ; 1, bc]
+  let b3r = load cs[6, i * bc ; 1, bc]
+  let d3r = load x[0, i * bc ; 1, bc]
+  let x3r = load x[3, i * bc ; 1, bc]
+  let w3a = load cw[0, i * bc ; 1, bc]
+  let w3b = load cw[1, i * bc ; 1, bc]
+  let w3c = load cw[2, i * bc ; 1, bc]
+  let w3d = load cw[3, i * bc ; 1, bc]
+  let a3 = a3r * w3a
+  let b3 = b3r * w3b
+  let d3 = d3r * w3c
+  let e3 = x3r * w3d
+  let ab3 = a3 + b3
+  let de3 = d3 + e3
+  let t3 = ab3 + de3
+  let sg3 = sigmoid &t3
+  store t3 * sg3 -> y[3, i * bc]
+  let n0 = load cs[4, i * bc ; 1, bc]
+  let n1 = load cs[5, i * bc ; 1, bc]
+  let n2 = load cs[6, i * bc ; 1, bc]
+  let n3 = load cs[7, i * bc ; 1, bc]
+  let n4 = load cs[8, i * bc ; 1, bc]
+  let n5 = load x[0, i * bc ; 1, bc]
+  let n6 = load x[1, i * bc ; 1, bc]
+  let n7 = load x[2, i * bc ; 1, bc]
+  let n8 = load x[3, i * bc ; 1, bc]
+  store n0 -> ns[0, i * bc]
+  store n1 -> ns[1, i * bc]
+  store n2 -> ns[2, i * bc]
+  store n3 -> ns[3, i * bc]
+  store n4 -> ns[4, i * bc]
+  store n5 -> ns[5, i * bc]
+  store n6 -> ns[6, i * bc]
+  store n7 -> ns[7, i * bc]
+  store n8 -> ns[8, i * bc]
+}
+
+schedule conv_step_d3_r4 for apple-m-series { threads 256 bc 256 }
+schedule conv_step_d3_r4 for nvidia-ada     { threads 256 bc 256 }
+schedule conv_step_d3_r4 for amd-cdna3      { threads 256 bc 256 }

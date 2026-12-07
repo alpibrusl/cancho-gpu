@@ -1,0 +1,33 @@
+// ple_gate.chx for t tokens at once (docs/qwen4.md section 17, P4): token b's rows of k, q and v; r is n^-1/2 as in ple_gate.chx. A stream of a token a threadgroup.
+algo ple_gate_b(t, n, r)
+  in  k:  f32[t, 4 * n]
+  in  q:  f32[t, 4 * n]
+  in  v:  f32[t, n]
+  out gv: f32[t, 4 * n]
+{
+  grid s over 4, b over t
+  let kt = load k[b, s * n ; 1, n]
+  let qt = load q[b, s * n ; 1, n]
+  let pr = kt * qt
+  let dt = rowsum pr
+  let g  = dt * r
+  let st = step &g
+  let s2 = st * 2
+  let sn = s2 - 1
+  let ab = g * &sn
+  let z  = zeros f32[1]
+  let na = z - &ab
+  let df = na + 0.000001
+  let rl = relu df
+  let mx = ab + rl
+  let rs = rsqrt &mx
+  let sq = mx * rs
+  let sg = sq * sn
+  let gt = sigmoid sg
+  let vt = load v[b, 0 ; 1, n]
+  store vt * gt -> gv[b, s * n]
+}
+
+schedule ple_gate_b for apple-m-series { threads 256 }
+schedule ple_gate_b for nvidia-ada     { threads 256 }
+schedule ple_gate_b for amd-cdna3      { threads 256 }

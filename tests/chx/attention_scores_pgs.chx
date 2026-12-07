@@ -1,0 +1,22 @@
+// attention_scores_pg.chx with the scale a parameter (docs/qwen4.md section 18.2): the r rows of a pass each have their own t keys, row b's the rows b * t .. (b + 1) * t of k,
+// which gather_kv.chx wrote from the positions the session chose for that row.
+//
+//     sc = q k^T * scale + mask        (Qwen4's heads are 256 wide: scale = 0.0625)
+algo attention_scores_pgs(r, nkv, g, t, ts, d, scale)
+  in  q:    f32[r * nkv * g, d]
+  in  k:    f32[r * t, nkv * d]
+  in  mask: f32[r, t]
+  out sc:   f32[r * nkv * g, t]
+{
+  grid h over nkv, sp over t / ts, b over r
+  let qt = load q[(b * nkv + h) * g, 0 ; g, d]
+  let kt = load k[b * t + sp * ts, h * d ; ts, d]
+  let s  = matmul_nt qt kt
+  let sd = s * scale
+  let mk = load mask[b, sp * ts ; 1, ts]
+  store sd + mk -> sc[(b * nkv + h) * g, sp * ts]
+}
+
+schedule attention_scores_pgs for apple-m-series { threads 512 }
+schedule attention_scores_pgs for nvidia-ada     { threads 128 }
+schedule attention_scores_pgs for amd-cdna3      { threads 128 }

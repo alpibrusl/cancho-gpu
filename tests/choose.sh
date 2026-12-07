@@ -8,6 +8,9 @@
 #     choose P.PARAM by Q.OUT TOP FIRST LAST index
 # (docs/kolibri.md section 23) writes the same choice as a list: the entries the mask leaves at 0, their numbers rising, and -1 in the rest of P.PARAM's room. Held to the list
 # awk makes of its own mask.
+#     choose P.PARAM by Q.OUT TOP FIRST LAST index group G
+# (docs/qwen4.md section 18.2): Q.OUT holds the scores of groups of G entries; the list is the entries of the groups chosen among the complete ones ((j + 1) / G of them, TOP, FIRST
+# and LAST counted in groups), then the tail g * ((j + 1) / G) .. j, then -1. awk sorts the complete groups as it sorts entries above, and writes the list itself.
 set -u
 cd "$(dirname "$0")/.."
 B="${1:-build/cancho-gpu-session}"
@@ -90,9 +93,44 @@ runlist 16 5 0 3 8 "the 5 largest and the last 3"
 runlist 16 1 0 0 1 "the one largest: a list of one"
 zeros 5 > "$T/z5.txt"; zeros 6 > "$T/z6.txt"
 refused "a list with less room than can be chosen" "with room for the largest taken, those at the start and those at the end" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=5" "resident b.w $T/z5.txt" "choose b.d by a.wo 3 1 2 index" steps "answer b.wo"
-refused "an eighth word that is not index" "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index]" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=6" "resident b.w $T/z6.txt" "choose b.d by a.wo 3 1 2 list" steps "answer b.wo"
-refused "a ninth word" "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index]" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=6" "resident b.w $T/z6.txt" "choose b.d by a.wo 3 1 2 index index" steps "answer b.wo"
+refused "an eighth word that is not index" "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index [group G]]" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=6" "resident b.w $T/z6.txt" "choose b.d by a.wo 3 1 2 list" steps "answer b.wo"
+refused "a ninth word" "choose PROGRAM.PARAM by PROGRAM.OUT TOP FIRST LAST [index [group G]]" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=6" "resident b.w $T/z6.txt" "choose b.d by a.wo 3 1 2 index index" steps "answer b.wo"
 out=$(printf '16\n1\n' | "$B" "$T/c.session" 2>&1 > /dev/null | head -c 300)
 case "$out" in "error[session]: a chosen mask has 16 entries: repetition 16 is past them"*) echo "ok   a step past the scores of a list: refused" ;; *) echo "FAIL a step past a list's scores: \`$out\`"; fail=1 ;; esac
+# --- the choice of groups
+gscores() { awk -v n="$1" -v ng="$2" 'BEGIN { for (s = 0; s < n; s++) { for (c = 0; c < ng; c++) { v = (s % 5 == 3) ? 2 : ((s % 5 == 4) ? ng - c : (c * 7 + s * 13 + int(c * s / 3)) % 4); printf "%d ", v } printf "\n" } }'; }
+gwant() { # G, top, first, last, room, the scores' file: a line a step, a list of the step's entries
+  awk -v G="$1" -v top="$2" -v first="$3" -v last="$4" -v room="$5" '{ j = NR - 1; cg = int((j + 1) / G); for (c = 0; c < cg; c++) m[c] = 1
+    if (cg > top + first + last) { k = 0; for (c = first; c <= cg - 1 - last; c++) { m[c] = 0; idx[k] = c; val[k] = $(c + 1); k++ }
+      for (a = 1; a < k; a++) { i = idx[a]; v = val[a]; b = a - 1; while (b >= 0 && val[b] < v) { idx[b + 1] = idx[b]; val[b + 1] = val[b]; b-- } idx[b + 1] = i; val[b + 1] = v }
+      for (a = 0; a < top; a++) m[idx[a]] = 1 }
+    w = 0; out = ""; for (c = 0; c < cg; c++) if (m[c]) for (e = 0; e < G; e++) { out = out (w ? " " : "") (G * c + e); w++ }
+    for (p = G * cg; p <= j; p++) { out = out (w ? " " : "") p; w++ }
+    for (; w < room; w++) out = out (w ? " " : "") "-1"; printf "%s;", out }' "$6"; }
+rungroups() { # G, groups, top, first, last, room, name: G * groups steps, a row of scores of the groups a step
+  n=$(($1 * $2)); gscores "$n" "$2" > "$T/sc.txt"; zeros "$2" > "$T/z.txt"; zeros "$6" > "$T/zr.txt"
+  printf 'program a %s/step_add.chx n=%s\nresident a.w %s/z.txt\ntable a.d %s/sc.txt %s\nprogram b %s/step_add.chx n=%s\nresident b.w %s/zr.txt\nchoose b.d by a.wo %s %s %s index group %s\nsteps\nanswer b.wo\n' "$CHX" "$2" "$T" "$T" "$n" "$CHX" "$6" "$T" "$3" "$4" "$5" "$1" > "$T/c.session"
+  i=0; while [ $i -lt "$n" ]; do echo 1; i=$((i + 1)); done | "$B" "$T/c.session" 2> "$T/err.txt" | awk '{ for (i = 1; i <= NF; i++) printf "%s%d", (i > 1 ? " " : ""), $i; printf ";" }' > "$T/got.txt"
+  gwant "$1" "$3" "$4" "$5" "$6" "$T/sc.txt" > "$T/want.txt"
+  if cmp -s "$T/got.txt" "$T/want.txt" && [ -s "$T/got.txt" ]; then echo "ok   $7"; else echo "FAIL $7: $(head -c 300 "$T/err.txt") got $(cut -c1-300 "$T/got.txt") wanted $(cut -c1-300 "$T/want.txt")"; fail=1; fi
+}
+rungroups 4 16 3 0 0 15 "groups of 4, 64 steps of 16 scores, the 3 largest complete groups and the tail: awk's list at every step (none complete, all of them, a choice; a tail of 0 to 3)"
+rungroups 4 16 2 1 1 19 "the 2 largest, the first group and the last, room for 19"
+rungroups 2 16 5 0 0 11 "groups of 2, the 5 largest"
+rungroups 3 10 1 0 0 5 "groups of 3, the one largest: a list of a group and a tail of up to 2"
+# the cases must choose: of the first case's steps, some where every complete group is taken and some where the scores decide; and a tie at the edge among the latter
+gscores 64 16 > "$T/sc.txt"
+ties=$(awk '{ j = NR - 1; cg = int((j + 1) / 4); if (cg <= 3) { a++; next } c = 0; for (i = 1; i <= cg; i++) v[i] = $i; for (i = 1; i <= cg; i++) for (k = i + 1; k <= cg; k++) if (v[k] > v[i]) { x = v[i]; v[i] = v[k]; v[k] = x } if (v[3] == v[4]) t++; else u++ } END { print a + 0, t + 0, u + 0 }' "$T/sc.txt")
+case "$ties" in "0 "*|*" 0 "*|*" 0") echo "FAIL the first case's steps (all taken, a tie at the edge, none): $ties"; fail=1 ;; *) echo "ok   of the first case's steps, all taken / a tie at the edge / no tie: $ties" ;; esac
+scores 16 > "$T/sc.txt"; zeros 16 > "$T/z.txt"; zeros 14 > "$T/z14.txt"
+refused "a list of groups with less room than can be chosen" "with room for the largest taken" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=14" "resident b.w $T/z14.txt" "choose b.d by a.wo 3 0 0 index group 4" steps "answer b.wo"
+refused "a group of one" "[index [group G]], G 2 to 65536" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=14" "resident b.w $T/z14.txt" "choose b.d by a.wo 3 0 0 index group 1" steps "answer b.wo"
+refused "a group that is no whole number" "[index [group G]], G 2 to 65536" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=14" "resident b.w $T/z14.txt" "choose b.d by a.wo 3 0 0 index group 2.5" steps "answer b.wo"
+refused "group without index" "[index [group G]], G 2 to 65536" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=14" "resident b.w $T/z14.txt" "choose b.d by a.wo 3 0 0 list group 4" steps "answer b.wo"
+refused "a group of no size" "[index [group G]], G 2 to 65536" "$A" "$AW" "$AD" "program b $CHX/step_add.chx n=14" "resident b.w $T/z14.txt" "choose b.d by a.wo 3 0 0 index group" steps "answer b.wo"
+scores 16 > "$T/sc.txt"; zeros 16 > "$T/z.txt"; zeros 15 > "$T/zr.txt"
+printf 'program a %s/step_add.chx n=16\nresident a.w %s/z.txt\ntable a.d %s/sc.txt 16\nprogram b %s/step_add.chx n=15\nresident b.w %s/zr.txt\nchoose b.d by a.wo 3 0 0 index group 4\nsteps\nanswer b.wo\n' "$CHX" "$T" "$T" "$CHX" "$T" > "$T/c.session"
+out=$(printf 'seek 64\n1\n' | "$B" "$T/c.session" 2>&1 > /dev/null | head -c 300)
+case "$out" in "error[session]: a chosen mask has 64 entries: repetition 64 is past them"*) echo "ok   a step past the entries of 16 groups of 4: refused" ;; *) echo "FAIL a step past the groups' entries: \`$out\`"; fail=1 ;; esac
 if [ $fail -ne 0 ]; then echo "FAIL choose"; exit 1; fi
 echo "choose: ok"
