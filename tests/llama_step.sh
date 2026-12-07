@@ -6,7 +6,9 @@
 #
 #   * greedy from a prompt of 6 ids, 4 steps more: the id each step chose, and the logits of the last step;
 #   * the phase `pass`: 16 prompt ids a request, then the 17th a step, then 3 more steps: the same ids as awk's steps one at a time;
-#   * what must not pass: the offsets left out (OFF=0), and the attention's scale of another head size (SC of 128 for heads of 32).
+#   * what must not pass: the offsets left out (OFF=0), and the attention's scale of another head size (SC of 128 for heads of 32);
+#   * Q4=1 (section 12): the matrices llama.cpp's Q4_K_M rule leaves Q4_K as two codes a byte with an f32 scale and offset a 32 (for two layers: layer 0's q, k and v and `down`, and
+#     `o`, `gate`, `up` of both; the rest, and the head, the form above), greedy and the pass against awk again; and the 4-bit weights read as Q4=0 must not pass.
 #
 # LSTEP_MODEL=<file> runs another model file (a mutant, by hand). LSTEP_KEEP=<directory> keeps the run's files.
 set -eu
@@ -18,8 +20,9 @@ fail=0
 CHX=$(pwd)/tests/chx
 NL=2 D=64 NQ=4 NKV=2 HD=32 F=96 V=128 TT=64 PB=16 NS=80
 EPS=0.00001 SC=0.1767766952966369
-mkdir "$T/w" "$T/x"
-awk -v W="$T/w" -v X="$T/x" -v NL=$NL -v D=$D -v NQ=$NQ -v NKV=$NKV -v HD=$HD -v F=$F -v V=$V -v TT=$TT -v NS=$NS -v PB=$PB -v EPS=$EPS -v SC=$SC '
+mkdir "$T/w" "$T/x" "$T/w4" "$T/x4"
+gen() { # the weights' directory, the tables' and answers' directory, Q4
+awk -v W="$1" -v X="$2" -v Q4="$3" -v NL=$NL -v D=$D -v NQ=$NQ -v NKV=$NKV -v HD=$HD -v F=$F -v V=$V -v TT=$TT -v NS=$NS -v PB=$PB -v EPS=$EPS -v SC=$SC '
 # a matrix (number m) of n rows of k: code, scale and offset of its group of 16, and the weight they make
 function cd(m, r, c) { return (r * 7 + c * 11 + m * 13) % 15 - 7 }
 function sc(m, r, g) { return (1 + (r + g + m) % 3) / 64 }
@@ -31,6 +34,19 @@ function emit(name, m, n, k,   r, c, f) {
   f = W "/" name ".c"; for (r = 0; r < n; r++) for (c = 0; c < k / 16; c++) printf "%.17g ", of(m, r, c) > f; printf "\n" > f; close(f)
   for (r = 0; r < n; r++) for (c = 0; c < k; c++) MW[m, r, c] = wt(m, r, c)
 }
+# the 4-bit form: codes 0 .. 15 two a byte (the low nibble first, as a signed byte), a scale and an offset a 32; the weight (code - 8) scale + offset
+function cd4(m, r, c) { return (r * 7 + c * 11 + m * 13) % 16 }
+function sc4(m, r, g) { return (1 + (r + 2 * g + m) % 3) / 64 }
+function of4(m, r, g) { return ((r * 5 + g * 3 + m) % 7 - 3) / 128 }
+function emit4(name, m, n, k,   r, c, f, b) {
+  f = W "/" name ".q4"; for (r = 0; r < n; r++) for (c = 0; c < k; c += 2) { b = cd4(m, r, c) + 16 * cd4(m, r, c + 1); printf "%d ", (b > 127 ? b - 256 : b) > f } printf "\n" > f; close(f)
+  f = W "/" name ".s"; for (r = 0; r < n; r++) for (c = 0; c < k / 32; c++) printf "%.17g ", sc4(m, r, c) > f; printf "\n" > f; close(f)
+  f = W "/" name ".c"; for (r = 0; r < n; r++) for (c = 0; c < k / 32; c++) printf "%.17g ", of4(m, r, c) > f; printf "\n" > f; close(f)
+  for (r = 0; r < n; r++) for (c = 0; c < k; c++) MW[m, r, c] = (cd4(m, r, c) - 8) * sc4(m, r, int(c / 32)) + of4(m, r, int(c / 32))
+}
+# use_more_bits of llama.cpp, as the model file computes it
+function mb(l) { return l < int(NL / 8) || l >= int(7 * NL / 8) || (l - int(NL / 8)) % 3 == 2 }
+function any(name, m, n, k, four) { if (four) emit4(name, m, n, k); else emit(name, m, n, k) }
 function nw(m, c) { return 1 + ((c * 5 + m * 3) % 9 - 4) / 16 }
 function vec(name, m, n,   c, f) { f = W "/" name; for (c = 0; c < n; c++) { printf "%.17g ", nw(m, c) > f; NW[m, c] = nw(m, c) } printf "\n" > f; close(f) }
 function fill(name, n, v,   c, f) { f = W "/" name; for (c = 0; c < n; c++) printf "%s ", v > f; printf "\n" > f; close(f) }
@@ -61,8 +77,8 @@ function step(s, id,   c, l, h, i, j, t, g, hh, kv, q2, mx, z, best, bv, x, a, q
 BEGIN {
   for (l = 0; l < NL; l++) {
     vec("a" l ".norm.f32", 100 + l, D); vec("m" l ".norm.f32", 200 + l, D)
-    emit("a" l ".qkv", 10 * l + 1, (NQ + 2 * NKV) * HD, D); emit("a" l ".o", 10 * l + 2, D, NQ * HD)
-    emit("m" l ".gate", 10 * l + 3, F, D); emit("m" l ".up", 10 * l + 4, F, D); emit("m" l ".down", 10 * l + 5, D, F)
+    any("a" l ".qkv", 10 * l + 1, (NQ + 2 * NKV) * HD, D, Q4 && !mb(l)); any("a" l ".o", 10 * l + 2, D, NQ * HD, Q4)
+    any("m" l ".gate", 10 * l + 3, F, D, Q4); any("m" l ".up", 10 * l + 4, F, D, Q4); any("m" l ".down", 10 * l + 5, D, F, Q4 && !mb(l))
   }
   vec("fnorm.f32", 999, D); emit("head", 9, V, D)
   fill("ones_" (NQ + 2 * NKV) * HD ".f32", (NQ + 2 * NKV) * HD, 1); fill("ones_" D ".f32", D, 1); fill("ones_" F ".f32", F, 1); fill("ones_" V ".f32", V, 1)
@@ -83,9 +99,12 @@ BEGIN {
   for (s = 0; s < 20; s++) { id = (s < 17 ? (s * 37 + 11) % V : nxt); nxt = step(s, id); if (s >= 16) printf "%d\n", nxt > (X "/want_pass.txt"); if (s == 19) for (c = 0; c < V; c++) printf "%.9g\n", LG[c] > (X "/want_pass_logits.txt")
     if (s < 16) printf " %d", id > (X "/req_pass.txt"); else if (s == 16) printf "\n1 %d 1\n", id > (X "/req_pass.txt"); else printf "1 0 0\n" > (X "/req_pass.txt") }
 }'
+}
+gen "$T/w" "$T/x" 0
+gen "$T/w4" "$T/x4" 1
 run() { # the requests' file, then the model file's other arguments: the answers in $T/out.txt
   req=$1; shift
-  "$B" "${LSTEP_MODEL:-models/llama_step.model}" CHX="$CHX" W="$T/w" X="$T/x" T=$TT NS=$NS NL=$NL D=$D NQ=$NQ NKV=$NKV HD=$HD F=$F V=$V EPS=$EPS SC=$SC OFF=1 \
+  "$B" "${MUT:-$MODEL}" CHX="$CHX" W="$T/$WD" X="$T/$XD" T=$TT NS=$NS NL=$NL D=$D NQ=$NQ NKV=$NKV HD=$HD F=$F V=$V EPS=$EPS SC=$SC OFF=1 \
     GEN=1 SAMP=0 PB=$PB PBM=4 BN=32 F32= I8= "$@" < "$req" > "$T/out.txt" 2> "$T/err.txt" || true
 }
 ids() { tr -s ' \n' '\n\n' < "$1" | grep -v '^$' | awk '{ printf "%d\n", $1 }' > "$2" || true; }
@@ -93,6 +112,7 @@ close() { # what, the file got, the file wanted, the tolerance: ok when as many 
   if awk -v tol="$4" 'NR == FNR { g[FNR] = $1; n = FNR; next } { m = FNR; d = g[FNR] - $1; if (d < 0) d = -d; if (!(d <= tol)) bad++; if (d > mx) mx = d } END { if (n != m) { print "  " n " numbers, not " m; exit 1 } printf "  largest difference %.3g\n", mx; exit bad > 0 }' "$2" "$3" > "$T/why.txt"; then
     echo "ok   $1:$(cat "$T/why.txt")"; else echo "FAIL $1:$(cat "$T/why.txt") $(head -c 300 "$T/err.txt")"; fail=1; fi
 }
+WD=w XD=x MODEL=${LSTEP_MODEL:-models/llama_step.model} MUT=
 # greedy, with the logits saved at the end
 { cat "$T/x/req.txt"; echo checkpoint; } > "$T/req_ck.txt"
 : > "$T/x/logits.f32"
@@ -123,9 +143,30 @@ for m in "mask.f32 \$NS \$F32 span:the pass's mask a row for all 16" "cos.f32 \$
   sed "s|$pat\$|${pat% span}|" models/llama_step.model > "$T/mut.model"
   if cmp -s "$T/mut.model" models/llama_step.model; then echo "FAIL the mutant of $what changed nothing"; fail=1; continue; fi
   : > "$T/x/logits.f32"
-  LSTEP_MODEL="$T/mut.model" run "$T/req_pck.txt" PASS=1 SAVE=1
+  MUT="$T/mut.model"
+  run "$T/req_pck.txt" PASS=1 SAVE=1
+  MUT=
   if [ -s "$T/x/logits.f32" ]; then od -A n -v -t fF "$T/x/logits.f32" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/lg.txt" || true; else : > "$T/lg.txt"; fi
   if awk 'NR == FNR { g[FNR] = $1; n = FNR; next } { m = FNR; d = g[FNR] - $1; if (d < 0) d = -d; if (!(d <= 0.002)) bad++ } END { exit !(n == m && bad == 0) }' "$T/lg.txt" "$T/x/want_pass_logits.txt"; then echo "FAIL $what passes"; fail=1; else echo "ok   and $what moves the logits after the pass"; fi
 done
+# Q4=1: the same requests on the weights with 4-bit matrices, against awk's arithmetic of those
+WD=w4 XD=x4
+{ cat "$T/x4/req.txt"; echo checkpoint; } > "$T/req4_ck.txt"
+: > "$T/x4/logits.f32"
+run "$T/req4_ck.txt" SAVE=1 PASS=0 Q4=1
+head -n 10 "$T/out.txt" > "$T/a.txt"; ids "$T/a.txt" "$T/got.txt"
+if cmp -s "$T/got.txt" "$T/x4/want_ids.txt"; then echo "ok   Q4=1, greedy: each step's id is awk's ($(tr '\n' ' ' < "$T/got.txt"))"; else echo "FAIL Q4=1 greedy ids: got $(tr '\n' ' ' < "$T/got.txt"), want $(tr '\n' ' ' < "$T/x4/want_ids.txt") $(head -c 300 "$T/err.txt")"; fail=1; fi
+if [ -s "$T/x4/logits.f32" ]; then od -A n -v -t fF "$T/x4/logits.f32" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/lg.txt" || true; else : > "$T/lg.txt"; fi
+close "Q4=1, the last step's logits" "$T/lg.txt" "$T/x4/want_logits.txt" 0.002
+{ cat "$T/x4/req_pass.txt"; echo checkpoint; } > "$T/req4_pck.txt"
+: > "$T/x4/logits.f32"
+run "$T/req4_pck.txt" PASS=1 SAVE=1 Q4=1
+sed -n '2,5p' "$T/out.txt" > "$T/a.txt"; ids "$T/a.txt" "$T/got.txt"
+if cmp -s "$T/got.txt" "$T/x4/want_pass.txt"; then echo "ok   Q4=1, a pass of 16 and steps: awk's ids ($(tr '\n' ' ' < "$T/got.txt"))"; else echo "FAIL Q4=1 the pass: got $(tr '\n' ' ' < "$T/got.txt"), want $(tr '\n' ' ' < "$T/x4/want_pass.txt") $(head -c 300 "$T/err.txt")"; fail=1; fi
+if [ -s "$T/x4/logits.f32" ]; then od -A n -v -t fF "$T/x4/logits.f32" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/lg.txt" || true; else : > "$T/lg.txt"; fi
+close "Q4=1, the pass's last logits" "$T/lg.txt" "$T/x4/want_pass_logits.txt" 0.002
+: > "$T/x4/logits.f32"
+run "$T/req4_ck.txt" SAVE=1 PASS=0 Q4=0
+if [ -s "$T/x4/logits.f32" ] && [ -s "$T/out.txt" ]; then echo "FAIL the 4-bit weights read as Q4=0 gave an answer"; fail=1; else echo "ok   the 4-bit weights read as Q4=0: refused ($(grep -o 'error\[[a-z-]*\]' "$T/err.txt" | head -1))"; fi
 [ $fail -eq 0 ] && echo "llama_step: ok"
 exit $fail

@@ -8,6 +8,8 @@
 # W, the weights (`llama_gpu weights`). Every matrix NAME is NAME.q (a signed byte a weight, in the matrix's order), NAME.s (an f32 scale for each 16 weights of a row) and, where OFF is 1,
 # NAME.c (an f32 for each 16, added: the weight is `code x scale + c`). That one form holds Q8_0 (a scale a block of 32 written twice), Q6_K (codes q - 32, a scale a 16) and Q4_K (codes 0
 # .. 15, `d sc` and `-dmin m` a 32 written twice), each exactly in f32; OFF is 1 when a matrix of the file has offsets (Q4_K), and then every matrix has NAME.c (zeros for the others).
+# Q4=1 (section 12: a Q4_K_M file, `llama_gpu sizes` checks its layout) writes the matrices that are all Q4_K as NAME.q4 (two codes a byte), NAME.s and NAME.c (an f32 a 32 each:
+# the weight is `(code - 8) s + c`): `o`, `gate` and `up` in every layer, q, k and v's and `down` in the layers MB(i) is 0 for; the others, and the head, stay in the form above.
 # For layer i: a<i>.norm.f32, a<i>.qkv (q, k and v's rows one after another, q's and k's put back in the halves' order: section 5), a<i>.o; m<i>.norm.f32, m<i>.gate, m<i>.up, m<i>.down.
 # Once: fnorm.f32, head (the file's `output`, or its embedding where it has none), emb.f32 (the embedding as f32 rows, picked by the id), zd.f32 (D zeros), ones_<n>.f32 (the row scales of
 # the products: a one for each of n rows), and the arg max's and the sampler's (as models/kolibri_step.model): rank.f32, zmk.f32, ciota.f32, cslot.f32, czero.f32, ctri.f32, tri64.f32.
@@ -37,6 +39,7 @@ const HD = 128
 const F = 5632
 const V = 128000
 const OFF = 0
+const Q4 = 0
 const GEN = 1
 const SAMP = 0
 const SAVE = 0
@@ -51,7 +54,20 @@ const GB = 8
 
 # One product of a row by a matrix of n rows of k: $nm.y is the matrix's rows times the row `src`. With OFF, the offsets' part is the 16-sums of the row times NAME.c, added
 # (matvec_res.chx): sum over a group of (code scale + c) x = scale (sum of code x) + c (sum of x).
-block prod(nm, src, n, k, wf)
+block prod(nm, src, n, k, wf, f4)
+    if f4
+        program M$nm $CHX/matvec_q4f_rows.chx n=$n k=$k
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q4 $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=$k G=32
+        link $src -> G$nm.x
+        program $nm $CHX/matvec_res.chx n=$n k=${k / 32}
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
     if OFF
         program M$nm $CHX/matvec_i8_rows.chx n=$n k=$k gs=16
         link $src -> M$nm.x
@@ -71,6 +87,7 @@ block prod(nm, src, n, k, wf)
         resident $nm.ws $W/$wf.s $F32
         resident $nm.wg $W/ones_$n.f32 $F32
     end
+    end
 end
 
 # the attention half of layer i: L${i}ra.wo is the row after it
@@ -82,7 +99,7 @@ block attn(i)
         link L${i - 1}out.wo -> L${i}an.x
     end
     resident L${i}an.w $W/a${i}.norm.f32 $F32
-    use prod("L${i}qkv", "L${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv")
+    use prod("L${i}qkv", "L${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
     program L${i}po $CHX/dec_post_h.chx r=1 nq=$NQ nkv=$NKV hd=$HD
     link L${i}qkv.y -> L${i}po.y
     table L${i}po.cs $X/cos.f32 $NS $F32
@@ -101,7 +118,7 @@ block attn(i)
     link L${i}st.m -> L${i}ap.m
     link L${i}st.z -> L${i}ap.z
     window L${i}ap.v V${i}
-    use prod("L${i}op", "L${i}ap.o", D, NQ * HD, "a${i}.o")
+    use prod("L${i}op", "L${i}ap.o", D, NQ * HD, "a${i}.o", Q4)
     program L${i}ra $CHX/step_add.chx n=$D
     if i == 0
         link emb.wo -> L${i}ra.w
@@ -116,12 +133,12 @@ block ffn(i)
     program L${i}nrm $CHX/rmsnorm_rows.chx r=1 n=$D eps=$EPS
     link L${i}ra.wo -> L${i}nrm.x
     resident L${i}nrm.w $W/m${i}.norm.f32 $F32
-    use prod("L${i}g", "L${i}nrm.y", F, D, "m${i}.gate")
-    use prod("L${i}u", "L${i}nrm.y", F, D, "m${i}.up")
+    use prod("L${i}g", "L${i}nrm.y", F, D, "m${i}.gate", Q4)
+    use prod("L${i}u", "L${i}nrm.y", F, D, "m${i}.up", Q4)
     program L${i}a $CHX/swiglu.chx n=$F
     link L${i}g.y -> L${i}a.g
     link L${i}u.y -> L${i}a.u
-    use prod("L${i}d", "L${i}a.y", D, F, "m${i}.down")
+    use prod("L${i}d", "L${i}a.y", D, F, "m${i}.down", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
     program L${i}out $CHX/step_add.chx n=$D
     link L${i}ra.wo -> L${i}out.w
     link L${i}d.y -> L${i}out.d
@@ -147,7 +164,7 @@ end
 program fn $CHX/rmsnorm_rows.chx r=1 n=$D eps=$EPS
 link L${NL - 1}out.wo -> fn.x
 resident fn.w $W/fnorm.f32 $F32
-use prod("head", "fn.y", V, D, "head")
+use prod("head", "fn.y", V, D, "head", 0)
 if SAVE
     save fn.y $X/final.f32 $F32
     save head.y $X/logits.f32 $F32
@@ -237,7 +254,20 @@ end
 # repetition; the tables' rows are the pass's PB positions (`span`). No head, and the last layer's MLP half is not run: nothing reads it.
 
 # the pass's form of `prod`: PB rows at once
-block pprod(nm, src, n, k, wf)
+block pprod(nm, src, n, k, wf, f4)
+    if f4
+        program M$nm $CHX/matmul_q4f_pass.chx m=$PB n=$n k=$k bm=$PBM
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q4 $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=${PB * k} G=32
+        link $src -> G$nm.x
+        program $nm $CHX/matmul_res_pass.chx m=$PB n=$n k=${k / 32} bm=$PBM
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
     if OFF
         program M$nm $CHX/matmul_i8_pass.chx m=$PB n=$n k=$k bm=$PBM gs=16
         link $src -> M$nm.x
@@ -257,6 +287,7 @@ block pprod(nm, src, n, k, wf)
         resident $nm.ws $W/$wf.s $F32
         resident $nm.wg $W/ones_$n.f32 $F32
     end
+    end
 end
 
 block pattn(i)
@@ -267,7 +298,7 @@ block pattn(i)
         link PL${i - 1}out.wo -> PL${i}an.x
     end
     resident PL${i}an.w $W/a${i}.norm.f32 $F32
-    use pprod("PL${i}qkv", "PL${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv")
+    use pprod("PL${i}qkv", "PL${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
     program PL${i}po $CHX/dec_post_h.chx r=$PB nq=$NQ nkv=$NKV hd=$HD
     link PL${i}qkv.y -> PL${i}po.y
     table PL${i}po.cs $X/cos.f32 $NS $F32 span
@@ -285,7 +316,7 @@ block pattn(i)
     link PL${i}st.m -> PL${i}ap.m
     link PL${i}st.z -> PL${i}ap.z
     window PL${i}ap.v V${i}
-    use pprod("PL${i}op", "PL${i}ap.o", D, NQ * HD, "a${i}.o")
+    use pprod("PL${i}op", "PL${i}ap.o", D, NQ * HD, "a${i}.o", Q4)
     program PL${i}ra $CHX/step_add.chx n=${PB * D}
     if i == 0
         link Pemb.o -> PL${i}ra.w
@@ -299,12 +330,12 @@ block pffn(i)
     program PL${i}nrm $CHX/rmsnorm_rows.chx r=$PB n=$D eps=$EPS
     link PL${i}ra.wo -> PL${i}nrm.x
     resident PL${i}nrm.w $W/m${i}.norm.f32 $F32
-    use pprod("PL${i}g", "PL${i}nrm.y", F, D, "m${i}.gate")
-    use pprod("PL${i}u", "PL${i}nrm.y", F, D, "m${i}.up")
+    use pprod("PL${i}g", "PL${i}nrm.y", F, D, "m${i}.gate", Q4)
+    use pprod("PL${i}u", "PL${i}nrm.y", F, D, "m${i}.up", Q4)
     program PL${i}a $CHX/swiglu.chx n=${PB * F}
     link PL${i}g.y -> PL${i}a.g
     link PL${i}u.y -> PL${i}a.u
-    use pprod("PL${i}d", "PL${i}a.y", D, F, "m${i}.down")
+    use pprod("PL${i}d", "PL${i}a.y", D, F, "m${i}.down", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
     program PL${i}out $CHX/step_add.chx n=${PB * D}
     link PL${i}ra.wo -> PL${i}out.w
     link PL${i}d.y -> PL${i}out.d
