@@ -517,6 +517,7 @@ and the attention reads the gathered `IK` rows: `attention_scores_ps` (t=IK, its
 * **The toy** (`tests/qwen4_toy.sh` and `tests/qwen4_step.sh`): the awk reference gains the indexer, written from 18.1 and not from the kernels; the toy's budget is a constant of the model file (`ITOP`, 512 for the model), set so that its 13 tokens choose (a budget of 2 groups). Step and pass against awk, as now. Mutants: the queries not rotated, a group key of 3 rows, the key norm's weights, the first group taken besides the best. (This said "the scale left at Kolibri's" too: no test can see it, as every score scaled alike chooses the same groups. And the group keys left unrotated **survive the toy** [measured]: it chooses 1 group of 2 or 3, and their order did not change; the model's check past 2,051 positions is what holds the rotation.)
 * **The model, under 2,051 positions**: the reference's prompts of sections 8 and 13 give the same tokens as before the change (the gather now lists every position; the mask path did the same with a mask).
 * **The model, past 2,051 positions**: Ollama's greedy text on a long prompt (the eval's condition B, about 28,000 tokens, with a question), 64 tokens. **Done when** they are Ollama's, or the first difference is at a row whose two best logits are closer than 0.5 (stated now, before the run). Ollama's weights are NVFP4 where ours are the store's own, so a close call can go either way.
+  **[measured, 2026-12-07]** This test cannot be passed or failed: **Ollama is not deterministic here.** The same request (24,242 tokens, greedy, `think` off) gave three different texts on three runs: one began "```cancho\nedition 6;", and two began "I'm not going to write this." and differed from each other at the 16th token. Its first token's two best are 0.375 apart ("I" at -0.79, "The" at -1.17), and "```" is its third (-1.92). Ours wrote "```cancho\nedition 5;". So the check was replaced by one with a single right answer (18.7).
 * **Then** the eval: the 9 tasks under conditions A and B, as Ollama's run.
 
 ### 18.5 Slices
@@ -529,3 +530,25 @@ and the attention reads the gathered `IK` rows: `attention_scores_ps` (t=IK, its
 ### 18.6 What it will not be
 
 A faster choice than the host's (a top-k on the device is a design of its own, if 18.3's measure asks for it); MTP; images; a context past 65,536.
+
+### 18.7 The needle **[measured, 2026-12-07, M4 Max, Metal, `step2` weights]**
+
+A line, "Release note: this guide's release name is KESTREL-40NN.", was put at the start, a third of the way in and two thirds of the way in of the eval's condition-B system prompt (the guide and its five programs). Then came the question: "What is this guide's release name, as given in its release note? Reply with the name only." Greedy, 16 tokens, `think` off.
+
+| | 574 tokens (the prompt's first 40 lines) | 24,172 tokens (all of it) |
+|---|---|---|
+| **Ollama** `qwen4-32k` (NVFP4, its QSA cache) | 3 of 3 | **0 of 3**: two say there is no release note, one says the name is "cancho" |
+| **Ours** (this change) | 3 of 3 | **3 of 3** |
+
+So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positions Ollama is not a reference: it misses what ours finds. **[not done]** The check under 2,051 positions against the tokens from before the change; the short needle is the only check at that size.
+
+**Speed [measured]:** a prompt of 24,172 tokens, read from nothing, took 513, 573 and 718 s: 34 to 47 tokens a second, against 138 at 391 tokens (section 17) and Ollama's 24,242 in 17.8 s. 18.3 says where to look first: the choice on the host, 160 times a pass.
+
+**The eval [measured, 2026-12-07]:** the cancho repository's harness, unchanged, its nine tasks, up to three tries with the checker's refusal sent back, greedy, seed 1, through `/api/chat` on this server at 32,768 positions:
+
+| | condition A (the guide) | condition B (the guide and five programs, about 24,000 tokens) |
+|---|---|---|
+| Ollama `qwen4-32k` | 0 of 9 | 0 of 9 |
+| **Ours** | 0 of 9 | **2 of 9**: base64 on the first try, crc32 on the third |
+
+Condition B is where the two differ, and it is the long one: what the needle shows, the eval shows too. A task took 13 to 60 minutes here; the system prompt is kept between requests (a later request read 12,250 of its 12,404 tokens from the cache), so the time is the generation, about 5 tokens a second at these lengths.
