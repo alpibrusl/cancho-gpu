@@ -934,3 +934,12 @@ tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8
 tests/chx/gather_chunks.chx k=64 n=3880 bk=8 invt=1
 tests/chx/emb_streams.chx n=64 r=4 --run
+# Qwen4's indexer (docs/qwen4.md section 18.2): the group keys of a roll of 32,768 positions, their scores, and a pass's attention over the positions chosen
+tests/chx/group_key4.chx t=32768 c=128 o=0 d=128 eps=0.000001
+tests/chx/group_key4.chx t=16 c=12 o=4 d=8 eps=0.000001 --run
+tests/chx/index_score_s.chx nq=4 g=4 nkv=1 t=8192 ts=64 d=128 scale=0.08838834764831845
+tests/chx/index_score_s.chx nq=4 g=2 nkv=2 t=8 ts=4 d=128 scale=0.08838834764831845 --run
+tests/chx/index_score_bs.chx r=16 nq=4 g=4 nkv=1 t=8192 ts=64 d=128 scale=0.08838834764831845
+tests/chx/index_score_bs.chx r=4 nq=4 g=2 nkv=2 t=16 ts=4 d=128 scale=0.08838834764831845 --run
+tests/chx/attention_scores_pgs.chx r=16 nkv=2 g=8 t=2112 ts=64 d=256 scale=0.0625
+tests/chx/attention_scores_pgs.chx r=3 nkv=2 g=2 t=16 ts=8 d=64 scale=0.125 --run

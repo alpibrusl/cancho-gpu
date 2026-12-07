@@ -19,14 +19,14 @@ trap 'rm -rf "$T"' EXIT
 fail=0
 CHX=$(pwd)/tests/chx
 . tests/qwen4_toy.sh
-IDS="9 5 17 42 23"; NS=5
+IDS="9 5 17 42 23 31 7 50 12 60 3 28 44"; NS=13
 mkdir "$T/blobs" "$T/w" "$T/x" "$T/txt"
 toy "$IDS" "$T"
 for f in "$T"/txt/*; do bin "$f" "$T/blobs/sha256-$(basename "$f")"; done
 config '"num_hidden_layers":4,' $V 3 > "$T/blobs/sha256-c0"; config '' $V 3 > "$T/blobs/sha256-c1"; config '"num_hidden_layers":4,' 60 3 > "$T/blobs/sha256-c2"; config '"num_hidden_layers":4,' $V 2 > "$T/blobs/sha256-c3"
 manifest c0 "" "" "" > "$T/m"
 run() { # the kernels' directory, the model file: the session's answers over the NS steps, a value a line, into $T/got.txt
-  i=0; while [ $i -lt $NS ]; do echo 1; i=$((i + 1)); done | "$B" "$2" CHX="$1" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 2>&1 \
+  i=0; while [ $i -lt $NS ]; do echo 1; i=$((i + 1)); done | "$B" "$2" CHX="$1" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 2>&1 \
     | head -c 400000 | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
 near() { # every value within 1e-4 of the larger of 1 and the value: ok, or what differs
@@ -34,15 +34,16 @@ near() { # every value within 1e-4 of the larger of 1 and the value: ok, or what
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_step.model}
 if out=$("$H" layers "$T" "$T/m" "$T/w" 2> "$T/err.txt") && [ "$(printf '%s\n' "$out" | tail -1)" = "$NL layers, the PLE before layer 1, a head of $V rows; 0 values of the PLE, the mixer, the head and the embedding rounded to f16" ] \
-  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 25 + 16 + 4 * 28 + 11 + 7 + 3 + 3)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.q8" | tr -d ' ')" = $((V * D)) ] && [ "$(wc -c < "$T/w/head.s" | tr -d ' ')" = $((V * D / 8)) ] \
+  && [ "$(ls "$T/w" | wc -l | tr -d ' ')" = $((3 * 25 + 16 + 4 + 4 * 28 + 11 + 7 + 3 + 3)) ] && [ "$(wc -c < "$T/w/ple.zero.f32" | tr -d ' ')" = $((9 * 4 * D * 4)) ] && [ "$(wc -c < "$T/w/head.q8" | tr -d ' ')" = $((V * D)) ] && [ "$(wc -c < "$T/w/head.s" | tr -d ' ')" = $((V * D / 8)) ] \
   && [ "$(wc -c < "$T/w/emb.f16" | tr -d ' ')" = $((V * D * 2)) ] && [ "$(wc -c < "$T/w/rank.f32" | tr -d ' ')" = $((V * 4)) ] && [ "$(wc -c < "$T/w/zmk.f32" | tr -d ' ')" = $((V * 4)) ]; then
-  echo "ok   layers: the step's 227 files from the toy store, and no other"
+  echo "ok   layers: the step's 231 files from the toy store, and no other"
 else echo "FAIL layers: \`$(printf '%s\n' "${out:-}" | tail -1)\` $(head -c 300 "$T/err.txt") $(ls "$T/w" | wc -l) files"; fail=1; fi
 # shellcheck disable=SC2086
-if out=$("$H" run "$T" "$T/m" 64 "$T/x" $IDS 2> "$T/err.txt") && [ "$out" = "$NS steps: the embedding rows, the PLE's rows (before layer 1), $((QD / 8)) angles a step and a mask of 64 positions" ] \
-  && [ "$(ls "$T/x" | tr '\n' ' ')" = "cos.f32 mask.f32 ple.f32 sin.f32 x0.f32 " ] && [ "$(wc -c < "$T/x/x0.f32" | tr -d ' ')" = $((NS * 16 * D)) ] && [ "$(wc -c < "$T/x/ple.f32" | tr -d ' ')" = $((NS * 4 * PE)) ]; then
+if out=$("$H" run "$T" "$T/m" 64 "$T/x" $IDS 2> "$T/err.txt") && [ "$out" = "$NS steps: the embedding rows, the PLE's rows (before layer 1), $((QD / 8)) angles a step and the angles of the groups of 64 positions" ] \
+  && [ "$(ls "$T/x" | tr '\n' ' ')" = "cos.f32 gcos.f32 gsin.f32 mask.f32 ple.f32 sin.f32 x0.f32 " ] && [ "$(wc -c < "$T/x/x0.f32" | tr -d ' ')" = $((NS * 16 * D)) ] && [ "$(wc -c < "$T/x/ple.f32" | tr -d ' ')" = $((NS * 4 * PE)) ]; then
   echo "ok   run: the tables of a run of $NS ids"
 else echo "FAIL run: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls -l "$T/x" | tr '\n' ' ')"; fail=1; fi
+if [ "$(cat "$T/chose.txt")" -ge 2 ]; then echo "ok   the reference's indexer chooses at $(cat "$T/chose.txt") steps (more complete groups than its budget of $ITOP)"; else echo "FAIL the reference's indexer never chooses: the choice is not tested"; fail=1; fi
 if [ "$(cat "$T/neg.txt")" -gt 0 ]; then echo "ok   the reference's hash is negative $(cat "$T/neg.txt") times in the run: a remainder is made non-negative"; else echo "FAIL no hash of the run is negative: the remainder's sign is not tested"; fail=1; fi
 run "$CHX" "$MODEL"; r=$(near)
 if [ "$r" = ok ]; then echo "ok   the $NL layers over $NS steps from the host's files: the streams after the last layer and the $V logits of each step as awk has them"; else echo "FAIL the step: $r"; fail=1; fi
@@ -51,7 +52,7 @@ if [ "$r" = ok ]; then echo "ok   the $NL layers over $NS steps from the host's 
 cp "$T/got.txt" "$T/steps.txt"
 prun() { # the kernels' directory, the model file, then the requests: the answers, a value a line, into $T/got.txt
   k=$1; mf=$2; shift 2
-  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 2> "$T/perr.txt" \
+  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 2> "$T/perr.txt" \
     | head -c 400000 | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
 W1=$((4 * D + V))
@@ -65,19 +66,25 @@ pwant 0 3 4 pass > "$T/want.txt"; prun "$CHX" "$MODEL" "pass 1" 1; r=$(pnear)
 if [ "$r" = ok ]; then echo "ok   a pass of 4 tokens then a step: the pass's streams and the step's streams and logits are the steps'"; else echo "FAIL a pass then a step: $r"; fail=1; fi
 pwant 1 4 0 step > "$T/want.txt"; prun "$CHX" "$MODEL" 1 "pass 1"; r=$(pnear)
 if [ "$r" = ok ]; then echo "ok   a step then a pass of 4 tokens: the pass from the caches and states the step left"; else echo "FAIL a step then a pass: $r"; fail=1; fi
+pwant 8 11 7 step > "$T/want.txt"; prun "$CHX" "$MODEL" 8 "pass 1"; r=$(pnear)
+if [ "$r" = ok ]; then echo "ok   8 steps then a pass of tokens 8 to 11, every row of which the indexer chooses for: the steps' streams"; else echo "FAIL a pass whose indexer chooses: $r"; fail=1; fi
 mkdir -p "$T/chx"
 pmutant() { # name, a kernel's file or `model`, the text, what replaces it: the pass-then-step run must differ from the steps'
   mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
   if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
   else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
-  pwant 0 3 4 pass > "$T/want.txt"; prun "$T/chx" "$T/m.model" "pass 1" 1; r=$(pnear)
+  if [ -n "${CHOOSING:-}" ]; then pwant 8 11 7 step > "$T/want.txt"; prun "$T/chx" "$T/m.model" 8 "pass 1"; else pwant 0 3 4 pass > "$T/want.txt"; prun "$T/chx" "$T/m.model" "pass 1" 1; fi; r=$(pnear)
   if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1; else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 100))"; fi
 }
 pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds.s QA${i}ds.s' 'resident QA${i}ds.s $W/a$i.zero_s.f32 $F32'
 pmutant "the pass's convolution window not shared" model 'share A${i}cv.cs QA${i}cv.cs' 'resident QA${i}cv.cs $W/a$i.zero_cs.f32 $F32'
 pmutant "the pass's PLE window not shared" model 'share Pc.cs QPc.cs' 'resident QPc.cs $W/ple.zero.f32 $F32'
 pmutant "every token of a pass takes token 0's experts" expert8_gu_fp4_b.chx 'from sel\[b \* 8 + 3\]' 'from sel[3]'
-pmutant "a pass's attention reads the keys for its values" model 'window QA${i}ap.v V$i' 'window QA${i}ap.v K$i'
+pmutant "a pass's attention reads the keys for its values" model 'window QA${i}gv.v V$i' 'window QA${i}gv.v K$i'
+# the indexer's, on a pass whose rows choose (the scale is not among them: every score scaled alike chooses the same groups)
+CHOOSING=1
+pmutant "a pass's indexer queries not rotated" model 'link QA${i}ir.y -> QA${i}is.q' 'link QA${i}in.y -> QA${i}is.q'
+CHOOSING=
 cp "$T/want.keep" "$T/want.txt"
 # mutants: a kernel or the model file changed by sed, run on the same files; each must be found in the text, must still answer numbers, and must not give the reference's answer
 mkdir -p "$T/chx"
@@ -90,6 +97,10 @@ mutant() { # name, a kernel's file or `model`, the text, what replaces it
   elif [ "$(wc -l < "$T/got.txt" | tr -d ' ')" != "$(wc -l < "$T/want.txt" | tr -d ' ')" ] || grep -q '[^0-9e.+-]' "$T/got.txt"; then echo "FAIL the mutant did not run: $1: $(head -c 200 "$T/got.txt" | tr '\n' ' ')"; fail=1
   else echo "ok   the mutant is killed: $1 ($r)"; fi
 }
+mutant "the indexer's queries not rotated" model 'link A${i}ir.y -> A${i}is.q' 'link A${i}in.y -> A${i}is.q'
+mutant "the indexer's group keys without their norm weights" model 'resident A${i}gk.nw $W/a$i.fa.ikn.f32' 'resident A${i}gk.nw $W/a$i.fa.iqn.f32'
+mutant "the indexer's group keys of 3 rows" group_key4.chx 'let s3 = s2 + f' 'let s3 = s2 + (f * 0.0)'
+mutant "the indexer takes the first group besides the best" model 'choose A${i}gv.ix by A${i}is.s $ITOP 0 0 index group 4' 'choose A${i}gv.ix by A${i}is.s $ITOP 1 0 index group 4'
 mutant "layer 1 reads the streams before the PLE" model 'link Pl.y -> $dst' 'link M0out.ho -> $dst'
 mutant "the PLE's gate without its sign" ple_gate.chx 'let sg = sq \* sn' 'let sg = sq + (sn * 0.0)'
 mutant "the PLE's gate without its square root" ple_gate.chx 'let sq = mx \* rs' 'let sq = mx + (rs * 0.0)'
@@ -113,7 +124,7 @@ gen() { # the kernels' directory, the model file: the new ids into $T/new.txt, e
   rm -f "$T/pipe" "$T/new.txt" "$T/drc"; mkfifo "$T/pipe"
   # shellcheck disable=SC2086
   { "$H" $DRV "$T" "$T/m" $DPB $NN "$T/new.txt" $PROMPT < "$T/pipe" 2> "$T/derr.txt" || echo "$?" > "$T/drc"; } \
-    | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 $GEXTRA 2> "$T/serr.txt" \
+    | "$B" "$2" CHX="$1" W="$T/w" X="$T/gx" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=64 T=64 BN=16 GEN=1 AG=1 ANS=1 $GEXTRA 2> "$T/serr.txt" \
     | tee "$T/ans.txt" > "$T/pipe" || true
   head -c 400000 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
