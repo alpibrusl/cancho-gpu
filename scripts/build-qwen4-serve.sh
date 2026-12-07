@@ -8,7 +8,7 @@ CANCHO=${CANCHO:-cancho}
 CC=${CC:-clang}
 mkdir -p "$ROOT/build"
 # kserve is here for its HTTP, and brings Kolibri's template, tools and draws with it
-K="$ROOT/kolibri/kchat.cho $ROOT/kolibri/kdraw.cho $ROOT/kolibri/ktool.cho $ROOT/kolibri/kserve.cho $ROOT/qwen4/qstore.cho $ROOT/qwen4/qchat.cho $ROOT/qwen4/qdraw.cho $ROOT/qwen4/qserve.cho"
+K="$ROOT/llama/lchat.cho $ROOT/kolibri/kchat.cho $ROOT/kolibri/kdraw.cho $ROOT/kolibri/ktool.cho $ROOT/kolibri/kserve.cho $ROOT/qwen4/qstore.cho $ROOT/qwen4/qchat.cho $ROOT/qwen4/qdraw.cho $ROOT/qwen4/qserve.cho"
 # shellcheck disable=SC2046,SC2086
 "$CANCHO" build $(ls "$ROOT"/src/*.cho | grep -v '/main\.cho$') $K "$ROOT"/qwen4/serve-cpu-main.cho --std -o "$ROOT/build/cancho-gpu-qwen4-cpu" 2>&1 | grep -v "^ld: warning" || true
 test -x "$ROOT/build/cancho-gpu-qwen4-cpu"

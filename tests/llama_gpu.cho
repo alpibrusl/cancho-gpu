@@ -1,0 +1,1040 @@
+edition 5;
+
+// `llama_gpu` -- the host side of models/llama_step.model (docs/eurollm.md sections 6 and 7, E4 and E5), for any GGUF of the `llama` architecture: every size is the file's, nothing names
+// a model.
+//
+//     llama_gpu sizes   <gguf>
+//     llama_gpu weights <gguf> <dir> [keep]
+//     llama_gpu inputs  <gguf> <dir> <positions> <rows> <pass>
+//
+// `sizes` prints the model file's definitions on one line (NL D NQ NKV HD F V EPS SC OFF), then `context <n>` (the file's context length), `ends <eos> <bos> <add bos>`, `chat <form>` (chatml-sys, chatml or none: llama/lchat.cho).
+// `weights` writes what the model file calls W. Each matrix NAME is NAME.q (a signed byte a weight, in the matrix's order), NAME.s (an f32 scale for each 16 weights) and, when a matrix of the
+// file is Q4_K (OFF=1), NAME.c (an f32 for each 16, added). The weight is `code x scale + c`, exactly the file's in f32 for each kind read:
+//
+//   * Q8_0 (blocks of 32: an f16 d, 32 signed bytes): the bytes, d for both 16s, c = 0;
+//   * Q6_K (blocks of 256: 6-bit codes, a signed byte scale a 16, an f16 d): code - 32, d x scale, c = 0 (as tests/kolibri_gpu.cho's head);
+//   * Q4_K (blocks of 256: f16 d and dmin, 12 bytes of 6-bit scales and mins for each 32, 4-bit codes): the code 0 .. 15, d x sc, c = -(dmin x m), each written for both 16s of the 32.
+//
+// A product of 11 and 6 bits is exact in f32; nothing is rounded. q's and k's rows are put back in the halves' order (docs/eurollm.md section 5): within each head of HD rows, the file's row
+// 2i is row i and 2i + 1 is row HD / 2 + i, undoing the order llama.cpp's converter writes them in for its rotary of adjacent pairs; `keep` leaves them as the file has them.
+// For layer l: a<l>.norm.f32, a<l>.qkv (q, k, v), a<l>.o, m<l>.norm.f32, m<l>.gate, m<l>.up, m<l>.down. Once: fnorm.f32, head (`output.weight`, or the embedding where there is none),
+// emb.f32 (the embedding's rows as f32), zd.f32, ones_<n>.f32 for each product's rows, and the arg max's and sampler's tables (models/kolibri_step.model's): rank.f32, zmk.f32, ciota.f32,
+// cslot.f32, czero.f32, ctri.f32, tri64.f32 (for a top-k of 40, its 48 slots).
+// `inputs` writes a run's tables: cos.f32 and sin.f32 (`rows` rows of HD / 2, the angles of position r with the file's base), mask.f32 (`rows` rows of `positions`: 0 on 0 .. r, -1e9 after),
+// id0.f32 and zpb.f32 (`pass` zeros).
+//
+// Exit 0; 1 with every refusal as `error[<rule>]: <message>`: llama-read, llama-meta (a key missing or not a size these kernels take), llama-kind (a matrix of a ggml type with no conversion
+// here), llama-rope (a rotary scaling, or a rotary on part of a head: not done), llama-tensor, llama-write, or the GGUF reader's own; 2 for a usage mistake (`error[llama-usage]`). A length is
+// checked against the bytes read before it is used, and a short read is a refusal.
+//
+// Built by scripts/build-llama.sh.
+
+import std.io;
+import std.math;
+import mem;
+import text;
+import err;
+import fileio;
+import gguf;
+import f32;
+
+fn words() -> [] int {
+    return 4000000;
+}
+
+// the header's cap: a vocabulary of 128,000 texts, scores and types is a few MB
+fn head_cap() -> [] int {
+    return 100663296;
+}
+
+// a chunk read: at most 4 MiB of the file and 4 Mi values
+fn in_cap() -> [] int {
+    return 4194304;
+}
+
+// the scratch: the chunk read, then its codes (4 MiB), scales (1 MiB), offsets (1 MiB) and f32 values (16 MiB)
+fn scratch() -> [] int {
+    return 33554432;
+}
+
+fn o_codes() -> [] int {
+    return 4194304;
+}
+
+fn o_scales() -> [] int {
+    return 8388608;
+}
+
+fn o_offs() -> [] int {
+    return 9437184;
+}
+
+fn o_f32() -> [] int {
+    return 10485760;
+}
+
+fn bytes_cap() -> [] int {
+    return head_cap() + scratch() + 16777216;
+}
+
+// the sampler's top-k and its slots, a multiple of 24 (samp_cum.chx's tile): the model file's TOPK and KC
+fn top_slots() -> [] int {
+    return 48;
+}
+
+// The open file: `[path, the file's size, the position in t where the header begins, the header record, the scratch's position]`.
+fn open_gguf[&m, &t, &f, &p](m: &!m [int], t: &!t [byte], fs: &f Fs(""), path: &p [byte]) -> [fs_read(""), file_read] int {
+    let name = text.from_bytes(m, t, path);
+    let (top, got, size) = fileio.prefix(m, t, fs, path, head_cap());
+    if top < 0 {
+        return err.fail(m, t, "llama-read", text.f1(m, t, "cannot read $", name));
+    }
+    let g = gguf.parse(m, t, top, top + got);
+    if g < 0 {
+        return 0 - 1;
+    }
+    let sc = m[mem.text_slot()];
+    m[mem.text_slot()] = sc + scratch();
+    return mem.rec5(m, name, size, top, g, sc);
+}
+
+// An integer of the metadata, or -1 with a refusal (`need`) or without one.
+fn meta_int[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], need: bool) -> [] int {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 || !gguf.is_int(m[r + 2]) {
+        if need {
+            return err.fail(m, t, "llama-meta", text.f1(m, t, "the file's metadata has no whole number `$`", text.lit(m, t, name)));
+        }
+        return 0 - 1;
+    }
+    let v = gguf.int_at(t, m[r + 3], m[r + 2]);
+    if v < 0 || v > 1000000000 {
+        return err.fail(m, t, "llama-meta", text.f1(m, t, "`$` is not a count", text.lit(m, t, name)));
+    }
+    return v;
+}
+
+// A float of the metadata (binary32 or binary64), or `fallback` (with a refusal when `need`).
+fn meta_float[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], need: bool, fallback: float) -> [] float {
+    let r = gguf.find_kv(m, t, g, name);
+    if r >= 0 && m[r + 2] == 6 {
+        return f32.from_bits32(gguf.le(t, m[r + 3], 4));
+    }
+    if r >= 0 && m[r + 2] == 12 {
+        return f32.from_bits(gguf.le(t, m[r + 3], 8));
+    }
+    if need {
+        err.fail(m, t, "llama-meta", text.f1(m, t, "the file's metadata has no number `$`", text.lit(m, t, name)));
+    }
+    return fallback;
+}
+
+// Whether the metadata's `name` is a bool that is true; `dflt` where it is not there.
+fn meta_bool[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], dflt: bool) -> [] bool {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 || m[r + 2] != 7 {
+        return dflt;
+    }
+    return int_of(t[m[r + 3]]) != 0;
+}
+
+// Whether the metadata's `name` is the string `want`.
+fn meta_is[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], want: &static [byte]) -> [] bool {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 || m[r + 2] != 8 {
+        return false;
+    }
+    let n = gguf.le(t, m[r + 3], 8);
+    if n != len(want) {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        if int_of(t[m[r + 3] + 8 + i]) != int_of(want[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the metadata's string `name` has `needle` in it.
+fn meta_has[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: &static [byte], needle: &static [byte]) -> [] bool {
+    let r = gguf.find_kv(m, t, g, name);
+    if r < 0 || m[r + 2] != 8 {
+        return false;
+    }
+    let n = gguf.le(t, m[r + 3], 8);
+    let at = m[r + 3] + 8;
+    var i = 0;
+    while i + len(needle) <= n {
+        var k = 0;
+        while k < len(needle) && int_of(t[at + i + k]) == int_of(needle[k]) {
+            k = k + 1;
+        }
+        if k == len(needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// The tensor named `name` (a handle): its record, or -1 (with a refusal when `need`).
+fn find[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: int, need: bool) -> [] int {
+    let list = m[g + gguf.f_tensor_list()];
+    var i = 0;
+    while i < mem.size(m, list) {
+        let r = mem.get(m, list, i);
+        if gguf.same_bytes(t, m[r], m[r + 1], text.start(name), text.size(name)) {
+            if m[r + 2] < 1 || m[r + 6] < 1 {
+                return err.fail(m, t, "llama-tensor", text.f1(m, t, "the tensor `$` has no values", name));
+            }
+            return r;
+        }
+        i = i + 1;
+    }
+    if need {
+        return err.fail(m, t, "llama-tensor", text.f1(m, t, "the file has no tensor `$`", name));
+    }
+    return 0 - 1;
+}
+
+fn cols[&m, &t](m: &!m [int], t: &!t [byte], r: int) -> [] int {
+    return gguf.le(t, m[r + 3], 8);
+}
+
+// Where a tensor's bytes begin in the file.
+fn data_at[&m](m: &!m [int], file: int, r: int) -> [] int {
+    let g = m[file + 3];
+    return m[g + gguf.f_data()] - m[file + 2] + m[r + 5];
+}
+
+// `n` bytes of the file from `at` into the scratch's first part: 0, or -1 with a refusal.
+fn fetch[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, at: int, n: int, what: int) -> [fs_read(""), file_read] int {
+    if n > in_cap() || at < 0 || at + n > m[file + 1] {
+        return err.fail(m, t, "llama-read", text.f1(m, t, "the tensor `$` runs past the end of the file", what));
+    }
+    let got = fileio.read_at(t, fs, text.bytes(t, m[file]), at, m[file + 4], n);
+    if got != n {
+        return err.fail(m, t, "llama-read", text.f1(m, t, "short read of `$`", what));
+    }
+    return 0;
+}
+
+fn write_all[&w, &b](file: &!w File, bytes: &b [byte]) -> [file_write] int {
+    var at = 0;
+    while at < len(bytes) {
+        match file_write(file, bytes[at..len(bytes)]) {
+            Done::Ok(n) => {
+                if n <= 0 {
+                    return 0 - 1;
+                }
+                at = at + n;
+            }
+            Done::Failed(e) => {
+                return 0 - 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// `t[at .. at + n]` to the file `path`, made or emptied when `fresh` and added to otherwise: 0, or -1 with a refusal.
+fn put[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), path: int, fresh: bool, at: int, n: int) -> [fs_write(""), file_write] int {
+    var status = 0 - 1;
+    if !fileio.covers(fs, text.bytes(t, path)) {
+        return err.fail(m, t, "llama-write", text.f1(m, t, "cannot write $", path));
+    }
+    if fresh {
+        match open_write(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    } else {
+        match open_append(fs, text.bytes(t, path)) {
+            Opened::Ok(opened) => {
+                var out = opened;
+                borrow mut out as &!w in {
+                    status = write_all(w, t[at..at + n]);
+                }
+                file_close(out);
+            }
+            Opened::Failed(e) => {
+            }
+        }
+    }
+    if status != 0 {
+        return err.fail(m, t, "llama-write", text.f1(m, t, "cannot write $", path));
+    }
+    return 0;
+}
+
+fn put32[&t](t: &!t [byte], at: int, x: float) -> [] int {
+    let b = f32.bits32(f32.round(x));
+    t[at] = byte_of(b & 255);
+    t[at + 1] = byte_of(b >> 8 & 255);
+    t[at + 2] = byte_of(b >> 16 & 255);
+    t[at + 3] = byte_of(b >> 24 & 255);
+    return 0;
+}
+
+fn word_at[&t](t: &!t [byte], at: int) -> [] float {
+    return f32.from_bits32(int_of(t[at]) | int_of(t[at + 1]) << 8 | int_of(t[at + 2]) << 16 | int_of(t[at + 3]) << 24);
+}
+
+fn half_at[&t](t: &!t [byte], at: int) -> [] float {
+    return f32.from_bits16(int_of(t[at]) | int_of(t[at + 1]) << 8);
+}
+
+// An F32 tensor of `n` values, copied to `path`.
+fn copy_f32[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, name: int, path: int, n: int) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let r = find(m, t, m[file + 3], name, true);
+    if r < 0 {
+        return 0 - 1;
+    }
+    if m[r + 4] != 0 || m[r + 6] != n {
+        return err.fail(m, t, "llama-tensor", text.f2(m, t, "the tensor `$` is not $ values of F32", name, text.num(m, t, n)));
+    }
+    let sc = m[file + 4];
+    let total = 4 * n;
+    var done = 0;
+    while done < total {
+        var k = total - done;
+        if k > in_cap() {
+            k = in_cap();
+        }
+        if fetch(m, t, fs, file, data_at(m, file, r) + done, k, name) < 0 || put(m, t, fs, path, done == 0, sc, k) < 0 {
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return 0;
+}
+
+// `n` times the f32 `x` (or, `ramp` 1, the numbers 0, 1, 2 ...; `ramp` 2, n, n - 1 ... 1) to `path`.
+fn fill[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, path: int, n: int, x: float, ramp: int) -> [fs_write(""), file_write] int {
+    let sc = m[file + 4];
+    var done = 0;
+    var fresh = true;
+    while done < n || fresh {
+        var k = n - done;
+        if k > 1048576 {
+            k = 1048576;
+        }
+        var i = 0;
+        while i < k {
+            if ramp == 1 {
+                put32(t, sc + 4 * i, float_of(done + i));
+            } else if ramp == 2 {
+                put32(t, sc + 4 * i, float_of(n - done - i));
+            } else {
+                put32(t, sc + 4 * i, x);
+            }
+            i = i + 1;
+        }
+        if put(m, t, fs, path, fresh, sc, 4 * k) < 0 {
+            return 0 - 1;
+        }
+        fresh = false;
+        done = done + k;
+    }
+    return 0;
+}
+
+// `rows` rows of `width` f32 to `path`, entry (s, c) of kind `what`: 1 the mask (0 where c <= s, -1e9 after), 4 cos, 5 sin (the angle of position s and pair c: s / base^(c / width), each
+// step rounded to f32 as the reference's float32 is), 7 a one where c <= s, 0 elsewhere. Written a megabyte at a time.
+fn table[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, path: int, rows: int, width: int, what: int, base: float) -> [fs_write(""), file_write] int {
+    let sc = m[file + 4];
+    var per = 262144 / width;
+    if per < 1 {
+        per = 1;
+    }
+    var s = 0;
+    while s < rows {
+        var n = rows - s;
+        if n > per {
+            n = per;
+        }
+        var j = 0;
+        while j < n {
+            let row = s + j;
+            var c = 0;
+            while c < width {
+                var x = 0.0;
+                if what == 1 && c > row {
+                    x = 0.0 - 1000000000.0;
+                } else if what == 7 && c <= row {
+                    x = 1.0;
+                } else if what == 4 || what == 5 {
+                    let pw = f32.round(math.exp(float_of(c) / float_of(width) * math.log(base)));
+                    let angle = f32.round(float_of(row) * f32.round(1.0 / pw));
+                    if what == 4 {
+                        x = math.cos(angle);
+                    } else {
+                        x = math.sin(angle);
+                    }
+                }
+                put32(t, sc + 4 * (j * width + c), x);
+                c = c + 1;
+            }
+            j = j + 1;
+        }
+        if put(m, t, fs, path, s == 0, sc, 4 * n * width) < 0 {
+            return 0 - 1;
+        }
+        s = s + n;
+    }
+    return 0;
+}
+
+// The ggml types read, their values and bytes a block; 0 for any other.
+fn kind_values(ty: int) -> [] int {
+    if ty == 8 {
+        return 32;
+    }
+    if ty == 12 || ty == 14 {
+        return 256;
+    }
+    return 0;
+}
+
+fn kind_bytes(ty: int) -> [] int {
+    if ty == 8 {
+        return 34;
+    }
+    if ty == 12 {
+        return 144;
+    }
+    if ty == 14 {
+        return 210;
+    }
+    return 0;
+}
+
+// Q4_K's scale and min of sub-block j (ggml's get_scale_min_k4), from its 12 bytes at `q`.
+fn scale_min[&t](t: &!t [byte], q: int, j: int) -> [] (int, int) {
+    if j < 4 {
+        return (int_of(t[q + j]) & 63, int_of(t[q + j + 4]) & 63);
+    }
+    let a = int_of(t[q + j + 4]) & 15 | int_of(t[q + j - 4]) >> 6 << 4;
+    let b = int_of(t[q + j + 4]) >> 4 | int_of(t[q + j]) >> 6 << 4;
+    return (a, b);
+}
+
+// One block of type `ty` at `p` to its codes at `co` (a byte a value), its scales at `so` and its offsets at `oo` (an f32 a 16 values each).
+fn decode_block[&t](t: &!t [byte], ty: int, p: int, co: int, so: int, oo: int) -> [] int {
+    if ty == 8 {
+        let d = half_at(t, p);
+        var j = 0;
+        while j < 32 {
+            t[co + j] = t[p + 2 + j];
+            j = j + 1;
+        }
+        put32(t, so, d);
+        put32(t, so + 4, d);
+        put32(t, oo, 0.0);
+        put32(t, oo + 4, 0.0);
+        return 0;
+    }
+    if ty == 14 {
+        // ql: 128 bytes of low nibbles, qh: 64 of high pairs, 16 scales of a signed byte, d an f16; value l + 32 k of a half is in its group 2 k + l / 16 (as tests/kolibri_gpu.cho's q6k)
+        let d = half_at(t, p + 208);
+        var half = 0;
+        while half < 2 {
+            let ql = p + 64 * half;
+            let qh = p + 128 + 32 * half;
+            let ss = p + 192 + 8 * half;
+            let o = co + 128 * half;
+            var g = 0;
+            while g < 8 {
+                var gs = int_of(t[ss + g]);
+                if gs > 127 {
+                    gs = gs - 256;
+                }
+                put32(t, so + 4 * (8 * half + g), d * float_of(gs));
+                put32(t, oo + 4 * (8 * half + g), 0.0);
+                g = g + 1;
+            }
+            var l = 0;
+            while l < 32 {
+                let h = int_of(t[qh + l]);
+                let lo = int_of(t[ql + l]);
+                let hi = int_of(t[ql + l + 32]);
+                t[o + l] = byte_of((lo & 15 | (h & 3) << 4) - 32 & 255);
+                t[o + l + 32] = byte_of((hi & 15 | (h >> 2 & 3) << 4) - 32 & 255);
+                t[o + l + 64] = byte_of((lo >> 4 | (h >> 4 & 3) << 4) - 32 & 255);
+                t[o + l + 96] = byte_of((hi >> 4 | (h >> 6 & 3) << 4) - 32 & 255);
+                l = l + 1;
+            }
+            half = half + 1;
+        }
+        return 0;
+    }
+    // Q4_K: d, dmin, 12 bytes of scales and mins, 128 of codes; values 64 j .. 64 j + 31 are the low nibbles of 32 bytes (sub-block 2 j), the next 32 their high ones (2 j + 1)
+    let d = half_at(t, p);
+    let dmin = half_at(t, p + 2);
+    var j = 0;
+    while j < 4 {
+        let (s1, m1) = scale_min(t, p + 4, 2 * j);
+        let (s2, m2) = scale_min(t, p + 4, 2 * j + 1);
+        let q = p + 16 + 32 * j;
+        var l = 0;
+        while l < 32 {
+            let b = int_of(t[q + l]);
+            t[co + 64 * j + l] = byte_of(b & 15);
+            t[co + 64 * j + 32 + l] = byte_of(b >> 4);
+            l = l + 1;
+        }
+        let a1 = d * float_of(s1);
+        let a2 = d * float_of(s2);
+        let c1 = 0.0 - dmin * float_of(m1);
+        let c2 = 0.0 - dmin * float_of(m2);
+        put32(t, so + 16 * j, a1);
+        put32(t, so + 16 * j + 4, a1);
+        put32(t, so + 16 * j + 8, a2);
+        put32(t, so + 16 * j + 12, a2);
+        put32(t, oo + 16 * j, c1);
+        put32(t, oo + 16 * j + 4, c1);
+        put32(t, oo + 16 * j + 8, c2);
+        put32(t, oo + 16 * j + 12, c2);
+        j = j + 1;
+    }
+    return 0;
+}
+
+// The file's row a written row is: in the halves' order within each run of `perm` rows (a head), or the same row when `perm` is 0.
+fn source_row(i: int, perm: int) -> [] int {
+    if perm == 0 {
+        return i;
+    }
+    let h = i / perm * perm;
+    let r = i - h;
+    if r < perm / 2 {
+        return h + 2 * r;
+    }
+    return h + 2 * (r - perm / 2) + 1;
+}
+
+// The matrix tensor `name` (its rows of k, k its first dimension), added to `base`.q, .s and (with `off`) .c, the files emptied first when `fresh`; or, `f32path` not -1, its values
+// as f32 rows to that file. `perm` > 0 puts each run of `perm` rows in the halves' order. With `four` (a Q4_K tensor, section 12) it is written as `base`.q4 (two codes a byte, the low
+// nibble first), .s (an f32 a 32: `d sc`) and .c (an f32 a 32: `8 d sc - dmin m`, for `dequant_q4`'s `code - 8`). Answers the number of rows, or -1 with a refusal.
+fn matrix[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, name: int, base: int, fresh: bool, off: bool, perm: int, f32path: int, four: bool) -> [fs_read(""), file_read, fs_write(""), file_write] int {
+    let r = find(m, t, m[file + 3], name, true);
+    if r < 0 {
+        return 0 - 1;
+    }
+    let ty = m[r + 4];
+    let bv = kind_values(ty);
+    if bv == 0 {
+        return err.fail(m, t, "llama-kind", text.f2(m, t, "the tensor `$` has ggml type $, which this program does not convert (Q8_0, Q4_K, Q6_K)", name, text.num(m, t, ty)));
+    }
+    if four && ty != 12 {
+        return err.fail(m, t, "llama-kind", text.f2(m, t, "the tensor `$` has ggml type $, and the 4-bit form takes Q4_K only", name, text.num(m, t, ty)));
+    }
+    let bb = kind_bytes(ty);
+    let k = cols(m, t, r);
+    if k < 1 || k % bv != 0 || m[r + 6] % k != 0 {
+        return err.fail(m, t, "llama-tensor", text.f2(m, t, "the tensor `$`'s rows are not whole blocks of $", name, text.num(m, t, bv)));
+    }
+    let rows = m[r + 6] / k;
+    let rb = k / bv * bb;
+    var cr = in_cap() / rb;
+    if cr * k > in_cap() {
+        cr = in_cap() / k;
+    }
+    if perm > 0 {
+        cr = perm;
+        if rows % perm != 0 || perm % 2 != 0 || perm * rb > in_cap() || perm * k > in_cap() {
+            return err.fail(m, t, "llama-tensor", text.f1(m, t, "the tensor `$` is not whole heads that fit a chunk", name));
+        }
+    }
+    if cr < 1 {
+        return err.fail(m, t, "llama-tensor", text.f1(m, t, "a row of the tensor `$` does not fit a chunk", name));
+    }
+    let sc = m[file + 4];
+    let co = sc + o_codes();
+    let so = sc + o_scales();
+    let oo = sc + o_offs();
+    let fo = sc + o_f32();
+    let qp = text.f1(m, t, "$.q", base);
+    let sp = text.f1(m, t, "$.s", base);
+    let cp = text.f1(m, t, "$.c", base);
+    let q4p = text.f1(m, t, "$.q4", base);
+    var done = 0;
+    while done < rows {
+        var nr = rows - done;
+        if nr > cr {
+            nr = cr;
+        }
+        if fetch(m, t, fs, file, data_at(m, file, r) + done * rb, nr * rb, name) < 0 {
+            return 0 - 1;
+        }
+        var i = 0;
+        while i < nr {
+            let src = sc + source_row(i, perm) * rb;
+            var b = 0;
+            while b < k / bv {
+                let v = i * k + b * bv;
+                decode_block(t, ty, src + b * bb, co + v, so + v / 4, oo + v / 4);
+                b = b + 1;
+            }
+            i = i + 1;
+        }
+        if four {
+            // in place, each written index no later than the ones it reads: two codes a byte; a 32's scale (both 16s have it) and its offset with the 8 of `code - 8` taken in
+            var v = 0;
+            while v < nr * k {
+                t[co + v / 2] = byte_of(int_of(t[co + v]) | int_of(t[co + v + 1]) << 4);
+                v = v + 2;
+            }
+            var gi = 0;
+            while gi < nr * k / 32 {
+                let s32 = word_at(t, so + 8 * gi);
+                let c32 = word_at(t, oo + 8 * gi);
+                put32(t, so + 4 * gi, s32);
+                put32(t, oo + 4 * gi, 8.0 * s32 + c32);
+                gi = gi + 1;
+            }
+            let first = fresh && done == 0;
+            if put(m, t, fs, q4p, first, co, nr * k / 2) < 0 || put(m, t, fs, sp, first, so, nr * k / 8) < 0 || put(m, t, fs, cp, first, oo, nr * k / 8) < 0 {
+                return 0 - 1;
+            }
+        } else if f32path >= 0 {
+            var v = 0;
+            while v < nr * k {
+                var c = int_of(t[co + v]);
+                if c > 127 {
+                    c = c - 256;
+                }
+                let g = 4 * (v / 16);
+                put32(t, fo + 4 * v, f32.round(float_of(c) * word_at(t, so + g)) + word_at(t, oo + g));
+                v = v + 1;
+            }
+            if put(m, t, fs, f32path, done == 0, fo, 4 * nr * k) < 0 {
+                return 0 - 1;
+            }
+        } else {
+            let first = fresh && done == 0;
+            if put(m, t, fs, qp, first, co, nr * k) < 0 || put(m, t, fs, sp, first, so, nr * k / 4) < 0 {
+                return 0 - 1;
+            }
+            if off && put(m, t, fs, cp, first, oo, nr * k / 4) < 0 {
+                return 0 - 1;
+            }
+        }
+        done = done + nr;
+    }
+    return rows;
+}
+
+// llama.cpp's `use_more_bits`: the layers whose `attn_v` and `ffn_down` a Q4_K_M file keeps as Q6_K (section 12). models/llama_step.model computes the same.
+fn more_bits(l: int, nl: int) -> [] bool {
+    return l < nl / 8 || l >= 7 * nl / 8 || (l - nl / 8) % 3 == 2;
+}
+
+// The ggml type of the tensor `name`, or -1 when the file has none.
+fn kind_of[&m, &t](m: &!m [int], t: &!t [byte], g: int, name: int) -> [] int {
+    let r = find(m, t, g, name, false);
+    if r < 0 {
+        return 0 - 1;
+    }
+    return m[r + 4];
+}
+
+// 1 when every layer's matrices are Q4_K but `attn_v` and `ffn_down` on the layers of `more_bits`, which are Q6_K (Q4_K_M's layout: section 12's 4-bit form applies); else 0.
+fn q4_layout[&m, &t](m: &!m [int], t: &!t [byte], g: int, nl: int) -> [] int {
+    var l = 0;
+    while l < nl {
+        let mark = m[mem.top_slot()];
+        let tmark = m[mem.text_slot()];
+        var vd = 12;
+        if more_bits(l, nl) {
+            vd = 14;
+        }
+        let ok = kind_of(m, t, g, blk(m, t, l, ".attn_q.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_k.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_output.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".ffn_gate.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".ffn_up.weight")) == 12 && kind_of(m, t, g, blk(m, t, l, ".attn_v.weight")) == vd && kind_of(m, t, g, blk(m, t, l, ".ffn_down.weight")) == vd;
+        m[mem.top_slot()] = mark;
+        m[mem.text_slot()] = tmark;
+        if !ok {
+            return 0;
+        }
+        l = l + 1;
+    }
+    return 1;
+}
+
+fn blk[&m, &t](m: &!m [int], t: &!t [byte], l: int, tail: &static [byte]) -> [] int {
+    return text.cat3(m, t, text.lit(m, t, "blk."), text.num(m, t, l), text.lit(m, t, tail));
+}
+
+fn out_name[&m, &t](m: &!m [int], t: &!t [byte], dir: int, first: &static [byte], l: int, tail: &static [byte]) -> [] int {
+    return text.cat3(m, t, text.f2(m, t, "$/$", dir, text.lit(m, t, first)), text.num(m, t, l), text.lit(m, t, tail));
+}
+
+// The model's sizes, read and checked: `[nl, d, nq, nkv, hd, ff, v, off, ctx, eps bits, base bits, q4]` (q4: `q4_layout`), or -1 with a refusal.
+fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
+    if !meta_is(m, t, g, "general.architecture", "llama") {
+        return err.fail(m, t, "llama-meta", text.lit(m, t, "the file's `general.architecture` is not `llama`"));
+    }
+    let nl = meta_int(m, t, g, "llama.block_count", true);
+    let d = meta_int(m, t, g, "llama.embedding_length", true);
+    let nq = meta_int(m, t, g, "llama.attention.head_count", true);
+    let nkv = meta_int(m, t, g, "llama.attention.head_count_kv", true);
+    let ff = meta_int(m, t, g, "llama.feed_forward_length", true);
+    let ctx = meta_int(m, t, g, "llama.context_length", true);
+    let eps = meta_float(m, t, g, "llama.attention.layer_norm_rms_epsilon", true, 0.0);
+    let base = meta_float(m, t, g, "llama.rope.freq_base", false, 10000.0);
+    if nl < 0 || d < 0 || nq < 0 || nkv < 0 || ff < 0 || ctx < 0 || err.failed(m) {
+        return 0 - 1;
+    }
+    if nl < 1 || nq < 1 || nkv < 1 || nq % nkv != 0 || d % 256 != 0 || ff % 256 != 0 {
+        return err.fail(m, t, "llama-meta", text.lit(m, t, "the layers, heads or widths are not ones these kernels take (widths a multiple of 256, the query heads a multiple of the key heads)"));
+    }
+    var hd = meta_int(m, t, g, "llama.attention.key_length", false);
+    if hd < 0 {
+        hd = d / nq;
+    }
+    let vl = meta_int(m, t, g, "llama.attention.value_length", false);
+    if hd % 32 != 0 || hd > 256 || vl >= 0 && vl != hd {
+        return err.fail(m, t, "llama-meta", text.n1(m, t, "a head of $ is not one these kernels take (a multiple of 32, at most 256, keys and values alike)", hd));
+    }
+    let rd = meta_int(m, t, g, "llama.rope.dimension_count", false);
+    if rd >= 0 && rd != hd {
+        return err.fail(m, t, "llama-rope", text.n2(m, t, "the rotary turns $ of a head's $ dimensions: a rotary on part of a head is not done", rd, hd));
+    }
+    let factor = meta_float(m, t, g, "llama.rope.scaling.factor", false, 1.0);
+    if factor != 1.0 || find(m, t, g, text.lit(m, t, "rope_freqs.weight"), false) >= 0 {
+        return err.fail(m, t, "llama-rope", text.lit(m, t, "the file scales its rotary (llama.rope.scaling.factor or a rope_freqs tensor): not done"));
+    }
+    if !(eps > 0.0) || !(base > 1.0) {
+        return err.fail(m, t, "llama-meta", text.lit(m, t, "the norm's epsilon or the rotary's base is not a number these kernels take"));
+    }
+    let emb = find(m, t, g, text.lit(m, t, "token_embd.weight"), true);
+    if emb < 0 {
+        return 0 - 1;
+    }
+    if cols(m, t, emb) != d || m[emb + 6] % d != 0 || m[emb + 6] / d % 64 != 0 {
+        return err.fail(m, t, "llama-meta", text.lit(m, t, "the embedding is not a multiple of 64 rows of the model's width (the arg max and the sampler take chunks of 64)"));
+    }
+    // OFF: whether any matrix has offsets
+    var off = 0;
+    let list = m[g + gguf.f_tensor_list()];
+    var i = 0;
+    while i < mem.size(m, list) {
+        if m[mem.get(m, list, i) + 4] == 12 {
+            off = 1;
+        }
+        i = i + 1;
+    }
+    let q4 = q4_layout(m, t, g, nl);
+    let out = mem.grab(m, 12);
+    m[out] = nl;
+    m[out + 1] = d;
+    m[out + 2] = nq;
+    m[out + 3] = nkv;
+    m[out + 4] = hd;
+    m[out + 5] = ff;
+    m[out + 6] = m[emb + 6] / d;
+    m[out + 7] = off;
+    m[out + 8] = ctx;
+    m[out + 9] = f32.bits32(f32.round(eps));
+    m[out + 10] = f32.bits32(f32.round(base));
+    m[out + 11] = q4;
+    return out;
+}
+
+fn say_num[&m, &t, &i](m: &!m [int], t: &!t [byte], io: &!i Io, name: &static [byte], v: int) -> [io_write] int {
+    io.write_all(io, name);
+    io.write_all(io, "=");
+    io.write_all(io, text.bytes(t, text.num(m, t, v)));
+    io.write_all(io, " ");
+    return 0;
+}
+
+fn sizes[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, args] int {
+    let file = open_gguf(m, t, fs, arg(args, 2));
+    if file < 0 {
+        return 0 - 1;
+    }
+    let g = m[file + 3];
+    let z = sizes_of(m, t, g);
+    if z < 0 {
+        return 0 - 1;
+    }
+    let eos = meta_int(m, t, g, "tokenizer.ggml.eos_token_id", true);
+    let bos = meta_int(m, t, g, "tokenizer.ggml.bos_token_id", true);
+    if eos < 0 || bos < 0 {
+        return 0 - 1;
+    }
+    say_num(m, t, io, "NL", m[z]);
+    say_num(m, t, io, "D", m[z + 1]);
+    say_num(m, t, io, "NQ", m[z + 2]);
+    say_num(m, t, io, "NKV", m[z + 3]);
+    say_num(m, t, io, "HD", m[z + 4]);
+    say_num(m, t, io, "F", m[z + 5]);
+    say_num(m, t, io, "V", m[z + 6]);
+    io.write_all(io, "EPS=");
+    io.write_all(io, text.bytes(t, f32.fixed(m, t, f32.from_bits32(m[z + 9]), 9)));
+    io.write_all(io, " SC=");
+    io.write_all(io, text.bytes(t, f32.debug(m, t, f32.round(1.0 / math.sqrt(float_of(m[z + 4]))))));
+    io.write_all(io, " ");
+    say_num(m, t, io, "OFF", m[z + 7]);
+    say_num(m, t, io, "Q4", m[z + 11]);
+    io.write_all(io, "\ncontext ");
+    io.write_all(io, text.bytes(t, text.num(m, t, m[z + 8])));
+    io.write_all(io, "\nends ");
+    io.write_all(io, text.bytes(t, text.num(m, t, eos)));
+    io.write_all(io, " ");
+    io.write_all(io, text.bytes(t, text.num(m, t, bos)));
+    if meta_bool(m, t, g, "tokenizer.ggml.add_bos_token", true) {
+        io.write_all(io, " 1\n");
+    } else {
+        io.write_all(io, " 0\n");
+    }
+    // the template's form (llama/lchat.cho): ChatML with the system block always written (the 1.7B's `system_message`), ChatML, or none this server writes
+    io.write_all(io, "chat ");
+    if !meta_has(m, t, g, "tokenizer.chat_template", "<|im_start|>") {
+        io.write_all(io, "none\n");
+    } else if meta_has(m, t, g, "tokenizer.chat_template", "system_message") {
+        io.write_all(io, "chatml-sys\n");
+    } else {
+        io.write_all(io, "chatml\n");
+    }
+    return 0;
+}
+
+fn weights[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let file = open_gguf(m, t, fs, arg(args, 2));
+    if file < 0 {
+        return 0 - 1;
+    }
+    let g = m[file + 3];
+    let dir = text.from_bytes(m, t, arg(args, 3));
+    var keep = false;
+    if arg_count(args) == 5 {
+        keep = text.is(t, text.from_bytes(m, t, arg(args, 4)), "keep");
+        if !keep {
+            return err.fail(m, t, "llama-usage", text.lit(m, t, "the last word of `weights` is `keep` or nothing"));
+        }
+    }
+    let z = sizes_of(m, t, g);
+    if z < 0 {
+        return 0 - 1;
+    }
+    let nl = m[z];
+    let d = m[z + 1];
+    let nq = m[z + 2];
+    let nkv = m[z + 3];
+    let hd = m[z + 4];
+    let ff = m[z + 5];
+    let v = m[z + 6];
+    let off = m[z + 7] == 1;
+    let q4 = m[z + 11] == 1;
+    var perm = hd;
+    if keep {
+        perm = 0;
+    }
+    let kc = top_slots();
+    var bad = fill(m, t, fs, file, text.cat3(m, t, text.f1(m, t, "$/ones_", dir), text.num(m, t, (nq + 2 * nkv) * hd), text.lit(m, t, ".f32")), (nq + 2 * nkv) * hd, 1.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.cat3(m, t, text.f1(m, t, "$/ones_", dir), text.num(m, t, d), text.lit(m, t, ".f32")), d, 1.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.cat3(m, t, text.f1(m, t, "$/ones_", dir), text.num(m, t, ff), text.lit(m, t, ".f32")), ff, 1.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.cat3(m, t, text.f1(m, t, "$/ones_", dir), text.num(m, t, v), text.lit(m, t, ".f32")), v, 1.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/zd.f32", dir), d, 0.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/rank.f32", dir), v, 0.0, 2) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/zmk.f32", dir), v, 0.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/ciota.f32", dir), v / 64, 0.0, 1) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/cslot.f32", dir), kc, 0.0, 1) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/czero.f32", dir), kc * 64, 0.0, 0) < 0;
+    bad = bad || table(m, t, fs, file, text.f1(m, t, "$/ctri.f32", dir), kc, kc, 7, 0.0) < 0;
+    bad = bad || table(m, t, fs, file, text.f1(m, t, "$/tri64.f32", dir), 64, 64, 7, 0.0) < 0;
+    bad = bad || copy_f32(m, t, fs, file, text.lit(m, t, "output_norm.weight"), text.f1(m, t, "$/fnorm.f32", dir), d) < 0;
+    if bad {
+        return 0 - 1;
+    }
+    // the head: the file's `output`, or its embedding where it ties the two
+    var hn = text.lit(m, t, "output.weight");
+    if find(m, t, g, hn, false) < 0 {
+        hn = text.lit(m, t, "token_embd.weight");
+    }
+    let hr = matrix(m, t, fs, file, hn, text.f1(m, t, "$/head", dir), true, off, 0, 0 - 1, false);
+    if hr < 0 {
+        return 0 - 1;
+    }
+    if hr != v {
+        return err.fail(m, t, "llama-tensor", text.n2(m, t, "the head has $ rows, not the vocabulary's $", hr, v));
+    }
+    if matrix(m, t, fs, file, text.lit(m, t, "token_embd.weight"), text.f1(m, t, "$/emb", dir), true, false, 0, text.f1(m, t, "$/emb.f32", dir), false) < 0 {
+        return 0 - 1;
+    }
+    io.write_all(io, "the head and the embedding\n");
+    var l = 0;
+    while l < nl {
+        let mark = m[mem.top_slot()];
+        let tmark = m[mem.text_slot()];
+        bad = copy_f32(m, t, fs, file, blk(m, t, l, ".attn_norm.weight"), out_name(m, t, dir, "a", l, ".norm.f32"), d) < 0;
+        bad = bad || copy_f32(m, t, fs, file, blk(m, t, l, ".ffn_norm.weight"), out_name(m, t, dir, "m", l, ".norm.f32"), d) < 0;
+        let qkv = out_name(m, t, dir, "a", l, ".qkv");
+        // section 12: 4-bit where the layer's matrix is all Q4_K (q, k and v's fused one and `down` but on the layers of `more_bits`; `o`, `gate`, `up` everywhere)
+        let fl = q4 && !more_bits(l, nl);
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_q.weight"), qkv, true, off, perm, 0 - 1, fl) != nq * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_k.weight"), qkv, false, off, perm, 0 - 1, fl) != nkv * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_v.weight"), qkv, false, off, 0, 0 - 1, fl) != nkv * hd;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".attn_output.weight"), out_name(m, t, dir, "a", l, ".o"), true, off, 0, 0 - 1, q4) != d;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_gate.weight"), out_name(m, t, dir, "m", l, ".gate"), true, off, 0, 0 - 1, q4) != ff;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_up.weight"), out_name(m, t, dir, "m", l, ".up"), true, off, 0, 0 - 1, q4) != ff;
+        bad = bad || matrix(m, t, fs, file, blk(m, t, l, ".ffn_down.weight"), out_name(m, t, dir, "m", l, ".down"), true, off, 0, 0 - 1, fl) != d;
+        if bad {
+            if !err.failed(m) {
+                err.fail(m, t, "llama-tensor", text.n1(m, t, "a matrix of layer $ is not the shape the file's sizes say", l));
+            }
+            return 0 - 1;
+        }
+        m[mem.top_slot()] = mark;
+        m[mem.text_slot()] = tmark;
+        io.write_all(io, "layer ");
+        io.write_all(io, text.bytes(t, text.num(m, t, l)));
+        io.write_all(io, "\n");
+        m[mem.top_slot()] = mark;
+        m[mem.text_slot()] = tmark;
+        l = l + 1;
+    }
+    return 0;
+}
+
+// The whole number of at most 7 digits `h`, or -1.
+fn count_of[&t](t: &!t [byte], h: int) -> [] int {
+    var v = 0;
+    var digits = text.size(h) > 0 && text.size(h) < 8;
+    var k = 0;
+    while digits && k < text.size(h) {
+        let c = text.at(t, h, k);
+        digits = c >= 48 && c <= 57;
+        v = v * 10 + c - 48;
+        k = k + 1;
+    }
+    if !digits {
+        return 0 - 1;
+    }
+    return v;
+}
+
+fn inputs[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    let file = open_gguf(m, t, fs, arg(args, 2));
+    if file < 0 {
+        return 0 - 1;
+    }
+    let z = sizes_of(m, t, m[file + 3]);
+    if z < 0 {
+        return 0 - 1;
+    }
+    let dir = text.from_bytes(m, t, arg(args, 3));
+    let tt = count_of(t, text.from_bytes(m, t, arg(args, 4)));
+    let rows = count_of(t, text.from_bytes(m, t, arg(args, 5)));
+    let pb = count_of(t, text.from_bytes(m, t, arg(args, 6)));
+    if tt < 64 || tt % 64 != 0 || rows < 1 || pb < 1 || pb > 64 {
+        return err.fail(m, t, "llama-usage", text.lit(m, t, "the positions are a multiple of 64 (at most 7 digits), the rows at least 1, the pass 1 to 64 tokens"));
+    }
+    let hd = m[z + 4];
+    let base = f32.from_bits32(m[z + 10]);
+    var bad = table(m, t, fs, file, text.f1(m, t, "$/cos.f32", dir), rows, hd / 2, 4, base) < 0;
+    bad = bad || table(m, t, fs, file, text.f1(m, t, "$/sin.f32", dir), rows, hd / 2, 5, base) < 0;
+    bad = bad || table(m, t, fs, file, text.f1(m, t, "$/mask.f32", dir), rows, tt, 1, base) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/id0.f32", dir), 1, 0.0, 0) < 0;
+    bad = bad || fill(m, t, fs, file, text.f1(m, t, "$/zpb.f32", dir), pb, 0.0, 0) < 0;
+    if bad {
+        return 0 - 1;
+    }
+    io.write_all(io, "rows ");
+    io.write_all(io, text.bytes(t, text.num(m, t, rows)));
+    io.write_all(io, " positions ");
+    io.write_all(io, text.bytes(t, text.num(m, t, tt)));
+    io.write_all(io, "\n");
+    return 0;
+}
+
+fn is_word[&a](x: &a [byte], y: &static [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if int_of(x[i]) != int_of(y[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn report[&m, &t, &i](m: &!m [int], t: &!t [byte], io: &!i Io) -> [err_write] int {
+    var i = 0;
+    while i < err.count(m) {
+        let (rule, msg) = err.nth(m, i);
+        io.error_all(io, "error[");
+        io.error_all(io, text.bytes(t, rule));
+        io.error_all(io, "]: ");
+        io.error_all(io, text.bytes(t, msg));
+        io.error_all(io, "\n");
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args) -> [io_write, err_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+    var status = 0 - 2;
+    if arg_count(args) == 3 && is_word(arg(args, 1), "sizes") {
+        status = sizes(m, t, io, fs, args);
+    } else if (arg_count(args) == 4 || arg_count(args) == 5) && is_word(arg(args, 1), "weights") {
+        status = weights(m, t, io, fs, args);
+    } else if arg_count(args) == 7 && is_word(arg(args, 1), "inputs") {
+        status = inputs(m, t, io, fs, args);
+    }
+    if status == 0 - 2 {
+        io.error_all(io, "error[llama-usage]: llama_gpu sizes <gguf> | weights <gguf> <dir> [keep] | inputs <gguf> <dir> <positions> <rows> <pass>\n");
+        return 2;
+    }
+    if status < 0 || err.failed(m) {
+        return report(m, t, io);
+    }
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(ffi);
+    release(net);
+    release(clock);
+    var status = 0;
+    borrow mut heap as &!h in {
+        var mb = box_slice(h, words(), 0);
+        var tb = box_slice(h, bytes_cap(), byte_of(0));
+        borrow mut mb as &!mr in {
+            borrow mut tb as &!tr in {
+                let m = contents(mr);
+                let t = contents(tr);
+                mem.init(m);
+                borrow mut io as &!i in {
+                    borrow fs as &f in {
+                        borrow args as &a in {
+                            status = run(m, t, i, f, a);
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(fs);
+    release(args);
+    return status;
+}

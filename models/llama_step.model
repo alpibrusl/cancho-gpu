@@ -1,0 +1,375 @@
+# A Llama decoder a token a step, with caches of the keys and values (docs/eurollm.md section 6, E4): any GGUF of the `llama` architecture, every size from the file. Layers 0 .. NL - 1,
+# each an attention half and an MLP half, then the final norm and the head. A request of N runs N steps.
+#
+#     cancho-gpu-metal-session models/llama_step.model CHX=<tests/chx> W=<the weights> X=<a run's tables> T=<cached positions, a multiple of TS> NS=<rows of the tables> <the sizes>
+#
+# The sizes are the file's, which `llama_gpu sizes <gguf>` prints as definitions: NL, D, NQ, NKV, HD, F, V, EPS, SC (the attention's scale, 1 / sqrt(HD)), OFF. Nothing here names a model.
+#
+# W, the weights (`llama_gpu weights`). Every matrix NAME is NAME.q (a signed byte a weight, in the matrix's order), NAME.s (an f32 scale for each 16 weights of a row) and, where OFF is 1,
+# NAME.c (an f32 for each 16, added: the weight is `code x scale + c`). That one form holds Q8_0 (a scale a block of 32 written twice), Q6_K (codes q - 32, a scale a 16) and Q4_K (codes 0
+# .. 15, `d sc` and `-dmin m` a 32 written twice), each exactly in f32; OFF is 1 when a matrix of the file has offsets (Q4_K), and then every matrix has NAME.c (zeros for the others).
+# Q4=1 (section 12: a Q4_K_M file, `llama_gpu sizes` checks its layout) writes the matrices that are all Q4_K as NAME.q4 (two codes a byte), NAME.s and NAME.c (an f32 a 32 each:
+# the weight is `(code - 8) s + c`): `o`, `gate` and `up` in every layer, q, k and v's and `down` in the layers MB(i) is 0 for; the others, and the head, stay in the form above.
+# For layer i: a<i>.norm.f32, a<i>.qkv (q, k and v's rows one after another, q's and k's put back in the halves' order: section 5), a<i>.o; m<i>.norm.f32, m<i>.gate, m<i>.up, m<i>.down.
+# Once: fnorm.f32, head (the file's `output`, or its embedding where it has none), emb.f32 (the embedding as f32 rows, picked by the id), zd.f32 (D zeros), ones_<n>.f32 (the row scales of
+# the products: a one for each of n rows), and the arg max's and the sampler's (as models/kolibri_step.model): rank.f32, zmk.f32, ciota.f32, cslot.f32, czero.f32, ctri.f32, tri64.f32.
+# X, a run's (`llama_gpu inputs`): cos.f32 and sin.f32 (NS rows of HD / 2: the angles of position r), mask.f32 (NS rows of T: row r is 0 on the positions 0 .. r and -1e9 after), id0.f32,
+# and for a pass zpb.f32 (PB zeros). The mask grows with the square of the positions: 256 MB for 8,192 (section 6).
+#
+# A request is `N ID MASK` (SAMP=0) or `N ID MASK U`: N steps on the id ID where MASK is 1, on the id the step before chose where it is 0; U the step's uniform number. Its answer is the
+# id the step chose. PASS=1 adds the phase `pass`: `pass 1 ID ... ID`, PB tokens a repetition into the caches, no head (a prompt's token chooses nothing).
+# SAVE=1 writes out<i>.f32 (the row after layer i), final.f32 and logits.f32 at a checkpoint. F32= I8= (empty) reads and writes every file as text: tests/llama_step.sh, in the gate.
+text CHX = tests/chx
+text W = .
+text X = .
+text EPS = 0.00001
+text SC = 0.08838834764831845
+text PC = 0.05
+text INVT = 1
+text F32 = f32
+text I8 = i8
+const T = 512
+const NS = 528
+const TS = 64
+const NL = 24
+const D = 2048
+const NQ = 16
+const NKV = 8
+const HD = 128
+const F = 5632
+const V = 128000
+const OFF = 0
+const Q4 = 0
+const GEN = 1
+const SAMP = 0
+const SAVE = 0
+const PASS = 0
+const PB = 16
+const PBM = 4
+const BN = 256
+const TOPK = 40
+const KC = 48
+const CB = 16
+const GB = 8
+
+# One product of a row by a matrix of n rows of k: $nm.y is the matrix's rows times the row `src`. With OFF, the offsets' part is the 16-sums of the row times NAME.c, added
+# (matvec_res.chx): sum over a group of (code scale + c) x = scale (sum of code x) + c (sum of x).
+block prod(nm, src, n, k, wf, f4)
+    if f4
+        program M$nm $CHX/matvec_q4f_rows.chx n=$n k=$k
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q4 $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=$k G=32
+        link $src -> G$nm.x
+        program $nm $CHX/matvec_res.chx n=$n k=${k / 32}
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
+    if OFF
+        program M$nm $CHX/matvec_i8_rows.chx n=$n k=$k gs=16
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=$k G=16
+        link $src -> G$nm.x
+        program $nm $CHX/matvec_res.chx n=$n k=${k / 16}
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
+        program $nm $CHX/matvec_i8_rows.chx n=$n k=$k gs=16
+        link $src -> $nm.x
+        resident $nm.wq $W/$wf.q $I8
+        resident $nm.ws $W/$wf.s $F32
+        resident $nm.wg $W/ones_$n.f32 $F32
+    end
+    end
+end
+
+# the attention half of layer i: L${i}ra.wo is the row after it
+block attn(i)
+    program L${i}an $CHX/rmsnorm_rows.chx r=1 n=$D eps=$EPS
+    if i == 0
+        link emb.wo -> L${i}an.x
+    else
+        link L${i - 1}out.wo -> L${i}an.x
+    end
+    resident L${i}an.w $W/a${i}.norm.f32 $F32
+    use prod("L${i}qkv", "L${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
+    program L${i}po $CHX/dec_post_h.chx r=1 nq=$NQ nkv=$NKV hd=$HD
+    link L${i}qkv.y -> L${i}po.y
+    table L${i}po.cs $X/cos.f32 $NS $F32
+    table L${i}po.sn $X/sin.f32 $NS $F32
+    store L${i}po.kn K${i} $T
+    store L${i}po.vn V${i} $T
+    # the scores over the roll under the step's mask, their softmax and the weighted values TS positions at a time (the long form: no tile grows with T)
+    program L${i}as $CHX/attention_scores_ps.chx nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$HD scale=$SC
+    link L${i}po.q -> L${i}as.q
+    window L${i}as.k K${i}
+    table L${i}as.mask $X/mask.f32 $NS $F32
+    program L${i}st $CHX/attention_stats.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS
+    link L${i}as.sc -> L${i}st.sc
+    program L${i}ap $CHX/attention_pvl_p.chx nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$HD
+    link L${i}as.sc -> L${i}ap.sc
+    link L${i}st.m -> L${i}ap.m
+    link L${i}st.z -> L${i}ap.z
+    window L${i}ap.v V${i}
+    use prod("L${i}op", "L${i}ap.o", D, NQ * HD, "a${i}.o", Q4)
+    program L${i}ra $CHX/step_add.chx n=$D
+    if i == 0
+        link emb.wo -> L${i}ra.w
+    else
+        link L${i - 1}out.wo -> L${i}ra.w
+    end
+    link L${i}op.y -> L${i}ra.d
+end
+
+# the MLP half of layer i, from L${i}ra.wo: L${i}out.wo is the row after the layer
+block ffn(i)
+    program L${i}nrm $CHX/rmsnorm_rows.chx r=1 n=$D eps=$EPS
+    link L${i}ra.wo -> L${i}nrm.x
+    resident L${i}nrm.w $W/m${i}.norm.f32 $F32
+    use prod("L${i}g", "L${i}nrm.y", F, D, "m${i}.gate", Q4)
+    use prod("L${i}u", "L${i}nrm.y", F, D, "m${i}.up", Q4)
+    program L${i}a $CHX/swiglu.chx n=$F
+    link L${i}g.y -> L${i}a.g
+    link L${i}u.y -> L${i}a.u
+    use prod("L${i}d", "L${i}a.y", D, F, "m${i}.down", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
+    program L${i}out $CHX/step_add.chx n=$D
+    link L${i}ra.wo -> L${i}out.w
+    link L${i}d.y -> L${i}out.d
+    if SAVE
+        save L${i}out.wo $X/out${i}.f32 $F32
+    end
+end
+
+# the step's id: the request's where its mask is 1, else the id the step before chose; its row of the embedding (f32 rows picked by the id, plus zeros: a program whose output is the row)
+program cur $CHX/row_mix.chx n=1 bn=1
+input cur.xt
+resident cur.xe $X/id0.f32 $F32
+input cur.m
+program emb $CHX/step_add.chx n=$D
+table emb.w $W/emb.f32 $V $F32 by cur.y 0
+resident emb.d $W/zd.f32 $F32
+
+repeat i in 0 .. NL
+    use attn(i)
+    use ffn(i)
+end
+
+program fn $CHX/rmsnorm_rows.chx r=1 n=$D eps=$EPS
+link L${NL - 1}out.wo -> fn.x
+resident fn.w $W/fnorm.f32 $F32
+use prod("head", "fn.y", V, D, "head", 0)
+if SAVE
+    save fn.y $X/final.f32 $F32
+    save head.y $X/logits.f32 $F32
+end
+if SAMP
+    # the draw, as models/kolibri_step.model's (docs/kolibri.md section 14): the KC chunks of 64 with the largest maxima gathered, of their candidates the TOPK largest kept, then
+    # top-p (PC is 1 - p), then one uniform number through the cumulative sums. INVT is 1 / temperature. KC is at least TOPK and a multiple of 24.
+    program smx $CHX/samp_max.chx r=1 nq=${V / 64} G=2
+    link head.y -> smx.l
+    resident smx.mk $W/zmk.f32 $F32
+    program crk $CHX/rank_idx.chx nq=${V / 64 / CB} b=$CB
+    link smx.cm -> crk.yc
+    link smx.cm -> crk.yr
+    resident crk.ic $W/ciota.f32 $F32
+    resident crk.ir $W/ciota.f32 $F32
+    program coh $CHX/rank_onehot.chx n=${V / 64} k=$KC bk=$GB
+    link crk.cnt -> coh.cnt
+    resident coh.sl $W/cslot.f32 $F32
+    program cg $CHX/gather_chunks.chx k=$KC n=${V / 64} bk=$GB invt=$INVT
+    link coh.s -> cg.s
+    link head.y -> cg.l
+    resident cg.io $W/ciota.f32 $F32
+    program srk $CHX/samp_rank.chx nq=$KC
+    link cg.c -> srk.yc
+    link cg.c -> srk.yr
+    program skp $CHX/samp_keep.chx n=${KC * 64} k=$TOPK bm=64 lo=1000000000
+    link srk.cnt -> skp.cnt
+    link cg.c -> skp.y
+    resident skp.g $W/czero.f32 $F32
+    program sm2 $CHX/samp_max.chx r=1 nq=$KC G=2
+    link skp.z -> sm2.l
+    resident sm2.mk $W/czero.f32 $F32
+    program sg2 $CHX/samp_gmax.chx r=1 nq=$KC
+    link sm2.cm -> sg2.cm
+    program tpm $CHX/topp_mass.chx nq=$KC
+    link skp.z -> tpm.zc
+    link skp.z -> tpm.zr
+    link sg2.gmb -> tpm.gm
+    program tpk $CHX/topp_keep.chx n=${KC * 64} c=$PC lo=1000000000
+    link tpm.m -> tpk.m
+    link skp.z -> tpk.z
+    program ssm $CHX/samp_sum.chx r=1 nq=$KC G=2 invt=1
+    link tpk.zk -> ssm.l
+    resident ssm.mk $W/czero.f32 $F32
+    link sg2.gmb -> ssm.gmb
+    program scu $CHX/samp_cum.chx r=1 nq=$KC bn=24
+    link ssm.cs -> scu.cs
+    resident scu.tri $W/ctri.f32 $F32
+    program spk $CHX/samp_pick.chx r=1 nq=$KC
+    link scu.cum -> spk.cum
+    link ssm.cs -> spk.cs
+    resident spk.iota $W/cslot.f32 $F32
+    input spk.u
+    program slc $CHX/samp_local.chx r=1 nq=$KC G=2 invt=1
+    link tpk.zk -> slc.l
+    resident slc.mk $W/czero.f32 $F32
+    link sg2.gmb -> slc.gmb
+    link spk.tl -> slc.tl
+    resident slc.tri $W/tri64.f32 $F32
+    program aid $CHX/samp_tok.chx r=1 nq=$KC
+    link spk.sel -> aid.sel
+    link slc.cnt -> aid.cnt
+    link cg.base -> aid.base
+    carry aid.tok -> cur.xe
+else
+    # the arg max, the first of equal maxima, as an id from 0
+    program smx $CHX/samp_max.chx r=1 nq=${V / 64} G=2
+    link head.y -> smx.l
+    resident smx.mk $W/zmk.f32 $F32
+    program sgm $CHX/samp_gmax.chx r=1 nq=${V / 64}
+    link smx.cm -> sgm.cm
+    program cand $CHX/amax_cand.chx r=1 nq=${V / 64} G=2
+    link head.y -> cand.l
+    link sgm.gmb -> cand.gmb
+    resident cand.rk $W/rank.f32 $F32
+    program smx2 $CHX/samp_max.chx r=1 nq=${V / 64} G=2
+    link cand.c -> smx2.l
+    resident smx2.mk $W/zmk.f32 $F32
+    program sgm2 $CHX/samp_gmax.chx r=1 nq=${V / 64}
+    link smx2.cm -> sgm2.cm
+    program aid $CHX/amax_id.chx r=1 nq=${V / 64} v1=$V
+    link sgm2.gmb -> aid.gm
+    carry aid.id -> cur.xe
+end
+
+# PASS=1: the phase `pass`, PB tokens a repetition, as models/kolibri_step.model's (docs/kolibri.md section 20). It reads the step's weights and stores into the step's rolls, PB blocks a
+# repetition; the tables' rows are the pass's PB positions (`span`). No head, and the last layer's MLP half is not run: nothing reads it.
+
+# the pass's form of `prod`: PB rows at once
+block pprod(nm, src, n, k, wf, f4)
+    if f4
+        program M$nm $CHX/matmul_q4f_pass.chx m=$PB n=$n k=$k bm=$PBM
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q4 $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=${PB * k} G=32
+        link $src -> G$nm.x
+        program $nm $CHX/matmul_res_pass.chx m=$PB n=$n k=${k / 32} bm=$PBM
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
+    if OFF
+        program M$nm $CHX/matmul_i8_pass.chx m=$PB n=$n k=$k bm=$PBM gs=16
+        link $src -> M$nm.x
+        resident M$nm.wq $W/$wf.q $I8
+        resident M$nm.ws $W/$wf.s $F32
+        resident M$nm.wg $W/ones_$n.f32 $F32
+        program G$nm $CHX/group_sum.chx k=${PB * k} G=16
+        link $src -> G$nm.x
+        program $nm $CHX/matmul_res_pass.chx m=$PB n=$n k=${k / 16} bm=$PBM
+        link G$nm.s -> $nm.x
+        link M$nm.y -> $nm.r
+        resident $nm.w $W/$wf.c $F32
+    else
+        program $nm $CHX/matmul_i8_pass.chx m=$PB n=$n k=$k bm=$PBM gs=16
+        link $src -> $nm.x
+        resident $nm.wq $W/$wf.q $I8
+        resident $nm.ws $W/$wf.s $F32
+        resident $nm.wg $W/ones_$n.f32 $F32
+    end
+    end
+end
+
+block pattn(i)
+    program PL${i}an $CHX/rmsnorm_rows.chx r=$PB n=$D eps=$EPS
+    if i == 0
+        link Pemb.o -> PL${i}an.x
+    else
+        link PL${i - 1}out.wo -> PL${i}an.x
+    end
+    resident PL${i}an.w $W/a${i}.norm.f32 $F32
+    use pprod("PL${i}qkv", "PL${i}an.y", (NQ + 2 * NKV) * HD, D, "a${i}.qkv", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
+    program PL${i}po $CHX/dec_post_h.chx r=$PB nq=$NQ nkv=$NKV hd=$HD
+    link PL${i}qkv.y -> PL${i}po.y
+    table PL${i}po.cs $X/cos.f32 $NS $F32 span
+    table PL${i}po.sn $X/sin.f32 $NS $F32 span
+    store PL${i}po.kn K${i} $T
+    store PL${i}po.vn V${i} $T
+    program PL${i}as $CHX/attention_scores_pbs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T ts=$TS d=$HD scale=$SC
+    link PL${i}po.q -> PL${i}as.q
+    window PL${i}as.k K${i}
+    table PL${i}as.mask $X/mask.f32 $NS $F32 span
+    program PL${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$T cs=$TS
+    link PL${i}as.sc -> PL${i}st.sc
+    program PL${i}ap $CHX/attention_pvl_pb.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T cs=$TS dw=16 d=$HD
+    link PL${i}as.sc -> PL${i}ap.sc
+    link PL${i}st.m -> PL${i}ap.m
+    link PL${i}st.z -> PL${i}ap.z
+    window PL${i}ap.v V${i}
+    use pprod("PL${i}op", "PL${i}ap.o", D, NQ * HD, "a${i}.o", Q4)
+    program PL${i}ra $CHX/step_add.chx n=${PB * D}
+    if i == 0
+        link Pemb.o -> PL${i}ra.w
+    else
+        link PL${i - 1}out.wo -> PL${i}ra.w
+    end
+    link PL${i}op.y -> PL${i}ra.d
+end
+
+block pffn(i)
+    program PL${i}nrm $CHX/rmsnorm_rows.chx r=$PB n=$D eps=$EPS
+    link PL${i}ra.wo -> PL${i}nrm.x
+    resident PL${i}nrm.w $W/m${i}.norm.f32 $F32
+    use pprod("PL${i}g", "PL${i}nrm.y", F, D, "m${i}.gate", Q4)
+    use pprod("PL${i}u", "PL${i}nrm.y", F, D, "m${i}.up", Q4)
+    program PL${i}a $CHX/swiglu.chx n=${PB * F}
+    link PL${i}g.y -> PL${i}a.g
+    link PL${i}u.y -> PL${i}a.u
+    use pprod("PL${i}d", "PL${i}a.y", D, F, "m${i}.down", Q4 * (1 - (i < NL / 8 || i >= 7 * NL / 8 || (i - NL / 8) % 3 == 2)))
+    program PL${i}out $CHX/step_add.chx n=${PB * D}
+    link PL${i}ra.wo -> PL${i}out.w
+    link PL${i}d.y -> PL${i}out.d
+end
+
+if PASS
+    phase pass $PB
+    # the pass's ids, the request's, as an output the embedding rows are picked by
+    program Pcur $CHX/step_add.chx n=$PB
+    input Pcur.w
+    resident Pcur.d $X/zpb.f32 $F32
+    repeat b in 0 .. PB
+        program Pe$b $CHX/step_add.chx n=$D
+        table Pe$b.w $W/emb.f32 $V $F32 by Pcur.wo $b
+        resident Pe$b.d $W/zd.f32 $F32
+    end
+    program Pemb $CHX/rows_cat${PB}.chx n=$D bn=$BN
+    repeat b in 0 .. PB
+        link Pe$b.wo -> Pemb.y$b
+    end
+    repeat i in 0 .. NL
+        use pattn(i)
+        if i < NL - 1
+            use pffn(i)
+        end
+    end
+end
+steps
+if PASS
+    # a pass answers its ids
+    answer Pcur.wo
+end
+if SAMP
+    answer aid.tok
+else
+    answer aid.id
+end

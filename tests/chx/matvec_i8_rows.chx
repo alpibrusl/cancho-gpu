@@ -1,9 +1,10 @@
 // y = x w^T for one row with weights that are byte codes (docs/kolibri.md section 25): matvec_q4_rows.chx with dequant_i8. wq is a signed byte a weight, ws an f32 scale for each
-// 16 weights of a row, wg an f32 for each row. Kolibri 1.1's head is ggml's Q6_K, which the host unpacks to this: a code less 32, and the block's scale times its group's.
-algo matvec_i8_rows(n, k)
+// gs weights of a row, wg an f32 for each row. Kolibri 1.1's head is ggml's Q6_K, which the host unpacks to this with gs 16: a code less 32, and the block's scale times its
+// group's. ggml's Q8_0 (EuroLLM, docs/eurollm.md section 4) is this with gs 32: the code as it is, the block's f16 scale as an f32, wg ones.
+algo matvec_i8_rows(n, k, gs)
   in  x:  f32[1, k]
   in  wq: i8[n, k]
-  in  ws: f32[n, k / 16]
+  in  ws: f32[n, k / gs]
   in  wg: f32[n]
   out y:  f32[1, n]
   tile bn
@@ -11,9 +12,9 @@ algo matvec_i8_rows(n, k)
   grid i over n / bn
   let xt = load x
   let q  = load wq[i * bn, 0 ; bn, k]
-  let s  = load ws[i * bn, 0 ; bn, k / 16]
+  let s  = load ws[i * bn, 0 ; bn, k / gs]
   let g  = load wg[i * bn ; bn]
-  let w  = dequant_i8 q s g 16
+  let w  = dequant_i8 q s g gs
   store matmul_nt xt w -> y[0, i * bn]
 }
 

@@ -1,5 +1,9 @@
-// attention_scores_pb.chx with the scale as a parameter (docs/qwen4.md section 17, P4), as attention_scores_ps.chx is attention_scores_p.chx's: row b's g query heads of head h
-// against positions sp * ts .. (sp + 1) * ts of a cache that is a roll of positions, each row with its own mask, sc = q k^T * scale + mask. Qwen4's heads are 256 wide: scale = 0.0625.
+// attention_scores_pb.chx with the scale as a parameter (docs/eurollm.md section 6): r queries at once, row b's g query heads of head h against positions sp * ts .. (sp + 1) * ts
+// of a cache that is a roll of positions, each row with its own mask over the positions,
+//
+//     sc = q k^T * scale + mask
+//
+// where attention_scores_pb.chx's scale is the literal of d = 128. The pass form of attention_scores_ps.chx, for a Llama step whose heads are any width, and for Qwen4's (docs/qwen4.md section 17, P4), whose heads are 256 wide: scale = 0.0625.
 algo attention_scores_pbs(r, nkv, g, t, ts, d, scale)
   in  q:    f32[r * nkv * g, d]
   in  k:    f32[t, nkv * d]

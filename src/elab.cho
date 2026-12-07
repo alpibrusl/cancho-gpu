@@ -259,7 +259,7 @@ fn substitute[&m, &t](m: &!m [int], t: &!t [byte], e: int, vals: int) -> [] int 
         let q = substitute(m, t, m[e + 1], vals);
         let s = substitute(m, t, m[e + 2], vals);
         let g = substitute(m, t, m[e + 3], vals);
-        return parser.node(m, k, q, s, g, m[e + 4], 0);
+        return parser.node(m, k, q, s, g, substitute(m, t, m[e + 4], vals), 0);
     }
     if k == kinds.e_stage() {
         return parser.node(m, k, m[e + 1], substitute(m, t, m[e + 2], vals), 0, 0, 0);
@@ -399,7 +399,12 @@ fn lower[&m, &t](m: &!m [int], t: &!t [byte], st: int, env: int, cx: int, e: int
         if g < 0 {
             return 0 - 1;
         }
-        let group = m[e + 4];
+        // The group size, a number once `substitute` has put the algo's constants in: whole and above zero.
+        let gn = m[e + 4];
+        if !is_num(m, gn) || !f32.is_whole(num_of(m, gn)) || num_of(m, gn) < 1.0 {
+            return bad(m, t, "shape", text.f1(m, t, "`$`: a group size is a whole number above zero, or a constant of the algo that is one", name));
+        }
+        let group = f32.to_count(num_of(m, gn));
         let (qs, ss, gs) = (m[q + 1], m[s + 1], m[g + 1]);
         if mem.size(m, qs) != 2 || group <= 0 {
             return bad(m, t, "shape", text.f2(m, t, "`$`: 4-bit values are a 2-d tile, found $", name, sd(m, t, qs)));

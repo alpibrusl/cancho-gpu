@@ -1,0 +1,71 @@
+#!/bin/sh
+# Any GGUF of the `llama` architecture on the Metal GPU as a server (docs/eurollm.md section 7, E7): Ollama's /api/generate and /api/chat, OpenAI's /v1/chat/completions, the model
+# loaded once. Nothing here names a model: the sizes, the end token, the tokenizer and the chat template's form are the file's (`llama_gpu sizes`).
+#
+#     scripts/llama-serve <gguf> [--weights DIR] [--ctx N] [--port N] [--temperature T] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]
+#
+# It writes the model's weights as the device reads them to DIR (default ~/.cache/cancho-media/<the file's name>-w, or -w4 for a Q4_K_M file: docs/eurollm.md section 12) on the first run, the session's tables to a temporary
+# directory, starts build/cancho-gpu-kolibri (the server of kolibri/kserve.cho, which drives any session file of the same requests) with models/llama_step.model, and stays until it ends.
+# A prompt is read 16 tokens a pass and answered a token a step, greedy unless `--temperature T` (a number above 0: then the 40 largest and top-p 0.95, the session's own; a request's
+# are not read). A conversation is at most N positions (`--ctx`, default the file's context length but at most 8,192: the session's mask is N rows of N f32, 256 MB at 8,192, and every
+# step scans all N keys). It listens on every address of the host (`--api-key` on a network), or with `--loopback` on 127.0.0.1 only. One GPU job at a time, by the lock scripts/media
+# takes: held by another live process, exit 75.
+HERE=$(cd "$(dirname "$0")/.." && pwd -P) || exit 1
+CACHE=${CANCHO_MEDIA_CACHE:-$HOME/.cache/cancho-media}
+SERVER=${LLAMA_SERVER:-$HERE/build/cancho-gpu-kolibri}
+L=$HERE/build/llama_gpu
+usage() { echo "llama-serve: $1" >&2; echo "usage: scripts/llama-serve <gguf> [--weights DIR] [--ctx N] [--port N] [--temperature T] [--api-key KEY] [--name MODEL] [--max-new N] [--loopback]" >&2; exit 2; }
+[ $# -ge 1 ] || usage "no GGUF"
+G=$1; shift
+[ -f "$G" ] || usage "no file $G"
+W=""; ctx=""; samp=0; invt=1; pass=""; name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --weights) [ $# -ge 2 ] && [ -n "$2" ] || usage "--weights takes a directory"; W=$2; shift 2 ;;
+    --ctx) [ $# -ge 2 ] || usage "--ctx takes a whole number"; case "$2" in ''|*[!0-9]*) usage "--ctx takes a whole number" ;; esac; ctx=$2; shift 2 ;;
+    --loopback) pass="$pass --loopback"; shift ;;
+    --temperature) [ $# -ge 2 ] || usage "--temperature takes a number above 0"
+      invt=$(awk -v t="$2" 'BEGIN { if (t ~ /^[0-9]*\.?[0-9]+$/ && t + 0 > 0) printf "%.9g", 1 / t; else print "" }'); [ -n "$invt" ] || usage "--temperature takes a number above 0"; samp=1; shift 2 ;;
+    --port) [ $# -ge 2 ] || usage "--port takes a port"; case "$2" in ''|*[!0-9]*) usage "--port takes a port" ;; esac; pass="$pass --port $2"; shift 2 ;;
+    --name) [ $# -ge 2 ] || usage "--name takes a value"; case "$2" in ''|*[!A-Za-z0-9._:-]*) usage "--name takes letters, digits and . _ : -" ;; esac; name=$2; shift 2 ;;
+    --api-key|--max-new) [ $# -ge 2 ] || usage "$1 takes a value"; case "$2" in ''|*[!A-Za-z0-9._:-]*) usage "$1 takes letters, digits and . _ : -" ;; esac; pass="$pass $1 $2"; shift 2 ;;
+    *) usage "no option $1" ;;
+  esac
+done
+[ -x "$L" ] || { echo "llama-serve: build/llama_gpu is not built: CANCHO=<pinned cancho> scripts/build-llama.sh" >&2; exit 2; }
+[ -x "$SERVER" ] || { echo "llama-serve: $SERVER is not built: CANCHO=<pinned cancho> scripts/build-kolibri-serve.sh" >&2; exit 2; }
+base=$(basename "$G" .gguf)
+[ -n "$name" ] || name=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._:\n-' '-')
+# the file's sizes, context and template, or its refusal (the end tokens, its eos and its padding token, are the server's to read)
+"$L" sizes "$G" > /dev/null || exit $?
+defs=$("$L" sizes "$G" | sed -n 1p)
+fctx=$("$L" sizes "$G" | awk '$1 == "context" { print $2 }')
+form=$("$L" sizes "$G" | awk '$1 == "chat" { print $2 }')
+# a file of Q4_K_M's layout is written with its Q4_K matrices four bits a weight (docs/eurollm.md section 12), to a directory of its own: one of the other form is never read as this
+case " $defs " in *" Q4=1 "*) [ -n "$W" ] || W=$CACHE/$base-w4 ;; *) [ -n "$W" ] || W=$CACHE/$base-w ;; esac
+[ "$form" != none ] || { echo "llama-serve: the file's chat template is not ChatML, the one form this server writes" >&2; exit 2; }
+if [ -z "$ctx" ]; then ctx=$fctx; [ "$ctx" -le 8192 ] || ctx=8192; fi
+[ "$ctx" -ge 64 ] || usage "--ctx is at least 64"
+PB=16
+T=$(((ctx + 63) / 64 * 64))
+NS=$((T + PB))
+D=$(cd "$(mktemp -d)" && pwd -P) || exit 1
+LOCK=$CACHE/gpu.lock
+cleanup() { rm -rf "$D"; [ -z "${locked:-}" ] || rm -f "$LOCK"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+if [ ! -f "$W/fnorm.f32" ]; then
+  echo "llama-serve: writing the weights as the device reads them to $W, once" >&2
+  mkdir -p "$W" && "$L" weights "$G" "$W" > /dev/null || { rc=$?; rm -f "$W/fnorm.f32"; exit $rc; }
+fi
+mkdir -p "$D/x" && "$L" inputs "$G" "$D/x" "$T" "$NS" "$PB" > /dev/null || exit $?
+mkdir -p "$CACHE"
+if [ -e "$LOCK" ]; then
+  pid=$(cat "$LOCK" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "llama-serve: another GPU job is running (pid $pid): one at a time" >&2; exit 75; fi
+fi
+echo $$ > "$LOCK"; locked=1
+greedy=""; [ $samp -eq 1 ] || greedy="--greedy"
+echo "llama-serve: $name, $ctx positions, template $form" >&2
+# shellcheck disable=SC2086
+"$SERVER" "$G" "$HERE/models/llama_step.model" --ctx "$ctx" --pass "$PB" --chat "$form" --name "$name" $greedy $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" T="$T" NS="$NS" $defs GEN=1 SAMP=$samp INVT="$invt" PASS=1 PB="$PB"
