@@ -1,0 +1,102 @@
+// Written by scripts/gen-qwen4-kernels.sh: do not edit. The 8 experts' down products of token b of a pass of r, each weighed by the router's weight and added to the row m (the same for every token: Qwen4 adds the shared expert after), in slot
+// order, as one launch (docs/qwen4.md section 17, P4): mo = (((m + wt[0] (a[0] d0^T)) + wt[1] (a[1] d1^T)) + ...), NVFP4 weights. a is expert8_gu_fp4_b.chx's output; the
+// matrices are the layer's, all ne experts, and the kernel picks the token's by sel, as expert8_gu_fp4_b.chx does.
+algo expert8_down_fp4_b(r, b, n, k, ne)
+  in  a:   f32[8, k]
+  in  q:   i8[ne * n, k / 2]
+  in  s:   i8[ne * n, k / 16]
+  in  g:   f32[ne * n]
+  in  wt:  f32[r * 8, 1]
+  in  m:   f32[1, n]
+  in  sel: f32[r * 8]
+  out mo:  f32[1, n]
+  tile bn
+{
+  grid i over n / bn
+  pick p0 under ne from sel[b * 8 + 0]
+  pick p1 under ne from sel[b * 8 + 1]
+  pick p2 under ne from sel[b * 8 + 2]
+  pick p3 under ne from sel[b * 8 + 3]
+  pick p4 under ne from sel[b * 8 + 4]
+  pick p5 under ne from sel[b * 8 + 5]
+  pick p6 under ne from sel[b * 8 + 6]
+  pick p7 under ne from sel[b * 8 + 7]
+  let acc0 = load m[0, i * bn ; 1, bn]
+  let x0 = load a[0, 0 ; 1, k]
+  let q0 = load q[p0 * n + i * bn, 0 ; bn, k / 2]
+  let h0 = load s[p0 * n + i * bn, 0 ; bn, k / 16]
+  let g0 = load g[p0 * n + i * bn ; bn]
+  let w0 = dequant_fp4 q0 h0 g0 16
+  let v0 = matmul_nt x0 w0
+  let c0 = load wt[b * 8 + 0, 0 ; 1, 1]
+  let r0 = v0 * c0
+  let acc1 = acc0 + r0
+  let x1 = load a[1, 0 ; 1, k]
+  let q1 = load q[p1 * n + i * bn, 0 ; bn, k / 2]
+  let h1 = load s[p1 * n + i * bn, 0 ; bn, k / 16]
+  let g1 = load g[p1 * n + i * bn ; bn]
+  let w1 = dequant_fp4 q1 h1 g1 16
+  let v1 = matmul_nt x1 w1
+  let c1 = load wt[b * 8 + 1, 0 ; 1, 1]
+  let r1 = v1 * c1
+  let acc2 = acc1 + r1
+  let x2 = load a[2, 0 ; 1, k]
+  let q2 = load q[p2 * n + i * bn, 0 ; bn, k / 2]
+  let h2 = load s[p2 * n + i * bn, 0 ; bn, k / 16]
+  let g2 = load g[p2 * n + i * bn ; bn]
+  let w2 = dequant_fp4 q2 h2 g2 16
+  let v2 = matmul_nt x2 w2
+  let c2 = load wt[b * 8 + 2, 0 ; 1, 1]
+  let r2 = v2 * c2
+  let acc3 = acc2 + r2
+  let x3 = load a[3, 0 ; 1, k]
+  let q3 = load q[p3 * n + i * bn, 0 ; bn, k / 2]
+  let h3 = load s[p3 * n + i * bn, 0 ; bn, k / 16]
+  let g3 = load g[p3 * n + i * bn ; bn]
+  let w3 = dequant_fp4 q3 h3 g3 16
+  let v3 = matmul_nt x3 w3
+  let c3 = load wt[b * 8 + 3, 0 ; 1, 1]
+  let r3 = v3 * c3
+  let acc4 = acc3 + r3
+  let x4 = load a[4, 0 ; 1, k]
+  let q4 = load q[p4 * n + i * bn, 0 ; bn, k / 2]
+  let h4 = load s[p4 * n + i * bn, 0 ; bn, k / 16]
+  let g4 = load g[p4 * n + i * bn ; bn]
+  let w4 = dequant_fp4 q4 h4 g4 16
+  let v4 = matmul_nt x4 w4
+  let c4 = load wt[b * 8 + 4, 0 ; 1, 1]
+  let r4 = v4 * c4
+  let acc5 = acc4 + r4
+  let x5 = load a[5, 0 ; 1, k]
+  let q5 = load q[p5 * n + i * bn, 0 ; bn, k / 2]
+  let h5 = load s[p5 * n + i * bn, 0 ; bn, k / 16]
+  let g5 = load g[p5 * n + i * bn ; bn]
+  let w5 = dequant_fp4 q5 h5 g5 16
+  let v5 = matmul_nt x5 w5
+  let c5 = load wt[b * 8 + 5, 0 ; 1, 1]
+  let r5 = v5 * c5
+  let acc6 = acc5 + r5
+  let x6 = load a[6, 0 ; 1, k]
+  let q6 = load q[p6 * n + i * bn, 0 ; bn, k / 2]
+  let h6 = load s[p6 * n + i * bn, 0 ; bn, k / 16]
+  let g6 = load g[p6 * n + i * bn ; bn]
+  let w6 = dequant_fp4 q6 h6 g6 16
+  let v6 = matmul_nt x6 w6
+  let c6 = load wt[b * 8 + 6, 0 ; 1, 1]
+  let r6 = v6 * c6
+  let acc7 = acc6 + r6
+  let x7 = load a[7, 0 ; 1, k]
+  let q7 = load q[p7 * n + i * bn, 0 ; bn, k / 2]
+  let h7 = load s[p7 * n + i * bn, 0 ; bn, k / 16]
+  let g7 = load g[p7 * n + i * bn ; bn]
+  let w7 = dequant_fp4 q7 h7 g7 16
+  let v7 = matmul_nt x7 w7
+  let c7 = load wt[b * 8 + 7, 0 ; 1, 1]
+  let r7 = v7 * c7
+  let acc8 = acc7 + r7
+  store acc8 -> mo[0, i * bn]
+}
+
+schedule expert8_down_fp4_b for apple-m-series { threads 256 bn 8 }
+schedule expert8_down_fp4_b for nvidia-ada     { threads 256 bn 8 }
+schedule expert8_down_fp4_b for amd-cdna3      { threads 256 bn 8 }

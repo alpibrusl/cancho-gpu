@@ -16,6 +16,7 @@ import cli;
 import devcodec;
 import fileio;
 import session;
+import phase;
 import ckpt;
 import metal;
 
@@ -209,6 +210,19 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                 }
                 k = k + 1;
             }
+            // a share (docs/resident.md section 35.1) is the buffer of its first parameter, listed earlier; the carry group it is the destination of takes that buffer too
+            let sh = phase.shared_from(m, m[sess + phase.s_shares()], q, i);
+            if sh >= 0 {
+                let first = buffer_of(m, bufs, m[sh], m[sh + 1]);
+                if shared >= 0 && shared != first {
+                    let r = err.fail(m, t, "session", text.lit(m, t, "a shared parameter's carry was given a buffer before the share"));
+                    return (0 - 1, 0 - 1);
+                }
+                if shared < 0 && group_src >= 0 {
+                    mem.push(m, groups, mem.rec3(m, group_src, group_par, first));
+                }
+                shared = first;
+            }
             var table_blocks = 1;
             // the elements of one block of this parameter's table: the parameter's, but for a spanned table (docs/resident.md section 35)
             var block_elems = m[g + 3];
@@ -374,6 +388,39 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
 }
 
 // One request on the device, after `session.fill_inputs`: upload the inputs, launch the kernels in order, read the answers back.
+// Whether the launch of the program `prog` over the buffers `mine` (a parameter's buffer each) may run beside those since the last barrier, whose buffers read are `rd` and written
+// `wr` (docs/qwen4.md section 16, P3): it reads none that they write and writes none that they read or write. Either way the launch's buffers join the sets; when it may not,
+// its barrier orders it after them all and the sets start again from it. The first launch after a wait has empty sets and is not marked: the shim puts no barrier before the
+// first launch of a command buffer.
+fn overlaps[&m](m: &!m [int], prog: int, mine: int, rd: int, wr: int) -> [] bool {
+    var ok = mem.size(m, rd) + mem.size(m, wr) > 0;
+    var i = 0;
+    while i < mem.size(m, mine) && ok {
+        let b = mem.get(m, mine, i);
+        if ir.param_writable(m, ir.param(m, prog, i)) {
+            ok = !mem.contains(m, rd, b) && !mem.contains(m, wr, b);
+        } else {
+            ok = !mem.contains(m, wr, b);
+        }
+        i = i + 1;
+    }
+    if !ok {
+        m[rd] = 0;
+        m[wr] = 0;
+    }
+    i = 0;
+    while i < mem.size(m, mine) {
+        let b = mem.get(m, mine, i);
+        if ir.param_writable(m, ir.param(m, prog, i)) {
+            mem.push(m, wr, b);
+        } else {
+            mem.push(m, rd, b);
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
 pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, reps: int) -> [ffi("libmetalgpu")] int {
     let progs = m[sess + session.s_progs()];
     let inputs = m[sess + session.s_inputs()];
@@ -389,6 +436,8 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
         }
         k = k + 1;
     }
+    // the buffers read and written since the last barrier (docs/qwen4.md section 16, P3): a launch that touches none of them in a way that conflicts runs beside them
+    let (rd, wr) = (mem.list(m), mem.list(m));
     var rep = 0;
     while rep < reps {
         // the outputs read back for picked tables in this repetition: (program, param, the place of its bytes in the byte pool)
@@ -421,6 +470,8 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                             if metal.cgpu_sync(ffi) < 0 {
                                 return device_fail(m, t, ffi, "waiting for the kernels");
                             }
+                            m[rd] = 0;
+                            m[wr] = 0;
                             let sg = mem.get(m, m[mem.get(m, progs, m[tb + 10]) + 2], m[tb + 11]);
                             let mark4 = m[mem.text_slot()];
                             if session.choose_reads(m, sess, tb) {
@@ -464,6 +515,8 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                                 if metal.cgpu_sync(ffi) < 0 {
                                     return device_fail(m, t, ffi, "waiting for the kernels");
                                 }
+                                m[rd] = 0;
+                                m[wr] = 0;
                                 let bytes = m[sg + 3] * 4;
                                 spot = devcodec.reserve(m, bytes);
                                 if metal.cgpu_download(ffi, buffer_of(m, bufs, m[tb + 5], m[tb + 6]), t[spot..spot + bytes]) < 0 {
@@ -495,6 +548,9 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                     return device_fail(m, t, ffi, "binding an argument");
                 }
                 i = i + 1;
+            }
+            if live && overlaps(m, m[pr + 1], mine, rd, wr) && metal.cgpu_overlap(ffi) < 0 {
+                return device_fail(m, t, ffi, "marking a launch");
             }
             if live && metal.cgpu_launch_async(ffi, mem.get(m, funcs, q), m[l + 2], m[l + 3], m[l + 4]) < 0 {
                 return device_fail(m, t, ffi, "launching a kernel");
@@ -665,11 +721,19 @@ pub fn recarry[&m, &t, &f, &s](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmeta
     var k = 0;
     while k < mem.size(m, carries) {
         let c = mem.get(m, carries, k);
+        // a shared destination is its first parameter's buffer, whose file starts it again (docs/resident.md section 35.1)
+        var dq = m[c + 2];
+        var di = m[c + 3];
+        let sh = phase.shared_from(m, m[sess + phase.s_shares()], dq, di);
+        if sh >= 0 {
+            dq = m[sh];
+            di = m[sh + 1];
+        }
         var found = 0 - 1;
         var r = 0;
         while r < mem.size(m, resident) {
             let rec = mem.get(m, resident, r);
-            if m[rec] == m[c + 2] && m[rec + 1] == m[c + 3] && m[rec + 2] >= 0 {
+            if m[rec] == dq && m[rec + 1] == di && m[rec + 2] >= 0 {
                 found = rec;
             }
             r = r + 1;

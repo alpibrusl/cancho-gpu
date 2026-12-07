@@ -1,0 +1,47 @@
+// moe_soft.chx for r rows at once (docs/qwen4.md section 17, P4), as moe_pick_b.chx is moe_pick.chx's: row b's k experts and their weights are entries b * k .. (b + 1) * k
+// of idx and wt, cnt is moe_rank_b.chx's places a row, lg the router's logits a row. A threadgroup a row.
+algo moe_soft_b(r, n, k)
+  in  cnt: f32[r, n]
+  in  lg:  f32[r, n]
+  in  ar:  f32[1, n]
+  in  sl:  f32[k, 1]
+  out idx: f32[r * k]
+  out wt:  f32[r * k]
+{
+  grid b over r
+  let c  = load cnt[b, 0 ; 1, n]
+  let s  = load sl
+  let z  = zeros f32[k, n]
+  let sb = z + s
+  let d  = sb - &c
+  let a  = &d + 0.5
+  let zn = zeros f32[k, n]
+  let nd = zn - d
+  let e0 = nd + 0.5
+  let sa = step a
+  let st = step e0
+  let eq = sa * st
+  let i  = load ar
+  let l  = load lg[b, 0 ; 1, n]
+  let zc = zeros f32[1, n]
+  let nc = zc - c
+  let t0 = &nc + 0.5
+  let f0 = step t0
+  let lt = f0 * &l
+  let tp = rowsum lt
+  let dl = l - tp
+  let e  = exp dl
+  let tk = nc + (k - 0.5)
+  let fk = step tk
+  let ek = fk * e
+  let tt = rowsum &ek
+  let wn = ek / tt
+  let pi = &eq * i
+  let pw = eq * wn
+  store rowsum pi -> idx[b * k]
+  store rowsum pw -> wt[b * k]
+}
+
+schedule moe_soft_b for apple-m-series { threads 256 }
+schedule moe_soft_b for nvidia-ada     { threads 256 }
+schedule moe_soft_b for amd-cdna3      { threads 256 }

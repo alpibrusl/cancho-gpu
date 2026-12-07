@@ -3,7 +3,7 @@
 //
 //     sc = q k^T * scale + mask
 //
-// where attention_scores_pb.chx's scale is the literal of d = 128. The pass form of attention_scores_ps.chx, for a Llama step whose heads are any width.
+// where attention_scores_pb.chx's scale is the literal of d = 128. The pass form of attention_scores_ps.chx, for a Llama step whose heads are any width, and for Qwen4's (docs/qwen4.md section 17, P4), whose heads are 256 wide: scale = 0.0625.
 algo attention_scores_pbs(r, nkv, g, t, ts, d, scale)
   in  q:    f32[r * nkv * g, d]
   in  k:    f32[t, nkv * d]

@@ -61,6 +61,15 @@ pub fn fp4_lookup[&m, &t](m: &!m [int], t: &!t [byte], d: int, nibble: int) -> [
     return shuffle(m, t, d, text.lit(m, t, "fp4_lane"), nibble);
 }
 
+// An E4M3 byte `b` (a uint under 256) as a float of 1/256 its value, exactly: its seven low bits shifted to an f16's exponent and mantissa are an f16 of the same mantissa
+// whose exponent is 8 less (f16's bias is 15, E4M3's 7), subnormals included, and its sign moves to the f16's. The codes 0x7F and 0xFF, NaN in E4M3, are 1.875 (480 / 256).
+pub fn e4m3_256[&m, &t](m: &!m [int], t: &!t [byte], d: int, b: int) -> [] int {
+    if is_cuda(d) || is_hip(d) {
+        return text.f2(m, t, "__half2float(__ushort_as_half((unsigned short)((($ & 0x7Fu) << 7u) | (($ & 0x80u) << 8u))))", b, b);
+    }
+    return text.f2(m, t, "float(as_type<half>((ushort)((($ & 0x7Fu) << 7u) | (($ & 0x80u) << 8u))))", b, b);
+}
+
 pub fn shuffle_down[&m, &t](m: &!m [int], t: &!t [byte], d: int, value: int, delta: int) -> [] int {
     // HIP's mask names the 64 lanes of a wave (gfx9). The steps are the ones CUDA gets: a tree over 32 lanes is
     // right on a wave of 64, measured on the emulator (docs/amd.md section 7).

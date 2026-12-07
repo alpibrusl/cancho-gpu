@@ -58,8 +58,27 @@ pub fn dq_i8[&m](m: &!m [int], s: int, row: int, cols: int, group: int, qe: int,
     return r;
 }
 
+// The record of MXFP8 codes (`dequant_mx8`): `dq_i8`'s, the code a byte of E4M3.
+pub fn as_mx8[&m](m: &!m [int], r: int) -> [] int {
+    m[r + 5] = 4;
+    return r;
+}
+
+// Whether the record's codes are a byte a weight: `dequant_i8`'s or `dequant_mx8`'s.
 pub fn is_i8[&m](m: &!m [int], d: int) -> [] bool {
-    return m[d + 5] == 3;
+    return m[d + 5] == 3 || m[d + 5] == 4;
+}
+
+// The weight of the code byte `byte` before its scales: the signed byte, or MXFP8's E4M3 (`unit` 256: the E4M3 as 1/256 its value, the group's sum to be multiplied by 256).
+pub fn code_of[&m, &t](m: &!m [int], t: &!t [byte], d: int, mx: bool, byte: int, unit: int) -> [] int {
+    if mx {
+        let v = dialect.e4m3_256(m, t, d, text.f1(m, t, "((uint)(uchar)($))", byte));
+        if unit == 256 {
+            return v;
+        }
+        return text.f1(m, t, "($ * 256.0f)", v);
+    }
+    return text.f1(m, t, "float((char)($))", byte);
 }
 
 // The two weights of the byte `bq` of codes, before the group's scale: `(first, second)`.
@@ -72,6 +91,10 @@ fn pair_of[&m, &t](m: &!m [int], t: &!t [byte], d: int) -> [] (int, int) {
 
 // What a group's sum is multiplied by besides its scale: NVFP4's pairs come as halves of 2^14 times their value.
 fn unit_of[&m, &t](m: &!m [int], t: &!t [byte], d: int) -> [] int {
+    if m[d + 5] == 4 {
+        // MXFP8's codes come as 1/256 of their value (`code_of`)
+        return text.lit(m, t, " * 256.0f");
+    }
     if is_q4(m, d) {
         return text.empty();
     }
@@ -313,8 +336,12 @@ pub fn lower[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, o: int) -> [] 
             if is_i8(m, d) {
                 // a code a byte: each times its element
                 let code = gen.at_index(m, t, qe, text.f1(m, t, "j * $u + p0 + u", n(m, t, qc)));
-                gen.line(m, t, g, text.f3(m, t, "    for (uint u = 0; u < $u; ++u) { const uint p = p0 + u; run += $ * float((char)($)); }", n(m, t, vec), av, code));
-                gen.line_lit(m, t, g, "    s += run * sg;");
+                gen.line(m, t, g, text.f3(m, t, "    for (uint u = 0; u < $u; ++u) { const uint p = p0 + u; run += $ * $; }", n(m, t, vec), av, code_of(m, t, gen.dia(m, g), m[d + 5] == 4, code, 256)));
+                if m[d + 5] == 4 {
+                    gen.line_lit(m, t, g, "    s += run * (sg * 256.0f);");
+                } else {
+                    gen.line_lit(m, t, g, "    s += run * sg;");
+                }
             } else {
                 let (w0, w1) = pair_of(m, t, d);
                 var dec = text.lit(m, t, "const float2 w = fp4_pair(bq); ");
@@ -1001,11 +1028,7 @@ fn batched_rows[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, acc: int, m
     if d >= 0 {
         want = 16;
     }
-    if d >= 0 && is_i8(m, d) {
-        // byte codes have no form for several rows: the lazy expression, an element at a time
-        d = 0 - 1;
-    }
-    if d >= 0 && is_q4(m, d) {
+    if d >= 0 && is_q4(m, d) && !is_i8(m, d) {
         want = 2;
     }
     let vec = dq_vec(m, d, kd, lanes, want);
@@ -1016,7 +1039,12 @@ fn batched_rows[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, acc: int, m
     var step = 1;
     var pre = text.empty();
     let weights = mem.list(m);
-    if d >= 0 {
+    if d >= 0 && is_i8(m, d) {
+        // byte codes (docs/qwen4.md section 17, P4a): a code a byte, decoded once for the rows, its group's scale with the sums
+        let byte = gen.at_index(m, t, m[d + 6], text.f1(m, t, "j * $u + p0 + u", n(m, t, m[d + 7])));
+        pre = text.f1(m, t, "const float bq = $; ", code_of(m, t, gen.dia(m, g), m[d + 5] == 4, byte, 256));
+        mem.push(m, weights, text.lit(m, t, "(bq * sgr[rr])"));
+    } else if d >= 0 {
         let byte = gen.at_index(m, t, m[d + 6], text.f1(m, t, "j * $u + p0 / 2u + u / 2u", n(m, t, m[d + 7])));
         step = 2;
         if is_q4(m, d) {

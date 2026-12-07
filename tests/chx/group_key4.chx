@@ -1,0 +1,33 @@
+// The indexer's group keys (docs/qwen4.md section 18.2): for each group i of 4 rows of x, the d values from column o of rows 4i .. 4i + 3 averaged (summed in order, then times
+// a quarter, as the reference's mean), then normalised as rmsnorm_rows does with the weight row nw,
+//
+//     y[i] = m * rsqrt(mean(m^2) + eps) * nw,   m = (((x[4i] + x[4i+1]) + x[4i+2]) + x[4i+3]) / 4
+//
+// One threadgroup a group. Qwen4 reads the raw keys of a roll of positions, the 128 after the indexer's 4 query heads (c = 640, o = 512).
+algo group_key4(t, c, o, d, eps)
+  in  x:  f32[t, c]
+  in  nw: f32[1, d]
+  out y:  f32[t / 4, d]
+{
+  grid i over t / 4
+  let a  = load x[4 * i, o ; 1, d]
+  let b  = load x[4 * i + 1, o ; 1, d]
+  let e  = load x[4 * i + 2, o ; 1, d]
+  let f  = load x[4 * i + 3, o ; 1, d]
+  let s1 = a + b
+  let s2 = s1 + e
+  let s3 = s2 + f
+  let mn = s3 * 0.25
+  let sq = &mn * &mn
+  let ss = rowsum sq
+  let ms = ss * (1 / d)
+  let te = ms + eps
+  let rs = rsqrt te
+  let xn = mn * rs
+  let w  = load nw
+  store xn * w -> y[i, 0]
+}
+
+schedule group_key4 for apple-m-series { threads 128 }
+schedule group_key4 for nvidia-ada     { threads 128 }
+schedule group_key4 for amd-cdna3      { threads 128 }

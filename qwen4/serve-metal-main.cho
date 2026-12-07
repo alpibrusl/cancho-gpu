@@ -179,7 +179,11 @@ fn run[&m, &t, &x, &i, &f, &k, &l, &g](m: &!m [int], t: &!t [byte], fm: &!x [flo
     if qserve.sampler(m, t, fm, fs, cfg, sess) < 0 {
         return cli.report(m, t, io);
     }
+    if qserve.passes(m, t, cfg, sess) < 0 {
+        return cli.report(m, t, io);
+    }
     io.error_all(io, text.bytes(t, qserve.sampler_line(m, t, cfg)));
+    io.error_all(io, text.bytes(t, qserve.pass_line(m, t, cfg)));
     if m[cfg + qserve.c_loopback()] == 1 {
         io.error_all(io, text.bytes(t, text.n1(m, t, "listening on port $ (127.0.0.1 only)\n", m[cfg + qserve.c_port()])));
     } else {
