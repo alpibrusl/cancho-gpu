@@ -87,7 +87,7 @@ Ollama gives tokens, not the stream after a layer. So there are two references, 
 * **Q3. The attention half of each kind** **[done, section 11]**, the same way: a gated-delta layer with two value heads to a key head; a full-attention layer below 2,051 positions, where the indexer chooses everything.
 * **Q4. PLE, then the 40 layers as one cached step** **[done, section 12]**, teacher-forced on the reference's ids: the stream after every layer and the logits, the arg max at every row whose two best are clear, the differences over the 50 largest reported. The time a token, beside Ollama's.
 * **Q5. The host:** the tokenizer held to the reference's ids, the prompt, greedy generation feeding itself **[corrected, section 13: the host is between every two tokens, since the PLE's hash is the host's; done but for the sampler, which is Q5b]**, the sampler with the file's defaults.
-* **Q6. The indexer past 2,051 positions,** to 16,384: the groups, the tail between tokens, the choice. Held to Q0 on the long prompt.
+* **Q6. The indexer past 2,051 positions,** to 32,768 (section 18, which corrects this line: it said 16,384 and held to Q0; Q0 stops at 2,051 and Ollama, which runs the indexer, is the reference past it): the groups, the tail, the choice.
 * **Q7. A command, then the server.** `scripts/qwen4 TEXT`; then the chat template and `cancho-gpu-serve`'s way (`docs/serving.md`), designed when Q5 runs. MTP as a draft head, as Qwen3.8's, is a question of speed after it.
 
 Each stage's kernels carry schedules for the three targets and enter `tests/cases.txt`, as the repository's rules ask; nothing of this model runs on NVIDIA or AMD in this plan.
@@ -394,3 +394,161 @@ No kernel of this model has run. Section 1 is a reading of code and of headers, 
 * **P5. Drafts by the model's own MTP head**, as Qwen3.8's (`docs/qwen35.md` section 5): more tokens a pass, once a pass is at its floor. Qwen3.8's speculative step is how it came to Ollama's tokens a second (43.6 against 45.5); a faster pass alone did not.
 
 **What is not claimed**: that P1 to P5 reach Ollama's time; each stage measures what it gave, and this section is corrected in place by what they measure.
+
+## 17. P4: a prompt several tokens a pass (design, 2026-12-05, written before the code; built, P4c measured: 3.2 times the steps)
+
+A prompt is read a step a token: after P3, 16.7 ms of the GPU a token, about 55 tokens a second, where Ollama reads 875 (section 16). This section is the design of passes, after Kolibri's (`docs/kolibri.md` section 20), and what is different in Qwen4.
+
+### 17.1 What a pass can save **[reckoned from section 16's P2 profile; not measured]**
+
+A step's GPU time is, roughly: the experts 3.1 ms (eight a token, NVFP4: a pass does not share them), the products with MXFP8 and f32 weights 8 to 9 ms (their weights read once for a pass: shared), the small kernels, the attention, the recurrences and the waits the rest. A pass of 16 reckoned a token: the experts 3.1, the shared products 1 (their weights a sixteenth, the rows 8 a threadgroup at twice a row's cost, as Kolibri measured), the per-token kernels 2: **about 6 ms a token, 160 to 170 tokens a second, three times the steps and a fifth of Ollama.** Ollama's 875 reads an expert once for all the tokens of a long batch that chose it; at 16 tokens a pass 128 choices fall on about 100 of 256 experts, so grouping them saves little until a pass is hundreds of tokens. That is a stage after this one (17.5), not this one.
+
+### 17.2 The design
+
+**A pass is a second form of the step in the same session**, the phase `pass` of stride `PB` in `models/qwen4_step.model` with `PASS=1`, as Kolibri's: its programs take `PB` tokens where the step's take one, read the same resident weights and write the same caches and states. A prompt goes through passes while it has `PB` tokens and one more left, and through steps for the rest; its last token is always a step, which chooses the first new token. The session's phases (`src/phase.cho`, `docs/resident.md` section 35) are used as they are.
+
+| | the step | the pass |
+|---|---|---|
+| the ids and the PLE's n-gram rows | a request's id and its `PE` numbers | `PB` ids and `PB` rows of `PE`; the embedding rows picked a token each |
+| the hyper-connections, norms, residuals, gates, the rotary | kernels of one token's 4 streams | the same over `PB` tokens: kernels that take a token count where they take none today (`hc_mix4`, `hc_ret4`, `moe_soft`, `moe_rank`, `axpy_gate`, `gates`, `qkv_split2`, `attn_gate_q`, `emb_streams`, `ple_gate`) get a `_b` form, or an `r` where they have one. **[Corrected when built:]** `hc_norm` too (its weights are a stream's own, so an `r` of 4 `PB` would read `PB` copies), `gates` is Qwen3.5's `gates_rows`, and `attn_gate_q` and `emb_streams` need none (a pass picks its embedding rows a token at a time, as Kolibri's) |
+| the MXFP8 products (twelve a layer kind, the PLE's two, the mixer's) | `matvec_mx8_rows` | **`matmul_mx8_pass`**: `PB` rows, 8 a threadgroup, the weights' tile as it is |
+| the router, the full layers' q/k/v (f32) | `matvec_rows` | `matmul_rows_pass` (Kolibri's) |
+| a token's eight experts | `expert8_gu_fp4`, `expert8_down_fp4` | the same two a token, reading row `b` and the picks of row `b`: written by `scripts/gen-qwen4-kernels.sh` for each `b` of `PB` |
+| the gated-delta layer's convolution and state | `conv_step`, `delta_step1` on one token | **one launch over the pass's tokens, in order inside the kernel** (`conv_step_r`, `delta_step1_r`, as Qwen3.5's `delta_step16`, `docs/serving.md` section 8): the state read once, carried through the tokens, written once; the state is the step's buffer, which the pass names with `share` (17.2b) |
+| the PLE's convolution over 9 rows | a window of 9 rows | the same, `conv_step_d3_r`, the 9 rows shared with the step |
+| a full layer's new keys and values | `store` a block | `store` `PB` blocks (a roll written by both phases) |
+| a full layer's attention | `attention_scores_ps`, `attention_stats`, `attention_pvl_p` | Kolibri's `_pb` forms, a third grid axis over the pass's rows; the mask `PB` rows over the cache for each first position (a `span` table) |
+| the mixer, the head, the sampler | | not run: a prompt's token before the last chooses nothing |
+
+**What a pass must equal.** After passes over a prefix the caches and states are the steps', to the order of the sums in the products. On the CPU session (the interpreter) that order is the steps' and a pass is the steps to the bit; on the GPU, the products sum 8 rows a threadgroup in another order. So the bound is Kolibri's: every step after a pass answers what it answers after steps, to the sums' order.
+
+* **In the gate**: `tests/qwen4_step.sh` with `PB=4` on the toy model: 5 tokens as steps, and the same through every split into passes and steps; the streams after the last layer and the logits of every step after a pass against the steps', and the ids. Mutants of the kernels (a pass's row read from row 0, a recurrence out of order) and of the model file. Each new kernel with cases, goldens and the emulators.
+* **By hand, on the Metal GPU**: the lighthouse prompt through passes and through steps, the next 64 ids greedy; a prompt's token's time at 2,000 positions.
+
+### 17.2a `matmul_mx8_pass` measured **[2026-12-05, M4 Max; eight products of 8,192 x 2,048 in one request, the command buffer's clock, the fastest tenth of 400]**
+
+| | eight products | a token |
+|---|---|---|
+| one row each (`matvec_mx8_rows`) | 0.303 ms | 0.303 ms |
+| 16 rows, `bm` 1, 2, 4, 8, 16 rows a threadgroup | 2.59, 1.96, **1.75**, 3.21, 6.36 ms | 0.162, 0.123, **0.109**, 0.201, 0.397 ms |
+
+* **The first form decoded a weight again for each row**: the byte codes had no form for several rows (`docs/kolibri.md` section 25 needed none), and the lazy expression, scales and all, ran once a row and a weight. The several-row form of `src/matmul.cho` now takes byte codes as it takes Q4_0's: a code decoded once for the rows (`code_of`), its group's scale, with MXFP8's 256, once a group. Before it, 16 rows at `bm` 8 took 3.26 ms; the form changed that little at 8 rows and made 4 rows the best.
+* **2.8 times cheaper a token, where 17.1 reckoned 8.** Kolibri's Q4_0 pass took 8 rows at twice a row's cost; this one takes 4 rows at about 1.4 times and 8 at 2.6. A row of x is read a float at a time at every code, which Q4_0's form also does; with that, 17.1's shared products are about 3 ms a token, not 1, and a pass's token about 8 ms (about 125 tokens a second). Loading x four floats at a time and the codes four bytes at a time is the next thing to try in this form.
+* Correct on this GPU with every E4M3 code against the interpreter (3.8e-6 of the peak, `cancho-gpu-metal-device run --in`), and on both emulators (`tests/given_emu.sh` section 5).
+
+### 17.2b The states the two phases share **[2026-12-05: a correction of 17.2, found writing P4a]**
+
+17.2 had the pass's convolutions and delta rule "carry the state in place". The session's phases do not allow it: `link`, `carry` and `alias` join two programs of one phase (`docs/resident.md` section 35), and a roll holds blocks the step stores *before* it reads them, where a state is read before it is written. Kolibri has no recurrence, so its pass needed none of this. Qwen4's state is 30 gated-delta layers' convolution windows (3 rows of 4 `NK` 128) and delta states (2 `NK` heads of 128 by 128), and the PLE's 9 rows; a pass must start from the step's and leave the step its own.
+
+**New session directive `share P.PARAM Q.PARAM`** (`docs/resident.md` section 35.1): the parameter `Q.PARAM` of a program of one phase *is* the buffer of `P.PARAM`, a resident parameter of a program of another phase, its first value P's file. Each phase carries into its own: the step's `carry A.ns -> A.cs`, the pass's `carry PA.ns -> PA.cs` with `share A.cs PA.cs`, so what one leaves the other reads. On a device a carry is already one buffer for the output and its destination (the kernels are safe in place), so the share puts the pass's group in the step's buffer and nothing is copied; on the CPU session the two parameters are one stretch of the interpreter's memory, and the carry copies into it as it does now.
+
+**The kernels**: one launch a layer for each of the three, over the pass's `PB` tokens in order, written for `PB` = 4 (the toy's) and 16 by `scripts/gen-qwen4-kernels.sh`: a token's output rows are the step's kernel's for that token, the state after the last token written once. The recurrence is the step's arithmetic in the step's order, so on the CPU session a pass's state is the steps' to the bit; on the GPU too, as the step's kernel's sums are per token.
+
+**Built** `[2026-12-05]`: `share` in both sessions (`docs/resident.md` section 35.1) and `conv_step_rR`, `conv_step_d3_rR`, `delta_step1_rR` for R = 4 and 16. `tests/qwen4_rec.sh` (in the gate): 8 tokens through steps, through two passes, a pass then steps and steps then a pass, each kernel's every answer the same text as the steps' **on the CPU session and, by hand, on the Metal session**; four mutants of the generated kernels (a token's key read from the token before, the state written from the token before the last, a window one row early, a tap a row early) are killed. The model sizes' forms are cases with goldens, the R = 4 forms run on both emulators.
+
+### 17.3 Slices
+
+* **P4a. The kernels**: `matmul_mx8_pass`, the `_b` forms, the experts a token, each held to the interpreter and to the emulators; timed alone on the GPU at the model's sizes, which tests 17.1's reckoning of the shared products before the model file is written.
+* **P4b. `share`** in both sessions with `tests/phase.sh`'s checks (17.2b), the recurrences over a pass's tokens, then **the phase** in `models/qwen4_step.model` and the toy model's test above. **Built [2026-12-05]**: the phase `pass` (`PASS=1`, `PB`, `PBM`), its programs the step's with a Q in front. `tests/qwen4_step.sh` with `PB=4` on the toy: a pass then a step, and a step then a pass, answer what the steps answer (the pass its 4 tokens' streams, the step its streams and logits), within 1e-4, **on the CPU session and, by hand, on the Metal session**; five mutants killed (each of the three shared states left unshared, every token taking token 0's experts, the values read from the keys' roll). Not yet tested: a pass with `GEN=1` (its ids and n-gram rows as a request's numbers), which P4c's host drives.
+* **P4c. The host and the server**: `qwen4_gpu drive` and `qserve` send a prompt's tokens as passes while they can; the time of a prompt measured. **Built [2026-12-05]**: `qwen4_gpu drive-pass <store> <manifest> <pb> <new> <out> <id>...`, and the server, which takes `PB` from the session file's phase `pass` (none: every token a step, as before) and says so when it starts. While a pass of `PB` leaves one more of the prompt, the request is `pass 1`, the `PB` ids, then each token's `PE` n-gram values in token order; its answer is read and not used, and the n-grams start again after an end token inside a pass as between steps. A conversation that goes on from the last request reads its new tokens through passes from where the session is. In the gate: `tests/qwen4_step.sh` drives the toy model with `GEN=1` through a pass and through steps (the new ids and every step's id and logits the same, two mutants of the pass's request killed); `tests/qwen4_serve.sh` section 10 holds the server's lines to `drive-pass`'s byte for byte (an end token inside a pass among them), its answers to awk's, the prefix kept, a mutant of a pass whose state is its own killed, and refuses a pass of one token.
+  * **Measured [2026-12-05, M4 Max, the Metal server with the `step2` weights, under a load average of 64 to 80 from two gates running]**: a raw prompt of 391 tokens and one new token, read twice. **Steps: 9.26 s and 9.19 s, 42.5 tokens a second. Passes of 16 (`PASS=1 PB=16 PBM=4`): 3.90 s the first time (the pass's pipelines made), 2.84 s the second: 138 tokens a second, 3.2 times the steps**, near 17.2a's reckoning of 125. The chosen token is the same, and the lighthouse chat's 64 greedy tokens (a prompt of 32: one pass and 15 steps) are the steps' text, byte for byte. Ollama reads 875 a second (section 16): what is left is 17.5's.
+
+### 17.4 What it will not be
+
+Faster for an answer's tokens (a step is a step: that is P5); a pass of another size than 16 measured; the experts shared between a pass's tokens.
+
+### 17.5 After it
+
+**An expert read once for the tokens that chose it.** With passes of hundreds of tokens, as Ollama reads a prompt, most of a layer's 256 experts are chosen several times and the experts' 3.1 ms a token falls toward the dense products' share. It needs a pass's tokens sorted by expert (a scan on the device) and products over a varying number of rows; a design of its own when P4 is measured.
+
+## 18. Q6: the indexer, and a context of 32,768 positions (design, 2026-12-06, written before the code)
+
+What it is for: the server stops at 2,048 positions (section 14), and a cancho task with the guide and five example files (the eval's condition B) is about 28,000 tokens. Past 2,051 positions a full-attention layer no longer attends to every key: its indexer chooses which. Ollama runs the indexer (its binary names a "QSA side cache", `indexer_k_raw` and a lightning indexer), so Ollama's greedy text past 2,051 tokens is a reference for it, as below.
+
+### 18.1 What the indexer does **[read from transformers' `Qwen4MoeTextQSAIndexer`; the settings read from the store's `config.json`: `indexer_budget` 2048, `indexer_compress_ratio` 4, `indexer_n_heads` 4, `indexer_kv_heads` 1, `indexer_head_dim` 128, `rope_theta` 1e7, `partial_rotary_factor` 0.25, `rms_norm_eps` 1e-6]**
+
+At every token, prompt and answer alike, in each of the 10 full-attention layers (`i % 4 == 3`):
+
+* **Projection.** `index_qk_proj`, 640 by 2,048 (BF16): 4 query heads of 128 and 1 key head of 128 from the layer's normed input row.
+* **Query.** Each head through `q_layernorm` (RMSNorm over 128, weight `1 + w`), then rotated at the token's position: the first 64 of its 128 values, halves split (as the main attention's quarter of 256: the same 64 values of `rotary_dim`, so the same angles, and the step's `cos.f32` and `sin.f32` serve).
+* **Keys, in groups of 4 positions.** The raw keys (before any norm) of positions `4g .. 4g + 3` averaged, then `k_layernorm` (RMSNorm, `1 + w`), then rotated at position `4g`, the group's first. Only complete groups have a key.
+* **Score** of group `g` for the token at `p`: `sum over the 4 heads of relu(q . k_g) / sqrt(128)`. No softmax.
+* **Choice.** The complete groups to `p` are `g < (p + 1) / 4`. With no more than 512 (= 2,048 / 4) of them, all; with more, the 512 with the largest scores (shared by the 16 heads of the main attention; a tie is unspecified, `torch.topk`). Always the **tail**, the positions `4 * ((p + 1) / 4) .. p` of the group not yet complete (0 to 3 of them, the token's own among them). A group the token itself completes is a candidate like any other.
+* The main attention then attends, as now, to the positions of the chosen groups and the tail: at most 2,048 + 3 = 2,051 positions, which is why 2,051 was the bound.
+
+### 18.2 The design
+
+**The choice is the session's `choose`, with groups.** Kolibri's indexer (`docs/kolibri.md` sections 19.5 and 23) already has the session choose, from a layer's scores read back, the keys a layer attends to, and gather them (`gather_kv`) so that the attention reads that list and not the cache. Qwen4's differs in one way: it chooses groups. **`choose P.PARAM by Q.OUT TOP FIRST LAST index group G`**, new: `Q.OUT`'s row holds the scores of `n / G` groups; the groups that compete for repetition `j` are the complete ones, `(j + 1) / G` of them, chosen as `index` chooses entries now (`TOP`, `FIRST`, `LAST` counted in groups, everything while they are no more than `TOP + FIRST + LAST`); the list is each chosen group's `G` positions in rising order, then the tail `G * ((j + 1) / G) .. j`, then -1. The session refuses a `G` under 2, an `n` it does not divide, a scores row that is not `n / G` long, and a list's room under `G * (TOP + FIRST + LAST) + G - 1`, each with the rule tag of the `choose` refusals now. `src/choose.cho` gains `index_groups`, the existing `mask` run over the groups; the plain form is unchanged. Qwen4's use: `choose ... 512 0 0 index group 4`.
+
+**The step's full-attention layer**, after `A${i}kp` and before the attention:
+
+| program | kernel | what |
+| --- | --- | --- |
+| `A${i}iq` | `matvec_rows` 512 by 2,048 | the indexer's 4 query heads (the first 512 rows of `index_qk_proj`) |
+| `A${i}in` | `rmsnorm_rows` r=4 n=128 | `q_layernorm` (the host writes `1 + w`) |
+| `A${i}ir` | `rope` r=4 h=32 p=64 | the queries rotated, the step's tables |
+| `A${i}ik` | `matvec_rows` 128 by 2,048 | its raw key (the last 128 rows) |
+| store | `store A${i}ik.y IK$i $T` | the raw key into a roll of `T` positions, as the keys and values are now |
+| `A${i}gk` | **`group_key4`**, new: t, d, eps | every group's key from the roll: rows `4g .. 4g + 3` averaged, normalised, times the weight (`1 + w`); `T / 4` rows. Recomputed whole each step: a group not yet complete gets a wrong key, which nothing reads (it is not a candidate) |
+| `A${i}gr` | `rope_rows` m=T/4 r=1 h=32 p=64 | the group keys rotated, each at `4g`: `gcos.f32` and `gsin.f32`, `T / 4` rows the host writes once (residents, not tables of the run) |
+| `A${i}is` | **`index_score_s`**, new: `index_score` with the scale a parameter (its literal is Kolibri's) | the `T / 4` group scores |
+| `A${i}gv` | `gather_kv` t=T n=IK c=512 | the keys and values of the list, and its mask; `choose A${i}gv.ix by A${i}is.s 512 0 0 index group 4` |
+
+and the attention reads the gathered `IK` rows: `attention_scores_ps` (t=IK, its mask `gv.mk`), `attention_stats` and `attention_pvl_p` (t=IK, the values `gv.vo`), all of which exist. `IK = (2,048 + 3 + 63) / 64 * 64 = 2,112`. **The `T`-by-`T` mask is gone**: no full layer reads `mask.f32` any more (the gated-delta layers never did), which is what lets `T` grow; at 32,768 positions it would have been 4 GiB.
+
+**The pass** does the same for `PB` tokens: `matvec_rows` and `rmsnorm_rows` over `PB` rows, `rope_rows`, the `PB` raw keys stored, `group_key4` and `rope_rows` once (a row `j` of the pass only competes the groups complete to it, so a group the pass completes later is not seen early), **`index_score_bs`** (new, the `_b` form), `gather_kv` n = `PB * IK` with `choose` over `PB` rows, and **`attention_scores_pgs`** (new: `attention_scores_pg`, Kolibri's, with the scale a parameter) and `attention_pvl_pg` (exists).
+
+(Written first as one product of 640 rows stored whole; built as two, so that the roll holds the key alone.)
+
+**The host**: `qwen4_gpu layers` writes `a$i.fa.ixq.f32` (512 by 2,048) and `a$i.fa.ixk.f32` (128 by 2,048), `a$i.fa.iqn.f32` and `a$i.fa.ikn.f32` (`1 + w`); the weights directory has a `written` mark, so these come under a mark of their own (`indexed`), written by **`qwen4_gpu indexer`** into the existing directory without writing the rest again. `tables` writes `gcos.f32` and `gsin.f32`, and the mask only up to 4,096 positions (`models/qwen4_attn.model` still reads it); its bound goes from 4,096 positions to 65,536. The layout of the 640 rows, the queries first and then the key, was read from the modeling code (`index_qk_proj`'s output split as `[n_heads * head_dim, kv_heads * head_dim]`) before the host wrote them.
+
+**The server**: `CTX` from the session file's `T` (32,768) and not a constant; **`POST /api/chat`**, Ollama's shape (`messages`, `options.num_predict` and `temperature`, `stream: false`), as Kolibri's server has it, because the eval's harness speaks it. Thinking stays off.
+
+### 18.3 What it costs **[reckoned, not measured]**
+
+* Memory at `T` = 32,768: the 10 layers' keys and values 1.34 GB (now 84 MB at 2,048), the indexer's raw keys 168 MB, group keys 42 MB, the pass's gathered keys and values 1.4 GB at `PB` 16; with the 23 GB of weights and the indexers' 52 MB, about 26 GB.
+* A step: `group_key4` reads 16 MB a layer at 32,768 positions, about 0.4 ms for the 10 layers; the scores are 8,192 floats a layer read back, and the choice is the session's `kth` over them, 10 times a step and 160 times a pass. **The choice on the host is the cost most likely to matter**, measured at P4's prompt of 391 tokens and at 28,000.
+* The attention reads at most 2,112 positions where it now reads `T`: past 2,112 positions a step's attention no longer grows.
+
+### 18.4 How it is held
+
+* **The choice**, `tests/choose.sh`: the group form against awk, on scores with ties at the edge and without; a repetition with no complete group, one under the budget, one over; the tail of 0 to 3; the five refusals. Mutants: the group the token completes left out; the tail left out.
+* **The kernels**: `group_key4`, `index_score_s`, `index_score_bs` and `attention_scores_pgs` as cases with goldens, the small ones run on both emulators and the interpreter.
+* **The toy** (`tests/qwen4_toy.sh` and `tests/qwen4_step.sh`): the awk reference gains the indexer, written from 18.1 and not from the kernels; the toy's budget is a constant of the model file (`ITOP`, 512 for the model), set so that its 13 tokens choose (a budget of 2 groups). Step and pass against awk, as now. Mutants: the queries not rotated, a group key of 3 rows, the key norm's weights, the first group taken besides the best. (This said "the scale left at Kolibri's" too: no test can see it, as every score scaled alike chooses the same groups. And the group keys left unrotated **survive the toy** [measured]: it chooses 1 group of 2 or 3, and their order did not change; the model's check past 2,051 positions is what holds the rotation.)
+* **The model, under 2,051 positions**: the reference's prompts of sections 8 and 13 give the same tokens as before the change (the gather now lists every position; the mask path did the same with a mask).
+* **The model, past 2,051 positions**: Ollama's greedy text on a long prompt (the eval's condition B, about 28,000 tokens, with a question), 64 tokens. **Done when** they are Ollama's, or the first difference is at a row whose two best logits are closer than 0.5 (stated now, before the run). Ollama's weights are NVFP4 where ours are the store's own, so a close call can go either way.
+  **[measured, 2026-12-07]** This test cannot be passed or failed: **Ollama is not deterministic here.** The same request (24,242 tokens, greedy, `think` off) gave three different texts on three runs: one began "```cancho\nedition 6;", and two began "I'm not going to write this." and differed from each other at the 16th token. Its first token's two best are 0.375 apart ("I" at -0.79, "The" at -1.17), and "```" is its third (-1.92). Ours wrote "```cancho\nedition 5;". So the check was replaced by one with a single right answer (18.7).
+* **Then** the eval: the 9 tasks under conditions A and B, as Ollama's run.
+
+### 18.5 Slices
+
+* **Q6a.** `choose ... group G` in both sessions and `tests/choose.sh`; the four kernels with their cases.
+* **Q6b.** The model file (step and pass) and the toy against awk.
+* **Q6c.** The host's weights and tables; the model's checks under and past 2,051 positions.
+* **Q6d.** The server's `CTX` and `/api/chat`; the eval.
+
+### 18.6 What it will not be
+
+A faster choice than the host's (a top-k on the device is a design of its own, if 18.3's measure asks for it); MTP; images; a context past 65,536.
+
+### 18.7 The needle **[measured, 2026-12-07, M4 Max, Metal, `step2` weights]**
+
+A line, "Release note: this guide's release name is KESTREL-40NN.", was put at the start, a third of the way in and two thirds of the way in of the eval's condition-B system prompt (the guide and its five programs). Then came the question: "What is this guide's release name, as given in its release note? Reply with the name only." Greedy, 16 tokens, `think` off.
+
+| | 574 tokens (the prompt's first 40 lines) | 24,172 tokens (all of it) |
+|---|---|---|
+| **Ollama** `qwen4-32k` (NVFP4, its QSA cache) | 3 of 3 | **0 of 3**: two say there is no release note, one says the name is "cancho" |
+| **Ours** (this change) | 3 of 3 | **3 of 3** |
+
+So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positions Ollama is not a reference: it misses what ours finds. **[not done]** The check under 2,051 positions against the tokens from before the change; the short needle is the only check at that size.
+
+**Speed [measured]:** a prompt of 24,172 tokens, read from nothing, took 513, 573 and 718 s: 34 to 47 tokens a second, against 138 at 391 tokens (section 17) and Ollama's 24,242 in 17.8 s. 18.3 says where to look first: the choice on the host, 160 times a pass.
+
+**The eval [measured, 2026-12-07]:** the cancho repository's harness, unchanged, its nine tasks, up to three tries with the checker's refusal sent back, greedy, seed 1, through `/api/chat` on this server at 32,768 positions:
+
+| | condition A (the guide) | condition B (the guide and five programs, about 24,000 tokens) |
+|---|---|---|
+| Ollama `qwen4-32k` | 0 of 9 | 0 of 9 |
+| **Ours** | 0 of 9 | **2 of 9**: base64 on the first try, crc32 on the third |
+
+Condition B is where the two differ, and it is the long one: what the needle shows, the eval shows too. A task took 13 to 60 minutes here; the system prompt is kept between requests (a later request read 12,250 of its 12,404 tokens from the cache), so most of the time is the generation: 1 to 2.4 new tokens a second over a whole task (word_freq under A, 5,611 tokens in 2,378 s; crc32 under B, 1,188 in 1,246 s).

@@ -91,6 +91,10 @@ fn pair_of[&m, &t](m: &!m [int], t: &!t [byte], d: int) -> [] (int, int) {
 
 // What a group's sum is multiplied by besides its scale: NVFP4's pairs come as halves of 2^14 times their value.
 fn unit_of[&m, &t](m: &!m [int], t: &!t [byte], d: int) -> [] int {
+    if m[d + 5] == 4 {
+        // MXFP8's codes come as 1/256 of their value (`code_of`)
+        return text.lit(m, t, " * 256.0f");
+    }
     if is_q4(m, d) {
         return text.empty();
     }
@@ -1024,11 +1028,7 @@ fn batched_rows[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, acc: int, m
     if d >= 0 {
         want = 16;
     }
-    if d >= 0 && is_i8(m, d) {
-        // byte codes have no form for several rows: the lazy expression, an element at a time
-        d = 0 - 1;
-    }
-    if d >= 0 && is_q4(m, d) {
+    if d >= 0 && is_q4(m, d) && !is_i8(m, d) {
         want = 2;
     }
     let vec = dq_vec(m, d, kd, lanes, want);
@@ -1039,7 +1039,12 @@ fn batched_rows[&m, &t](m: &!m [int], t: &!t [byte], g: int, x: int, acc: int, m
     var step = 1;
     var pre = text.empty();
     let weights = mem.list(m);
-    if d >= 0 {
+    if d >= 0 && is_i8(m, d) {
+        // byte codes (docs/qwen4.md section 17, P4a): a code a byte, decoded once for the rows, its group's scale with the sums
+        let byte = gen.at_index(m, t, m[d + 6], text.f1(m, t, "j * $u + p0 + u", n(m, t, m[d + 7])));
+        pre = text.f1(m, t, "const float bq = $; ", code_of(m, t, gen.dia(m, g), m[d + 5] == 4, byte, 256));
+        mem.push(m, weights, text.lit(m, t, "(bq * sgr[rr])"));
+    } else if d >= 0 {
         let byte = gen.at_index(m, t, m[d + 6], text.f1(m, t, "j * $u + p0 / 2u + u / 2u", n(m, t, m[d + 7])));
         step = 2;
         if is_q4(m, d) {

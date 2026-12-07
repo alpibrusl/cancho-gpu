@@ -1,0 +1,32 @@
+// hc_mix4.chx for r tokens at once (docs/qwen4.md section 17, P4): row b of y is token b's mix of its row of u and x. bn columns of a token a threadgroup.
+algo hc_mix4_b(r, n, bn)
+  in  u: f32[r, 4 * n]
+  in  x: f32[r, 4 * n]
+  out y: f32[r, n]
+{
+  grid c over n / bn, b over r
+  let u0 = load u[b, c * bn ; 1, bn]
+  let u1 = load u[b, n + c * bn ; 1, bn]
+  let u2 = load u[b, 2 * n + c * bn ; 1, bn]
+  let u3 = load u[b, 3 * n + c * bn ; 1, bn]
+  let x0 = load x[b, c * bn ; 1, bn]
+  let x1 = load x[b, n + c * bn ; 1, bn]
+  let x2 = load x[b, 2 * n + c * bn ; 1, bn]
+  let x3 = load x[b, 3 * n + c * bn ; 1, bn]
+  let m0 = sigmoid u0
+  let m1 = sigmoid u1
+  let m2 = sigmoid u2
+  let m3 = sigmoid u3
+  let p0 = m0 * x0
+  let p1 = m1 * x1
+  let p2 = m2 * x2
+  let p3 = m3 * x3
+  let a  = p0 + p1
+  let h  = p2 + p3
+  let s  = a + h
+  store s * 0.25 -> y[b, c * bn]
+}
+
+schedule hc_mix4_b for apple-m-series { threads 128 }
+schedule hc_mix4_b for nvidia-ada     { threads 128 }
+schedule hc_mix4_b for amd-cdna3      { threads 128 }

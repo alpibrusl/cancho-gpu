@@ -1,0 +1,19 @@
+// axpy_gate.chx for r tokens at once (docs/qwen4.md section 17, P4): row b of mo from token b's rows and its gate's logit v[b]. bn columns of a token a threadgroup.
+algo axpy_gate_b(r, n, bn)
+  in  m:  f32[r, n]
+  in  y:  f32[r, n]
+  in  v:  f32[r, 1]
+  out mo: f32[r, n]
+{
+  grid c over n / bn, t over r
+  let a = load m[t, c * bn ; 1, bn]
+  let b = load y[t, c * bn ; 1, bn]
+  let g = load v[t, 0 ; 1, 1]
+  let w = sigmoid g
+  let p = b * w
+  store a + p -> mo[t, c * bn]
+}
+
+schedule axpy_gate_b for apple-m-series { threads 128 }
+schedule axpy_gate_b for nvidia-ada     { threads 128 }
+schedule axpy_gate_b for amd-cdna3      { threads 128 }
