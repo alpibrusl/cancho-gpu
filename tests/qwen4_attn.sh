@@ -147,17 +147,27 @@ near() { # every value within 2e-5 of the larger of 1 and the value: ok, or what
 }
 MODEL=${QWEN4_MODEL:-models/qwen4_attn.model}
 if out=$("$H" attn "$T" "$T/m" 2 "$T/w2" 2> "$T/err.txt") && [ "$out" = "layer 2, gated delta: $NK key heads and $((2 * NK)) value heads of 128; 0 values rounded to f16" ] \
-  && [ "$(ls "$T/w2" | tr '\n' ' ')" = "hc.down.f16 hc.inject.f16 hc.norm.f32 hc.up.f16 la.a.f32 la.aexp.f32 la.b.f32 la.conv.f32 la.dtb.f32 la.norm.f32 la.out.f16 la.qkv.f16 la.z.f16 zero_cs.f32 zero_s.f32 " ]; then
-  echo "ok   attn: a gated-delta layer's 15 files from the toy store, and no other"
+  && [ "$(ls "$T/w2" | tr '\n' ' ')" = "hc.down.g hc.down.q8 hc.down.s hc.inject.f16 hc.norm.f32 hc.up.g hc.up.q8 hc.up.s la.a.f32 la.aexp.f32 la.b.f32 la.conv.f32 la.dtb.f32 la.norm.f32 la.out.g la.out.q8 la.out.s la.qkv.g la.qkv.q8 la.qkv.s la.z.g la.z.q8 la.z.s zero_cs.f32 zero_s.f32 " ]; then
+  echo "ok   attn: a gated-delta layer's 25 files from the toy store, and no other"
 else echo "FAIL attn, layer 2: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls "$T/w2" | tr '\n' ' ')"; fail=1; fi
 if out=$("$H" attn "$T" "$T/m" 3 "$T/w3" 2> "$T/err.txt") && [ "$out" = "layer 3, attention: $NQ query heads of $QD over $NKV key heads; 0 values rounded to f16" ] \
-  && [ "$(ls "$T/w3" | tr '\n' ' ')" = "fa.k.f32 fa.kn.f32 fa.o.f16 fa.q.f32 fa.qn.f32 fa.v.f32 hc.down.f16 hc.inject.f16 hc.norm.f32 hc.up.f16 " ]; then
-  echo "ok   attn: a full-attention layer's 10 files from the toy store, and no other"
+  && [ "$(ls "$T/w3" | tr '\n' ' ')" = "fa.k.f32 fa.kn.f32 fa.o.g fa.o.q8 fa.o.s fa.q.f32 fa.qn.f32 fa.v.f32 hc.down.g hc.down.q8 hc.down.s hc.inject.f16 hc.norm.f32 hc.up.g hc.up.q8 hc.up.s " ]; then
+  echo "ok   attn: a full-attention layer's 16 files from the toy store, and no other"
 else echo "FAIL attn, layer 3: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls "$T/w3" | tr '\n' ' ')"; fail=1; fi
-if out=$("$H" tables "$T" "$T/m" $NS 64 "$T/x" 2> "$T/err.txt") && [ "$out" = "$NS steps of $((QD / 8)) angles, a mask of 64 positions" ] && [ "$(ls "$T/x" | tr '\n' ' ')" = "cos.f32 mask.f32 sin.f32 x.f32 " ] \
+if out=$("$H" tables "$T" "$T/m" $NS 64 "$T/x" 2> "$T/err.txt") && [ "$out" = "$NS steps of $((QD / 8)) angles, the angles of the groups of 64 positions" ] && [ "$(ls "$T/x" | tr '\n' ' ')" = "cos.f32 gcos.f32 gsin.f32 mask.f32 sin.f32 x.f32 " ] \
   && [ "$(wc -c < "$T/x/cos.f32" | tr -d ' ')" = $((NS * QD / 2)) ] && [ "$(wc -c < "$T/x/mask.f32" | tr -d ' ')" = 16384 ]; then
   echo "ok   tables: the run's angles and its mask"
 else echo "FAIL tables: \`${out:-}\` $(head -c 300 "$T/err.txt") $(ls -l "$T/x" | tr '\n' ' ')"; fail=1; fi
+# the indexer's group angles (docs/qwen4.md section 18.2): row g is position 4g's, the bytes of the step's row 4g; past 4,096 positions no mask is written
+rb() { od -An -v -tx1 -j $(($2 * QD / 2)) -N $((QD / 2)) "$1" | tr -d ' \n'; }
+if [ "$(rb "$T/x/gcos.f32" 1)" = "$(rb "$T/x/cos.f32" 4)" ] && [ "$(rb "$T/x/gsin.f32" 1)" = "$(rb "$T/x/sin.f32" 4)" ] && [ "$(rb "$T/x/gcos.f32" 0)" = "$(rb "$T/x/cos.f32" 0)" ] && [ "$(wc -c < "$T/x/gcos.f32" | tr -d ' ')" = $((16 * QD / 2)) ]; then
+  echo "ok   tables: the groups' angles are the rows of positions 0 and 4 of the steps'"
+else echo "FAIL tables: the groups' angles"; fail=1; fi
+mkdir -p "$T/xl"
+if out=$("$H" tables "$T" "$T/m" 1 32768 "$T/xl" 2> "$T/err.txt") && [ "$(ls "$T/xl" | tr '\n' ' ')" = "cos.f32 gcos.f32 gsin.f32 sin.f32 " ] && [ "$(wc -c < "$T/xl/gsin.f32" | tr -d ' ')" = $((8192 * QD / 2)) ]; then
+  echo "ok   tables of 32,768 positions: the angles of 8,192 groups and no mask"
+else echo "FAIL tables of 32,768 positions: \`${out:-}\` $(head -c 200 "$T/err.txt") $(ls "$T/xl" | tr '\n' ' ')"; fail=1; fi
+rm -rf "$T/xl"
 run 2 "$CHX" "$MODEL"; r=$(near 2)
 if [ "$r" = ok ]; then echo "ok   a gated-delta layer over $NS steps from the host's files: the four streams after each as awk has them"; else echo "FAIL a gated-delta layer: $r"; fail=1; fi
 run 3 "$CHX" "$MODEL"; r=$(near 3)
@@ -215,7 +225,7 @@ refuse "a blob that holds the keys where the queries are" qwen4-store 1 "$H" att
 refuse "steps that are not a number" qwen4-usage 2 "$H" tables "$T" "$T/m" x 64 "$T/r"
 refuse "no steps" qwen4-table 1 "$H" tables "$T" "$T/m" 0 64 "$T/r"
 refuse "100 positions" qwen4-table 1 "$H" tables "$T" "$T/m" $NS 100 "$T/r"
-refuse "8192 positions" qwen4-table 1 "$H" tables "$T" "$T/m" $NS 8192 "$T/r"
+refuse "131072 positions" qwen4-table 1 "$H" tables "$T" "$T/m" $NS 131072 "$T/r"
 refuse "tables into a directory that is not there" qwen4-write 1 "$H" tables "$T" "$T/m" $NS 64 "$T/nowhere"
 manifest c3 2a 35 > "$T/mb"
 refuse "a config.json with no rope_parameters" qwen4-config 1 "$H" tables "$T" "$T/mb" $NS 64 "$T/r"

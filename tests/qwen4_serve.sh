@@ -67,6 +67,8 @@ const NS = 256
 const PE = 64
 const SCRIPT = 0
 const CAND = 0
+const PASS = 0
+const PB = 4
 const KC = 4
 const KB = 4
 text CBF = cbase.txt
@@ -95,15 +97,30 @@ if CAND
     program cc $CHX/copy_rows.chx n=1 d=${KC * 64}
     table cc.x $X/cand.txt $V by an.wo 0
 end
+# PASS=1 (docs/qwen4.md section 17, P4c): a phase `pass` of 4 tokens, whose request is 4 ids and their 4 rows, and which adds 4 to the carried count the steps add 1 to
+if PASS
+    phase pass $PB
+    program Qcur $CHX/copy_rows.chx n=$PB d=1
+    input Qcur.x
+    program Qpe $CHX/copy_rows.chx n=$PB d=$PE
+    input Qpe.x
+    program Qcn $CHX/step_add.chx n=1
+    resident Qcn.d $X/four.txt
+    share cn.w Qcn.w
+    carry Qcn.wo -> Qcn.w
+end
 steps
 answer an.wo
 if CAND
     answer cb.y
     answer cc.y
 end
+if PASS
+    answer Qcn.wo
+end
 EOM
 # the carried sum starts at 3 and not at 0: a restart that puts back nothing, or zeros, then changes every answer
-echo 0 > "$T/x/zero.txt"; echo 1 > "$T/x/one.txt"; echo 3 > "$T/x/base.txt"
+echo 0 > "$T/x/zero.txt"; echo 1 > "$T/x/one.txt"; echo 3 > "$T/x/base.txt"; echo 4 > "$T/x/four.txt"
 # an end token after some letters only: the template ends in `>`, whose id would else end every chat answer at once
 NEXT='function nx(i) { return (i % 7 == 3 && i >= 97) ? ((i % 2) ? 410 : 411) : 97 + 2 * ((i * 5 + 1) % 12) }'
 awk "$NEXT"' BEGIN { for (i = 0; i < 864; i++) print nx(i) }' > "$T/x/next.txt"
@@ -141,7 +158,7 @@ ask() {
 }
 # what the session was asked for the last request: the lines of the trace after it was sent; `steps` the ids of its steps, a line each
 asked() { sed -n "$((marks + 1)),\$p" "$T/err" | sed -n 's/^ask //p'; }
-steps() { asked | awk '$1 == 1 { print $2 }'; }
+steps() { asked | awk '$1 == 1 { print $2 } $1 == "pass" { for (i = 3; i < 7; i++) print $i }'; }   # a pass's 4 ids (section 10) too
 field() { sed -n "s/.*\"$1\":\([0-9a-z._:\"-]*\)[,}].*/\1/p" "$T/body" | tr -d '"'; }   # a number or a word of the body's JSON
 # a string of the body's JSON, as it is written there (its escapes kept), or nothing
 text_of() { awk -v k="\"$1\":\"" '{ i = index($0, k); if (!i) exit; s = substr($0, i + length(k)); o = ""; while (length(s)) { c = substr(s, 1, 1); if (c == "\\") { o = o substr(s, 1, 2); s = substr(s, 3); continue } if (c == "\"") break; o = o c; s = substr(s, 2) } printf "%s", o }' "$T/body"; }
@@ -166,6 +183,12 @@ body '{"prompt":"hi","raw":true,"options":{"num_predict":2}}'
 ask POST $G "$T/b.json"; is "POST /api/generate" "$code $chunked $(field done) $(field eval_count)" "200 1 true 2"
 body '{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}'
 ask POST $O "$T/b.json"; is "POST /v1/chat/completions" "$code $chunked $(field object | head -1)" "200 1 chat.completion"
+oc=$(text_of content)
+body '{"model":"m","stream":false,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"options":{"num_predict":2,"temperature":0.2}}'
+ask POST /api/chat "$T/b.json"; ac="$code $(field done) $(field eval_count) $(field role) $(text_of content)"
+body '{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":2}'
+ask POST $O "$T/b.json"; is "POST /api/chat (Ollama's, as the eval's harness sends it): the answer of /v1/chat/completions to the same messages" "$ac" "200 true 2 assistant $(text_of content)"
+[ -n "$oc" ] || { echo "FAIL the chat's answer is empty: /api/chat is compared with nothing"; fail=1; }
 # refusals, each a 400 with its message and nothing asked of the session
 refuse() { # name, route, body, a text of the message
   body "$3"; ask POST "$2" "$T/b.json"
@@ -194,6 +217,8 @@ refuse "an image" $O '{"messages":[{"role":"user","content":[{"type":"image_url"
 refuse "a content that is a number" $O '{"messages":[{"role":"user","content":3}]}' "a string or an array"
 refuse "a reasoning that is a number" $O '{"messages":['"$U"',{"role":"assistant","content":"b","reasoning":3},'"$U"']}' "must be a string"
 refuse "a thinking that is a number" $O '{"messages":['"$U"',{"role":"assistant","content":"b","thinking":3},'"$U"']}' "must be a string"
+refuse "a stream on /api/chat" /api/chat '{"messages":['"$U"'],"stream":true}' "a stream is not built"
+refuse "num_predict 0 on /api/chat" /api/chat '{"messages":['"$U"'],"options":{"num_predict":0}}' "1 or more"
 refuse "max_tokens 0" $O '{"messages":['"$U"'],"max_tokens":0}' "1 or more"
 refuse "reasoning_effort that is none of them" $O '{"messages":['"$U"'],"reasoning_effort":"some"}' "the effort is"
 refuse "a stream" $O '{"messages":['"$U"'],"stream":true}' "stream is not built"
@@ -540,4 +565,48 @@ printf '{"eos_token_id":410,"temperature":"warm"}' > "$T/blobs/sha256-e9"; store
 printf '{"eos_token_id":410,"temperature":true}' > "$T/blobs/sha256-eb"; store c0 eb e1 > "$T/m13"; nostart "a file's temperature that is true" "error\[qwen4-config\]" 1 "temperature. of the model's generation_config.json is not a number" "$T" "$T/m13" "$T/toy.model" --port $port $SDEFS
 printf '{"eos_token_id":410,"top_p":0}' > "$T/blobs/sha256-ea"; store c0 ea e1 > "$T/m12"; nostart "a file's top_p of 0" "error\[qwen4-config\]" 1 "a sampler this server has none of" "$T" "$T/m12" "$T/toy.model" --port $port $SDEFS
 nostart "candidates that are not 64 for each chunk's base" "error\[qwen4-session\]" 1 "second and third answers" "$T" "$T/m" "$T/toy.model" --port $port $SDEFS KB=2 CBF=cbase2.txt
+
+# --- 10. passes (docs/qwen4.md section 17, P4c): with the session's phase `pass` of 4, a prompt is read 4 tokens a request while a pass leaves one more of it. The lines are
+# `qwen4_gpu drive-pass 4`'s byte for byte, the answers awk's (a pass adds 4 to the carried count, so a step after it answers what it does after steps: a pass that left the
+# count as it was, or the state unshared, changes them), and a request that goes on from the last reads its new tokens through passes from where the session is.
+start --max-new 12 PASS=1 || exit 1
+if grep -q "^a prompt 4 tokens a pass while a pass leaves one more" "$T/err"; then echo "ok   a session with a phase \`pass\`: the server says it reads a prompt 4 tokens a pass"; else echo "FAIL the server's line of passes: $(head -4 "$T/err")"; fail=1; fi
+plines() { # name, a raw prompt as JSON writes it, the most new ids
+  body "{\"prompt\":\"$2\",\"raw\":true,\"options\":{\"num_predict\":$3}}"; reset; ask POST $G "$T/b.json"
+  asked | grep -v '^restart$' > "$T/srv.txt"
+  steps > "$T/all_ids.txt"; np=$(field prompt_eval_count)
+  head -n "$np" "$T/all_ids.txt" > "$T/p_ids.txt"
+  passes=$(grep -c '^pass 1 ' "$T/srv.txt")
+  # drive-pass reads a line for each pass, then as drive does
+  { i=0; while [ $i -lt "$passes" ]; do echo 0; i=$((i + 1)); done; i=$((4 * passes + 1)); while [ $i -lt "$np" ]; do echo 0; i=$((i + 1)); done
+    tail -n +$((np + 1)) "$T/all_ids.txt" | sed 's/$/e0/'; echo 410e0; } > "$T/answers.txt"
+  new=$(($(wc -l < "$T/all_ids.txt") - np + 1))
+  # shellcheck disable=SC2046
+  "$Q" drive-pass "$T" "$T/m" 4 "$new" "$T/drv_new.txt" $(tr '\n' ' ' < "$T/p_ids.txt") < "$T/answers.txt" > "$T/drv.txt" 2> "$T/drv.err"
+  wantp=$(((np - 1) / 4))
+  if [ "$code" = 200 ] && [ "$passes" = "$wantp" ] && cmp -s "$T/srv.txt" "$T/drv.txt"; then echo "ok   $1: $np ids, $passes passes of 4 and $(($(wc -l < "$T/srv.txt") - passes)) steps, drive-pass's lines byte for byte"
+  else echo "FAIL $1: status $code, $passes passes (wanted $wantp), the first line that differs from drive-pass's: $(cmp "$T/srv.txt" "$T/drv.txt" 2>&1 | head -1) $(head -c 200 "$T/drv.err")"; fail=1; fi
+}
+plines "the prompt abcdefghi" "abcdefghi" 4
+plines "the prompt abcdefgh" "abcdefgh" 4
+plines "an end token of the config inside a pass" 'ab\u0005cd\u0005\u0005e fg' 5
+plines "the prompt wxyz" "wxyz" 2
+answer "with passes: an answer to the limit" "hello world, all" 12
+answer "with passes: an answer to an end token" "abcdefghijk" 40
+# the prefix kept: the session has run the first prompt's ids, and the second's new ones go through passes from there
+printf 'one two three four five six' > "$T/p.txt"; ids_of "$T/p.txt" > "$T/p_ids.txt"; np1=$(wc -l < "$T/p_ids.txt" | tr -d ' ')
+body '{"prompt":"one two three four five six","raw":true,"options":{"num_predict":1}}'; reset; ask POST $G "$T/b.json"
+printf 'one two three four five six seven eight nine' > "$T/p.txt"; ids_of "$T/p.txt" > "$T/p_ids.txt"; np2=$(wc -l < "$T/p_ids.txt" | tr -d ' ')
+set -- $(sim "$T/p_ids.txt" 3); [ $# -eq 3 ] || set -- "" "$1" "$2"
+body '{"prompt":"one two three four five six seven eight nine","raw":true,"options":{"num_predict":3}}'; ask POST $G "$T/b.json"
+is "with passes: a request that goes on from the last restarts nothing, reads its $((np2 - np1)) new ids through passes from there, and answers awk's" "$(asked | grep -c '^restart$') $(asked | grep -c '^pass 1 ') $(field response)" "0 $(((np2 - 1 - np1) / 4)) $1"
+stop
+# a mutant: the pass counts in a state of its own, not the step's; the steps after it answer what they would after no pass
+sed 's|    share cn.w Qcn.w|    resident Qcn.w $X/base.txt|' "$T/toy.model" > "$T/toy2.model"; MODEL="$T/toy2.model"
+start --max-new 12 PASS=1 || exit 1
+printf 'hello world, all' > "$T/p.txt"; ids_of "$T/p.txt" > "$T/p_ids.txt"; set -- $(sim "$T/p_ids.txt" 12); [ $# -eq 3 ] || set -- "" "$1" "$2"
+body '{"prompt":"hello world, all","raw":true,"options":{"num_predict":12}}'; reset; ask POST $G "$T/b.json"
+if ! cmp -s "$T/toy.model" "$T/toy2.model" && [ "$code" = 200 ] && [ -n "$(text_of response)" ] && [ "$(asked | grep -c '^pass 1 ')" -ge 1 ] && [ "$(text_of response)" != "$1" ]; then echo "ok   the mutant is killed: a pass whose count is not the step's ($(text_of response), awk $1)"; else echo "FAIL the mutant survives or did not run: a pass whose count is not the step's: $code $(head -c 300 "$T/body") $(tail -3 "$T/err")"; fail=1; fi
+stop; MODEL="$T/toy.model"
+nostart "a phase \`pass\` of one token" "error\[qwen4-session\]" 1 "a pass is 2 or more" "$T" "$T/m" "$T/toy.model" --port $port $DEFS PASS=1 PB=1
 if [ $fail -eq 0 ]; then echo "qwen4_serve: ok"; else echo "qwen4_serve: FAILED"; exit 1; fi

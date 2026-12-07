@@ -1,0 +1,45 @@
+// hc_ret4.chx for r tokens at once (docs/qwen4.md section 17, P4): token b's four streams, its row of y and its four values. bn columns of a token a threadgroup.
+algo hc_ret4_b(r, n, bn)
+  in  h:  f32[r, 4 * n]
+  in  y:  f32[r, n]
+  in  v:  f32[r, 4]
+  out ho: f32[r, 4 * n]
+{
+  grid c over n / bn, b over r
+  let y0 = load y[b, c * bn ; 1, bn]
+  let y1 = load y[b, c * bn ; 1, bn]
+  let y2 = load y[b, c * bn ; 1, bn]
+  let y3 = load y[b, c * bn ; 1, bn]
+  let h0 = load h[b, c * bn ; 1, bn]
+  let h1 = load h[b, n + c * bn ; 1, bn]
+  let h2 = load h[b, 2 * n + c * bn ; 1, bn]
+  let h3 = load h[b, 3 * n + c * bn ; 1, bn]
+  let v0 = load v[b, 0 ; 1, 1]
+  let v1 = load v[b, 1 ; 1, 1]
+  let v2 = load v[b, 2 ; 1, 1]
+  let v3 = load v[b, 3 ; 1, 1]
+  let a0 = v0 * 0.25
+  let a1 = v1 * 0.25
+  let a2 = v2 * 0.25
+  let a3 = v3 * 0.25
+  let s0 = sigmoid a0
+  let s1 = sigmoid a1
+  let s2 = sigmoid a2
+  let s3 = sigmoid a3
+  let w0 = s0 * 2
+  let w1 = s1 * 2
+  let w2 = s2 * 2
+  let w3 = s3 * 2
+  let p0 = y0 * w0
+  let p1 = y1 * w1
+  let p2 = y2 * w2
+  let p3 = y3 * w3
+  store h0 + p0 -> ho[b, c * bn]
+  store h1 + p1 -> ho[b, n + c * bn]
+  store h2 + p2 -> ho[b, 2 * n + c * bn]
+  store h3 + p3 -> ho[b, 3 * n + c * bn]
+}
+
+schedule hc_ret4_b for apple-m-series { threads 128 }
+schedule hc_ret4_b for nvidia-ada     { threads 128 }
+schedule hc_ret4_b for amd-cdna3      { threads 128 }

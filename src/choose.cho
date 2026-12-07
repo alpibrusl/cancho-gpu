@@ -133,3 +133,56 @@ pub fn index[&x](fm: &!x [float], scratch: int, sc: int, out: int, n: int, j: in
     }
     return 0;
 }
+
+// `choose ... index group G` (docs/qwen4.md section 18.2): the scores are of `ng` groups of `g` entries, and the list of repetition `j` is the entries of the groups chosen among the
+// complete ones, (j + 1) / g of them, as `mask` chooses entries (`top`, `first`, `last` counted in groups), each group's `g` entries rising; then the tail, the entries
+// g * ((j + 1) / g) .. j of the group not yet complete; then -1 in what is left of `room`. fm[scratch ..] is 2 * `ng` numbers of room. -1 when the entries are more than `room`.
+pub fn index_groups[&x](fm: &!x [float], scratch: int, sc: int, out: int, ng: int, j: int, top: int, first: int, last: int, room: int, g: int) -> [] int {
+    let cg = (j + 1) / g;
+    if cg > 0 {
+        let done = mask(fm, scratch, sc, scratch + ng, ng, cg - 1, top, first, last);
+    }
+    var w = 0;
+    var c = 0;
+    while c < cg {
+        if fm[scratch + ng + c] == 0.0 {
+            if w + g > room {
+                return 0 - 1;
+            }
+            var e = 0;
+            while e < g {
+                fm[out + w] = float_of(g * c + e);
+                w = w + 1;
+                e = e + 1;
+            }
+        }
+        c = c + 1;
+    }
+    var p = g * cg;
+    while p <= j {
+        if w >= room {
+            return 0 - 1;
+        }
+        fm[out + w] = float_of(p);
+        w = w + 1;
+        p = p + 1;
+    }
+    while w < room {
+        fm[out + w] = 0.0 - 1.0;
+        w = w + 1;
+    }
+    return 0;
+}
+
+// The entries a choice's scores stand for, each: `g` for a choice of groups (`way` is then `g`), else 1.
+pub fn per(way: int) -> [] int {
+    if way > 1 {
+        return way;
+    }
+    return 1;
+}
+
+// Whether repetition `j` of a choice of groups of `g` depends on the scores: as `reads`, over the complete groups.
+pub fn reads_groups(j: int, top: int, first: int, last: int, g: int) -> [] bool {
+    return (j + 1) / g > top + first + last;
+}

@@ -1,0 +1,22 @@
+// y = x w^T for one row with weights that are OCP MXFP8 (docs/qwen4.md section 16, P2): matvec_i8_rows.chx with dequant_mx8. wq is an E4M3 byte a weight as the store holds
+// it, ws the f32 power of two its block's E8M0 scale is, one for each 32 weights of a row, and wg an f32 for each row (1 for Qwen4's matrices, which have no row scale).
+algo matvec_mx8_rows(n, k)
+  in  x:  f32[1, k]
+  in  wq: i8[n, k]
+  in  ws: f32[n, k / 32]
+  in  wg: f32[n]
+  out y:  f32[1, n]
+  tile bn
+{
+  grid i over n / bn
+  let xt = load x
+  let q  = load wq[i * bn, 0 ; bn, k]
+  let s  = load ws[i * bn, 0 ; bn, k / 32]
+  let g  = load wg[i * bn ; bn]
+  let w  = dequant_mx8 q s g 32
+  store matmul_nt xt w -> y[0, i * bn]
+}
+
+schedule matvec_mx8_rows for apple-m-series { threads 256 bn 8 }
+schedule matvec_mx8_rows for nvidia-ada     { threads 256 bn 8 }
+schedule matvec_mx8_rows for amd-cdna3      { threads 256 bn 8 }

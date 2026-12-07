@@ -1,0 +1,15 @@
+// matvec_few_f16.chx for r tokens at once (docs/qwen4.md section 17, P4): y = x w^T for r rows of x and a few output rows, f16 weights read once for the r rows, on one
+// threadgroup. A pass's hyper-connection return logits (n = 4) and its shared experts' gate logits (n = 1).
+algo matvec_few_f16_b(r, n, k)
+  in  x: f32[r, k]
+  in  w: f16[n, k]
+  out y: f32[r, n]
+{
+  let xt = load x
+  let wt = load w
+  store matmul_nt xt wt -> y
+}
+
+schedule matvec_few_f16_b for apple-m-series { threads 256 }
+schedule matvec_few_f16_b for nvidia-ada     { threads 256 }
+schedule matvec_few_f16_b for amd-cdna3      { threads 256 }

@@ -11,6 +11,7 @@ import mem;
 import text;
 import err;
 import runcmd;
+import ir;
 
 fn bad[&m, &t](m: &!m [int], t: &!t [byte], line: int, msg: int) -> [] int {
     return err.fail(m, t, "session", text.f2(m, t, "line $: $", text.num(m, t, line), msg));
@@ -105,4 +106,122 @@ pub fn named[&m, &t](m: &!m [int], t: &!t [byte], phases: int, word: int) -> [] 
         k = k + 1;
     }
     return 0;
+}
+
+// share records (program, param, sharing program, sharing param): the sharing parameter is the buffer of the first, a resident parameter of a program of another phase
+// (docs/resident.md section 35.1). Word 13 of the session's record.
+pub fn s_shares() -> [] int {
+    return 13;
+}
+
+// `PROGRAM.PARAM` as (program, param), or (-1, -1).
+fn dotted[&m, &t](m: &!m [int], t: &!t [byte], word: int) -> [] (int, int) {
+    let dot = text.index_of(t, word, '.', 0);
+    if dot <= 0 || dot + 1 >= text.size(word) || text.index_of(t, word, '.', dot + 1) >= 0 {
+        return (0 - 1, 0 - 1);
+    }
+    return (text.sub(word, 0, dot), text.sub(word, dot + 1, text.size(word)));
+}
+
+// The line `share P.PARAM Q.PARAM`, its words in `words`: a raw record (P, PARAM, Q, PARAM, line) is added to `raw`. 0, or -1 with a refusal.
+pub fn share_line[&m, &t](m: &!m [int], t: &!t [byte], words: int, raw: int, lineno: int) -> [] int {
+    if mem.size(m, words) != 3 {
+        return bad(m, t, lineno, text.lit(m, t, "share PROGRAM.PARAM PROGRAM.PARAM"));
+    }
+    let (sp, sa) = dotted(m, t, mem.get(m, words, 1));
+    let (dp, da) = dotted(m, t, mem.get(m, words, 2));
+    if sp < 0 || dp < 0 {
+        return bad(m, t, lineno, text.lit(m, t, "share takes PROGRAM.PARAM on both sides"));
+    }
+    mem.push(m, raw, mem.rec5(m, sp, sa, dp, da, lineno));
+    return 0;
+}
+
+// The program `pname`'s parameter `aname`: (program index, parameter index, the parameter), or (-1, -1, -1) with a refusal.
+fn find[&m, &t](m: &!m [int], t: &!t [byte], progs: int, pname: int, aname: int, line: int) -> [] (int, int, int) {
+    var pi = 0;
+    while pi < mem.size(m, progs) && !text.eq(t, m[mem.get(m, progs, pi)], pname) {
+        pi = pi + 1;
+    }
+    if pi == mem.size(m, progs) {
+        let r = bad(m, t, line, text.f1(m, t, "`$` is not a program of the session", pname));
+        return (0 - 1, 0 - 1, 0 - 1);
+    }
+    let prog = m[mem.get(m, progs, pi) + 1];
+    let ai = runcmd.find(m, t, prog, aname);
+    if ai < 0 {
+        let r = bad(m, t, line, text.f2(m, t, "`$` has no parameter `$`", pname, aname));
+        return (0 - 1, 0 - 1, 0 - 1);
+    }
+    return (pi, ai, mem.get(m, ir.p_params(m, prog), ai));
+}
+
+// The shares of the session file (docs/resident.md section 35.1), from the raw records of their lines, after the residents, links and tables: the sharing parameter is marked
+// resident in `supplied` (so a carry may go to it and nothing else may supply it), and on the CPU session it is the same stretch of the interpreter's memory as the first. The
+// list of share records, or -1 with a refusal.
+pub fn shares[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], progs: int, supplied: int, raw: int) -> [] int {
+    let out = mem.list(m);
+    var i = 0;
+    while i < mem.size(m, raw) {
+        let r = mem.get(m, raw, i);
+        let line = m[r + 4];
+        let (sp, sa, sprm) = find(m, t, progs, m[r], m[r + 1], line);
+        if sp < 0 {
+            return 0 - 1;
+        }
+        let (dp, da, dprm) = find(m, t, progs, m[r + 2], m[r + 3], line);
+        if dp < 0 {
+            return 0 - 1;
+        }
+        if m[mem.get(m, progs, sp) + 4] == m[mem.get(m, progs, dp) + 4] {
+            return bad(m, t, line, text.f2(m, t, "`$` and `$` are of one phase: a link or a carry joins those, a share joins two phases", m[r], m[r + 2]));
+        }
+        if sp >= dp {
+            return bad(m, t, line, text.lit(m, t, "a share goes from a program to one listed after it"));
+        }
+        if ir.param_writable(m, sprm) || ir.param_writable(m, dprm) {
+            return bad(m, t, line, text.lit(m, t, "a share is between two parameters the kernels read, not outputs"));
+        }
+        if m[mem.get(m, supplied, sp) + sa] != 1 {
+            return bad(m, t, line, text.f2(m, t, "`$.$` is shared, so it must be resident (its first value)", m[r], m[r + 1]));
+        }
+        var k = 0;
+        while k < mem.size(m, out) {
+            let o = mem.get(m, out, k);
+            if m[o + 2] == sp && m[o + 3] == sa {
+                return bad(m, t, line, text.f2(m, t, "`$.$` is itself the buffer of another share: share the first", m[r], m[r + 1]));
+            }
+            k = k + 1;
+        }
+        let cell = mem.get(m, supplied, dp) + da;
+        if m[cell] != 0 {
+            return bad(m, t, line, text.f2(m, t, "`$.$` is supplied twice", m[r + 2], m[r + 3]));
+        }
+        m[cell] = 1;
+        let gs = mem.get(m, m[mem.get(m, progs, sp) + 2], sa);
+        let gd = mem.get(m, m[mem.get(m, progs, dp) + 2], da);
+        if m[gs] != m[gd] || m[gs + 3] != m[gd + 3] {
+            return bad(m, t, line, text.f2(m, t, "the first holds $ numbers and the second $, or their types differ", text.num(m, t, m[gs + 3]), text.num(m, t, m[gd + 3])));
+        }
+        // the CPU session's buffer is the first's (a device session's resident file went to the device, and its buffers are shared by msession.cho)
+        if m[gs + 2] >= 0 {
+            m[gd + 2] = m[gs + 2];
+        }
+        mem.push(m, out, mem.rec4(m, sp, sa, dp, da));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The share whose sharing parameter is (program q, param i): its record, or -1.
+pub fn shared_from[&m](m: &!m [int], shares: int, q: int, i: int) -> [] int {
+    var k = 0;
+    while k < mem.size(m, shares) {
+        let s = mem.get(m, shares, k);
+        if m[s + 2] == q && m[s + 3] == i {
+            return s;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
 }
