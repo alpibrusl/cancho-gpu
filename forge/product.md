@@ -8,13 +8,13 @@ confirmed by the board, and Forge acts on no product whose status is draft.
 - Runs language models on the Apple Silicon Metal GPU from kernels written in the `.chx` language, with the sampler and tokenizer in the same program (from #287, #333, `README.md`)
 - Serves local models on an OpenAI-compatible chat endpoint and on Ollama's `/api/generate`, so agent tools can use them in place of a hosted model (from #300, #313)
 - Compiles typed tile kernels to CUDA and Metal and reports, in a checked authority file, what the compiler may do (from `authority`, `README.md`)
-- Trains and fine-tunes small models on the same Metal sessions, held to torch [README only, for the board] (from `README.md`) — README only; the README is 28 code commits behind
+- Trains and fine-tunes small models on the same Metal sessions, held to torch (from `README.md`) — README only; the README is 28 code commits behind
 
 ## Whom it serves first
 
 - Agents, through cancho-code's agent loop, which reaches Kolibri's server and reads tool calls out of its answers (from #300, #305)
 - People on a Mac who want several local models behind one endpoint, through cancho-gpu-front with one runner per model (from #314, #333)
-- cancho-rl, which samples with the on-device batched decode [README only, for the board] (from `README.md`) — README only; the README is 28 code commits behind
+- cancho-rl, which samples with the on-device batched decode (from `README.md`) — README only; the README is 28 code commits behind
 
 ## What it will not do
 
@@ -25,11 +25,10 @@ confirmed by the board, and Forge acts on no product whose status is draft.
 
 ## Intents, in order (draft)
 
-1. Serve Qwen4-35B-A3B from the server with the 32,768-position context its Metal steps reached (from #334, #335, #326)
-2. Match Ollama on the 27B with a batched forward and MTP speculative decoding, the benchmark gap that remains (from #26, #301)
-3. Let the server take concurrent requests and batch them, since it still serves one request at a time (from #7, #313)
-4. Cut the small launches in the Metal NVFP4 matvec, which the Qwen4 barrier work only partly reduced (from #24, #331)
-5. Add text-to-image from a free prompt to the media CLI, the one generation path still open (from #169)
+1. Match Ollama on the 27B with a batched forward and MTP speculative decoding, the benchmark gap that remains (from #26, #301)
+2. Let the server take concurrent requests and batch them, since it still serves one request at a time (from #7, #313)
+3. Cut the small launches in the Metal NVFP4 matvec, which the Qwen4 barrier work only partly reduced (from #24, #331)
+4. Add text-to-image from a free prompt to the media CLI, the one generation path still open (from #169)
 
 ## Facts
 
