@@ -544,7 +544,7 @@ So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positio
 
 **Speed [measured]:** a prompt of 24,172 tokens, read from nothing, took 513, 573 and 718 s: 34 to 47 tokens a second, against 138 at 391 tokens (section 17) and Ollama's 24,242 in 17.8 s. 18.3 says where to look first: the choice on the host, 160 times a pass.
 
-**The eval [measured, 2026-12-07]:** the cancho repository's harness, unchanged, its nine tasks, up to three tries with the checker's refusal sent back, greedy, seed 1, through `/api/chat` on this server at 32,768 positions:
+**The eval [measured, 2026-12-07]:** the cancho repository's harness, unchanged, its nine tasks, up to three tries with the checker's refusal sent back, at temperature 0.2 with no seed sent (the harness's `ollama_chat`; written first as "greedy, seed 1", which it is not), through `/api/chat` on this server at 32,768 positions:
 
 | | condition A (the guide) | condition B (the guide and five programs, about 24,000 tokens) |
 |---|---|---|
@@ -552,3 +552,16 @@ So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positio
 | **Ours** | 0 of 9 | **2 of 9**: base64 on the first try, crc32 on the third |
 
 Condition B is where the two differ, and it is the long one: what the needle shows, the eval shows too. A task took 13 to 60 minutes here; the system prompt is kept between requests (a later request read 12,250 of its 12,404 tokens from the cache), so most of the time is the generation: 1 to 2.4 new tokens a second over a whole task (word_freq under A, 5,611 tokens in 2,378 s; crc32 under B, 1,188 in 1,246 s).
+
+### 18.8 Only the library each task needs **[measured, 2026-12-08, M4 Max, Metal, `step2` weights]**
+
+The question: does Qwen4 fail because it does not know the library? Each task got a guide of its own: the guide's language (sections 0 to 6, 7.1, 7.2, 8 and 9 of `cancho agent-guidelines`), without section 7's tour of `std.json` and `std.http`, and in its place the `pub` signatures, with the comments above them, of the modules the task needs, read from the cancho repository's `std/`: `io`, `buffer` and `bytes` for every task, and `crc` (crc32) for crc32, `crypto` (sha256) for sha256, `hmac` and `crypto` for hmac_sha256, `vec` for sort_numbers, `map` and `vec` for word_freq. The modules were chosen knowing the task, so this is the most a library lookup could give, not one the model does. 12,000 to 14,000 tokens a task. The harness as in 18.7, unchanged (the guide given as `agent-guidelines`' output); with the five programs (condition B) a task's prompt was 26,500 to 28,700 tokens, and the server ran at 49,152 positions so that the third try fits.
+
+| | the whole guide | each task's library |
+|---|---|---|
+| without the five programs | 0 of 9 (18.7) | **0 of 9** |
+| with them | 2 of 9 (18.7) | **2 of 9**: crc32 on the third try, base64 on the second |
+
+So the library is not what stops it: the programs it gets right are the same two, and without them none. **Why [measured, one answer]:** an answer to sha256 with the library and the programs, drawn again outside the harness (the same prompt, the server's own temperature of 1, seed 1, so not one of the run's answers), calls `crypto.sha256(buffer.bytes(t), digest)` as the signature says, reads the input and writes the digest, and is refused for two things of the language, not the library: a `match` on integer literals (`0 => ...`; `expected an identifier, found an integer literal`), and `io.write_all(io, ...)` with the `Io` itself where a borrow of it is wanted (`expected &!r Io, found Io`). With those two changed by hand (the digit read from `"0123456789abcdef"`, a `borrow mut io as &!o` around the writes) it builds and prints `abc`'s SHA-256. The checker's refusal, sent back twice, did not move it: several tasks' second and third answers are as long as their first, to the token (sort_numbers 1,109 and 1,109; csv_sum 1,455 and 1,455).
+
+Every request read its prompt from nothing in 15 to 25 minutes (a task's guide is its own, so nothing is kept from the task before), and a task took 19 to 44 minutes; the machine was loaded by other work (load average 30 to 120).
