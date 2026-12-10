@@ -542,7 +542,7 @@ A line, "Release note: this guide's release name is KESTREL-40NN.", was put at t
 
 So the indexer reads what is two thirds back in a 24k prompt. Past 2,051 positions Ollama is not a reference: it misses what ours finds. **[not done]** The check under 2,051 positions against the tokens from before the change; the short needle is the only check at that size.
 
-**Speed [measured]:** a prompt of 24,172 tokens, read from nothing, took 513, 573 and 718 s: 34 to 47 tokens a second, against 138 at 391 tokens (section 17) and Ollama's 24,242 in 17.8 s. 18.3 says where to look first: the choice on the host, 160 times a pass.
+**Speed [measured]:** a prompt of 24,172 tokens, read from nothing, took 513, 573 and 718 s: 34 to 47 tokens a second, against 138 at 391 tokens (section 17) and Ollama's 24,242 in 17.8 s. 18.3 says where to look first: the choice on the host, 160 times a pass. **[Corrected, 2026-12-10, section 20: on an idle machine (load average 1.4) a prompt of 24,486 tokens is read in 250 s, 98 tokens a second, with the same server and passes of 16. The load of these three runs was not written down; the spread of 513 to 718 s says it was not constant. The 34 to 47 is the loaded machine's, not the program's.]**
 
 **The eval [measured, 2026-12-07]:** the cancho repository's harness, unchanged, its nine tasks, up to three tries with the checker's refusal sent back, at temperature 0.2 with no seed sent (the harness's `ollama_chat`; written first as "greedy, seed 1", which it is not), through `/api/chat` on this server at 32,768 positions:
 
@@ -569,6 +569,8 @@ Every request read its prompt from nothing in 15 to 25 minutes (a task's guide i
 ## 19. P6: the indexer's choice on the device (design, 2026-12-10, written before the code)
 
 What it is for: a prompt of 24,172 tokens is read at 34 to 47 tokens a second against 138 at 391 (18.7), and 18.3 named the choice on the host as the likely cost without measuring it. 18.6 left "a top-k on the device" to a design of its own if the measure asked for it. This is that design, and its first slice is the measure. (The prompted-by: a reading of `alesha-pro/llm.asm`, whose Qwen3.5 engine keeps its MoE router's top-8 of 256 on the GPU and runs a token as one submission with no host wait **[read: its `qwen35-moe/REPORT.md` and `host_graph.asm`]**. Its "Qwen4" has no indexer, so nothing of it carries over but the pattern.)
+
+**[Corrected, 2026-12-10, section 20.]** The 34 to 47 was measured on a loaded machine: idle, the same prompt length is read at 98 tokens a second, so the "done when" of 19.4 already holds without this section. A sample of the server's stacks while it read a 24k prompt (20.3) puts the host's own work other than the n-gram table's reads, the choice included, at about 14 % of the main thread, under the 30 % that 19.2 asks for before P6b. That is not P6a's table (the sample does not separate the choice from the rest), so P6a is still the measure; but what it is expected to show is that P6b does not follow, and the next stage is section 20's.
 
 ### 19.1 What the session does now **[read: `device/msession.cho`, `src/session.cho` `choose_mask`, `src/choose.cho`]**
 
@@ -610,7 +612,7 @@ Each row's position `j` comes from a new table of the run, `pos.f32` (`NS` rows 
 * **Mutants**, each to be killed: the tie taken from the latest; `>=` for `>` in `index_take`; the loop at 32 steps (the edge-0 case); the tail left out; the group the token completes left out.
 * **The toy and the step** (`tests/qwen4_toy.sh`, `tests/qwen4_step.sh`): the model file with the kernels in place of `choose` gives awk's tokens, as now.
 * **The model:** under 2,051 positions, the tokens of sections 8 and 13 as before; past them, the needle of 18.7 (3 of 3 at 24,172 tokens) and the 64 tokens of 18.4's long prompt equal to the session's choice on the host, token for token (the same model and weights on both sides, so here there is a single right answer).
-* **Done when** the above hold and the 24,172-token prompt is read faster than 47 tokens a second, measured three times.
+* **Done when** the above hold and the 24,172-token prompt is read faster than 47 tokens a second, measured three times. **[Corrected, section 20: an idle machine already reads it at 98; the bar, if P6b is built, is faster than that, on an idle machine, the load printed.]**
 
 ### 19.5 Slices
 
@@ -620,4 +622,51 @@ Each row's position `j` comes from a new table of the run, `pos.f32` (`NS` rows 
 
 ### 19.6 What it will not be
 
-Passes larger than 16 tokens (llm.asm's 512 a pass are the other lesson of that reading, and the larger change: a design of its own after this); the step as one submission (the step still syncs for its logits and the sampler's draw); a choice of `FIRST` or `LAST` other than 0 on the device (Kolibri keeps the session's).
+Passes larger than 16 tokens (llm.asm's 512 a pass are the other lesson of that reading, and the larger change: a design of its own after this; **section 20 measured 32 and 64: no faster**); the step as one submission (the step still syncs for its logits and the sampler's draw); a choice of `FIRST` or `LAST` other than 0 on the device (Kolibri keeps the session's).
+
+## 20. Passes of 32 and 64 tokens, measured: no faster; where a prompt's time goes (2026-12-10)
+
+What was asked: whether a prompt is read faster in larger passes, as llm.asm's 512 (19.6). Measured before any design, on the Metal server of section 18 at 32,768 positions, the `step2` weights, an M4 Max otherwise idle (load average 1.4). Nothing here is committed but this text: the 32- and 64-token forms were a scratch model file and scratch kernels.
+
+### 20.1 What a larger pass needed
+
+* **The three recurrences** (`conv_step_r`, `conv_step_d3_r`, `delta_step1_r`): `scripts/gen-qwen4-kernels.sh` with `R` = 32 and 64. Its 4 and 16 are byte for byte the files in `tests/chx`.
+* **`rows_cat${PB}` cannot go past 30 tokens on Metal.** It takes a buffer a token plus its output, and a Metal kernel binds 31. The scratch model built the 32 or 64 rows as `rows_cat16` a block of 16 and a new kernel that stacks the 2 or 4 blocks (3 or 5 buffers). The language has no link into a row of another program's output; `cgpu_arg_at` would do it, and only `table ... by` reaches it now.
+* **The server's line for a pass is at most 1 MiB** (`qwen4/qserve.cho` `line_cap`): 64 bytes plus 28 a number for the id and the 2,048 PLE values of each token, so at most 18 tokens. It refuses more with `qwen4-session`. The scratch build had 8 MiB.
+
+### 20.2 The times **[measured]**
+
+`/api/generate`, raw, temperature 0, one new token. The first `N` lines of `docs/kolibri.md` under a first line of its own, so that no request begins with what the session ran before (a prompt that does goes on from there: the first table of this run read 24,452 tokens in 132 s for that reason, and is not used). One warm-up request; one run each. Tokens a second is the prompt's tokens over the request's wall time.
+
+| tokens | 16 a pass | 32 a pass | 64 a pass |
+|---|---|---|---|
+| 683 | 131 | 122 | 125 |
+| 2,565 | 112 | 112 | 119 |
+| 11,906 | 98 | 103 | 107 |
+| 24,486 | 98 | 106 | 105 |
+
+**Within 10 % of each other at every length: a larger pass is not what limits a prompt.**
+
+`CANCHOGPU_PROFILE=1`, a prompt of 2,539 tokens and 64 new: **16 a pass, 27.5 s, of which the GPU worked 16.6 s; 64 a pass, 26.2 s, of which 15.6 s.** The passes' own GPU time is **6.0 ms a token at 16 and 5.4 at 64**: the products whose weights a pass shares are a small part of a token's GPU time (17.1's reckoning: the experts 3.1 ms a token, which a pass does not share, and the per-token kernels 2). The rest of the wall time, about **4 ms a token at either size**, is the GPU waiting for the host.
+
+### 20.3 What the host does in that time **[measured: `sample` of the server, 15 s, while it read the 24,486-token prompt at 64 a pass]**
+
+| the main thread | samples | share |
+|---|---|---|
+| waiting for the GPU (`cgpu_sync`) | 6,890 | 58.5 % |
+| `pread` | 2,956 | 25.1 % |
+| `fopen` | 250 | 2.1 % |
+| encoding the launches (`cgpu_launch_async`) | 21 | 0.2 % |
+| the rest of the program: the indexer's choice, the codec, the line written and read | 1,653 | 14.0 % |
+
+**The reads are the PLE's n-gram table** (section 4: it stays in the 11.5 GB file). A token's row is 16 rows of the table, each its 64 bytes of codes and 8 of scales: 32 reads at offsets that a hash spreads over the file, each through `fileio.read_at`, which opens the file again. At about 105 tokens a second, a quarter of the time is some **80 µs a read [reckoned]**, a read from the disk and not from memory. The machine's memory is full while the server runs (33.5 GB wired, 60 MB free), and the same prompt read twice took the same time (236.6 and 236.9 s), so the table's pages are not kept from one request to the next.
+
+**The step pays the same 32 reads a token** (`qserve.next`). **[reckoned, not measured]** At 80 µs that is about 2.5 ms of a step's 23.5 to 25.3 ms (section 16), beside the 4.0 ms of encoding that P3 measured.
+
+The greedy answers of 64 tokens after the 2,539-token prompt differ between 16, 32 and 64 a pass from the first token (`*` against `-`, both a bullet). A pass is held to the steps within 1e-4 (17, P4b) at 4 a pass on the toy only; whether 32 and 64 are right or a near tie fell the other way is **not known**. Nothing of them is kept.
+
+### 20.4 What follows
+
+* **The n-gram rows, before any larger pass.** They cost the prompt about a quarter of its time and the step perhaps a tenth, and the GPU waits through them. In a pass every id is known ahead, so a pass's rows can be read while the GPU runs the pass before: the host waits on the GPU more than half the time, which is longer than the reads take. A step's rows depend on the token just chosen, and cannot be read ahead. Other ways: the file opened once and not each read; the table on the device (11.5 GB more held, with the memory already full: Ollama does not either, section 2). Their measures come first, in a design of their own.
+* **The GPU's 5.4 to 6 ms a token in a pass** is mostly what a pass does not share: the experts, each token's own, and the per-token kernels. Ollama's 875 tokens a second is an expert read once for all the tokens that chose it, at hundreds of tokens a pass (17.5). That needs passes larger than 16, and so the two limits of 20.1 are lifted first.
+* **The indexer's choice (section 19)** is within the 14 % of 20.3; P6a still measures it, and P6b is expected not to follow.
