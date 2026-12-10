@@ -741,3 +741,32 @@ Built as 21.2 says: `qstore.ple_where` (and `ple_row` through it), `qserve.spans
 * whether the 32 advised reads take the probe's 0.4 ms.
 
 What follows, before P7b: the profile of 20.3 taken again on the step (`sample` while generating 256 tokens) to see whether `pread` is still in it. The same profile on a pass shows whether the opens (21.1) are now the larger part.
+
+### 21.7 The step, profiled after P7a **[measured, 2026-12-10, M4 Max, load average 1.1 to 1.2]**
+
+The method of 21.6 could not see the step. This one runs `main` from before P7a and from after it, twice each, one after the other. Each run is a prompt of 26 tokens answered with 1,200 sampled tokens (temperature 1; seeds differ between runs and builds, so no row is read twice), with `sample` of the server for 20 s in the middle of the answer. Nearly all the wall time is steps.
+
+| | ms a token, run 1 | run 2 |
+|---|---|---|
+| before P7a | 27.5 | 26.3 |
+| P7a | **24.6** | **24.2** |
+
+**A step is 2.5 ms faster (about 9 %), over 21.4's 2 ms: the step half of P7a's "done when" holds.** The section 16 figure of 23.5 to 25.3 ms was another prompt and another machine load, and is not compared.
+
+The main thread, in samples of the second run (about 1 ms each):
+
+| | before P7a | P7a |
+|---|---|---|
+| waiting for the GPU (`cgpu_sync`) | 11,859 (68.0 %) | 13,288 (77.8 %) |
+| `pread` | 1,998 (11.5 %) | **23 (0.1 %)** |
+| `open` (`fileio.read_at` reopening) | 219 (1.3 %) | 155 (0.9 %) |
+| the advice (`fcntl`) | — | 127 (0.7 %) |
+| encoding the launches (`cgpu_launch_async`) | 209 (1.2 %) | 195 (1.1 %) |
+| the rest | 3,148 (18.1 %) | 3,281 (19.2 %) |
+| all | 17,433 | 17,069 |
+
+* **The reads are gone from the step.** What was 11.5 % of it is 0.1 %, and the advice that replaced them costs 0.7 %.
+* **The opens are 0.9 % of a step, about 0.2 ms [reckoned].** P7b (21.5) is not worth a design for the step. Whether it is for a pass is not measured here; at 512 opens a pass, 21.1 reckons it larger.
+* **The host is now about a fifth of the step, outside the waits.** Most of that fifth is the program's own code. The binary has no symbols for cancho's functions (`lexs_N`), so it cannot be named from this sample.
+* **A small find: `getenv` in every launch.** `cgpu_launch_async` and `cgpu_sync` call `getenv` for `CANCHOGPU_SKIP`, `CANCHOGPU_NOOP` and `CANCHOGPU_PROFILE` each time. That is 251 samples at the top of the stack in `__findenv_locked` (1.5 %, about 0.36 ms a step **[reckoned]**). Reading them once, at `cgpu_open`, removes it.
+* **What is left is the GPU's time.** Nearly four fifths of the step is waiting on the GPU: per-token kernels, the experts, the head, and the syncs at the indexer's choices. Further gains on the step come from there (the indirect command buffer and the expert work of 20.4), not from the host.
