@@ -744,7 +744,7 @@ What follows, before P7b: the profile of 20.3 taken again on the step (`sample` 
 
 ### 21.7 The step, profiled after P7a **[measured, 2026-12-10, M4 Max, load average 1.1 to 1.2]**
 
-The method of 21.6 could not see the step. This one runs `main` from before P7a and from after it, twice each, one after the other. Each run is a prompt of 26 tokens answered with 1,200 sampled tokens (temperature 1; seeds differ between runs and builds, so no row is read twice), with `sample` of the server for 20 s in the middle of the answer. Nearly all the wall time is steps.
+The method of 21.6 could not see the step. This one runs `main` from before P7a and from after it, twice each, one after the other. Each run is a prompt of 44 tokens answered with 1,200 sampled tokens (temperature 1; seeds differ between runs and builds, so no row is read twice), with `sample` of the server for 20 s in the middle of the answer. Nearly all the wall time is steps.
 
 | | ms a token, run 1 | run 2 |
 |---|---|---|
