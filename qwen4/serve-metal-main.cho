@@ -59,6 +59,70 @@ fn ask[&m, &t, &x, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f 
     return msession.ask(m, t, fm, ffi, sess, funcs, bufs, ptabs, line);
 }
 
+// The n-gram table's ranges that the next line will read, told to the kernel a file at a time before it is made (docs/qwen4.md section 21), so that the disk reads them
+// together. The calls that answered -1: a hint, so a failure changes only the speed, and a refusal of `spans` is cleared, since the reads give it again.
+fn advise[&m, &t, &f, &g](m: &!m [int], t: &!t [byte], fs: &f Fs(""), ffi: &g Ffi("libmetalgpu"), cfg: int, j: int) -> [ffi("libmetalgpu")] int {
+    let sp = qserve.spans(m, t, cfg, j);
+    if sp < 0 {
+        err.clear(m);
+        return 1;
+    }
+    let n = mem.size(m, sp) / 3;
+    let done = mem.list(m);
+    var i = 0;
+    while i < n {
+        mem.push(m, done, 0);
+        i = i + 1;
+    }
+    let top = m[mem.text_slot()];
+    var failed = 0;
+    i = 0;
+    while i < n {
+        if mem.get(m, done, i) == 0 {
+            let blob = mem.get(m, sp, 3 * i);
+            let path = m[blob];
+            // a path the server may not read is not advised: its reads refuse as they do now
+            let ok = fileio.covers(fs, text.bytes(t, path));
+            var w = top;
+            var c = 0;
+            while ok && c < text.size(path) {
+                t[w] = t[text.start(path) + c];
+                w = w + 1;
+                c = c + 1;
+            }
+            t[w] = byte_of(0);
+            w = w + 1;
+            var l = i;
+            while l < n {
+                if mem.get(m, sp, 3 * l) == blob {
+                    mem.set(m, done, l, 1);
+                    if ok {
+                        w = put64(t, w, mem.get(m, sp, 3 * l + 1));
+                        w = put64(t, w, mem.get(m, sp, 3 * l + 2));
+                    }
+                }
+                l = l + 1;
+            }
+            if ok && metal.cgpu_advise(ffi, t[top..w]) < 0 {
+                failed = failed + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return failed;
+}
+
+fn put64[&t](t: &!t [byte], at: int, v: int) -> [] int {
+    var b = 0;
+    var x = v;
+    while b < 8 {
+        t[at + b] = byte_of(x & 255);
+        x = x >> 8;
+        b = b + 1;
+    }
+    return at + 8;
+}
+
 // One connection: its request read, answered at once or by the model, and a line said of it.
 fn handle[&m, &t, &x, &i, &k, &c, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, fs: &f Fs(""), clock: &k Clock, ch: &!c Conn, cfg: int, sess: int, ffi: &g Ffi("libmetalgpu"), funcs: int, bufs: int, ptabs: int) -> [err_write, clock, conn_read, conn_write, ffi("libmetalgpu"), fs_read(""), file_read] int {
     let t0 = clock_ms(clock);
@@ -81,6 +145,7 @@ fn handle[&m, &t, &x, &i, &k, &c, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [
     let mark = m[mem.top_slot()];
     let tmark = m[mem.text_slot()];
     var failed = false;
+    var unadvised = advise(m, t, fs, ffi, cfg, what);
     var line = qserve.next(m, t, fs, cfg, what);
     while line >= 0 && !failed {
         if m[cfg + qserve.c_trace()] == 1 {
@@ -94,8 +159,12 @@ fn handle[&m, &t, &x, &i, &k, &c, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [
         } else {
             mem.release_to(m, mark);
             m[mem.text_slot()] = tmark;
+            unadvised = unadvised + advise(m, t, fs, ffi, cfg, what);
             line = qserve.next(m, t, fs, cfg, what);
         }
+    }
+    if unadvised > 0 && m[cfg + qserve.c_trace()] == 1 {
+        io.error_all(io, text.bytes(t, text.n1(m, t, "advice: $ calls of cgpu_advise answered -1 in this request (docs/qwen4.md section 21)\n", unadvised)));
     }
     if failed || line < 0 - 1 {
         // the session refused, answered what it cannot have, or the store could not be read: said in the body, since the head is gone, and the server stops, since the

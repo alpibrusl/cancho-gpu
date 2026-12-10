@@ -6,7 +6,10 @@
  */
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -535,6 +538,71 @@ int64_t cgpu_error(char *out, int64_t n) {
     }
     memcpy(out, g.error, (size_t)len);
     return len;
+}
+
+/* `cgpu_advise` (docs/qwen4.md section 21): tell the kernel the ranges of a file that are about to be read, so that it reads them all at once and not one at a time
+ * as the reads come. The buffer is the file's path, a zero byte, then (offset, length) pairs of 64-bit little-endian integers. It reads nothing for its caller and
+ * gives no bytes back: the reads stay the program's own. A file is opened at its first advice and kept open for the life of the process (the n-gram table is 128). The
+ * ranges advised, or -1: no zero byte, pairs that are not whole, a path that does not open, a range out of the file, or more files than it keeps. */
+#define MAX_ADVISED 1024
+static struct {
+    char *path[MAX_ADVISED];
+    int fd[MAX_ADVISED];
+    int64_t size[MAX_ADVISED];
+    int n;
+} adv;
+
+static int64_t get64(const char *p) {
+    uint64_t v = 0;
+    for (int b = 7; b >= 0; b--) {
+        v = v << 8 | (uint8_t)p[b];
+    }
+    return (int64_t)v;
+}
+
+int64_t cgpu_advise(const char *p, int64_t n) {
+    const char *z = n > 0 ? (const char *)memchr(p, 0, (size_t)n) : NULL;
+    if (!z || z == p) {
+        return fail("cgpu_advise", "the buffer has no path ended by a zero byte");
+    }
+    int64_t rest = n - (z + 1 - p);
+    if (rest % 16 != 0) {
+        return fail("cgpu_advise", "the ranges are not whole pairs of 64-bit numbers");
+    }
+    int k = 0;
+    while (k < adv.n && strcmp(adv.path[k], p) != 0) {
+        k++;
+    }
+    if (k == adv.n) {
+        if (adv.n == MAX_ADVISED) {
+            return fail("cgpu_advise", "more files than it keeps open");
+        }
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) {
+            return fail("cgpu_advise", "the file does not open");
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            return fail("cgpu_advise", "the file's size is not known");
+        }
+        adv.path[k] = strdup(p);
+        adv.fd[k] = fd;
+        adv.size[k] = (int64_t)st.st_size;
+        adv.n++;
+    }
+    int64_t count = 0;
+    for (const char *r = z + 1; r < p + n; r += 16) {
+        int64_t off = get64(r), len = get64(r + 8);
+        if (off < 0 || len < 1 || len > 2147483647 || off > adv.size[k] - len) {
+            return fail("cgpu_advise", "a range is not within the file");
+        }
+        struct radvisory ra = {(off_t)off, (int)len};
+        if (fcntl(adv.fd[k], F_RDADVISE, &ra) == 0) {
+            count++;
+        }
+    }
+    return count;
 }
 
 int64_t cgpu_close(void) {

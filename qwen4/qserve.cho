@@ -797,6 +797,83 @@ fn row_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, id
     return w;
 }
 
+// The n-gram table's ranges that the line `next` is about to make will read, in the order of its reads (docs/qwen4.md section 21): a list of `(blob, offset in its file,
+// length)` three words each, empty for a line of no rows; or -1 with a refusal, the one the reads would give. The tokens and their ids are `next`'s own.
+pub fn spans[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
+    let out = mem.list(m);
+    if m[j + 8] != 0 || m[j + 9] == 1 {
+        return out;
+    }
+    let k = m[j + 3];
+    let ids = m[j + 1];
+    let np = mem.size(m, ids);
+    let pb = m[cfg + c_pass()];
+    let eos = m[cfg + 17];
+    let first = k;
+    var count = 1;
+    var in_pass = false;
+    if pb > 0 && k + pb <= np - 1 {
+        count = pb;
+        in_pass = true;
+    }
+    var b = 0;
+    while b < count {
+        let p = first + b;
+        var id = 0;
+        var id1 = eos;
+        var id2 = eos;
+        if in_pass {
+            id = mem.get(m, ids, p);
+            if p >= 1 {
+                id1 = mem.get(m, ids, p - 1);
+            }
+            if p >= 2 && id1 != eos {
+                id2 = mem.get(m, ids, p - 2);
+            }
+        } else {
+            if p < np {
+                id = mem.get(m, ids, p);
+            } else {
+                id = m[m[j + 5] + p - np];
+            }
+            let have = m[cfg + 13];
+            if p >= 1 {
+                id1 = m[have + p - 1];
+            }
+            if p >= 2 && id1 != eos {
+                id2 = m[have + p - 2];
+            }
+        }
+        if push_spans(m, t, cfg, out, id, id1, id2) < 0 {
+            return 0 - 1;
+        }
+        b = b + 1;
+    }
+    return out;
+}
+
+// A token's ranges, pushed on `out` as `spans` gives them: each head's codes, then its scales. 0, or -1 with a refusal.
+fn push_spans[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, out: int, id0: int, id1: int, id2: int) -> [] int {
+    let pr = m[cfg + 16];
+    let words_ = m[pr + 6];
+    let w4 = pr + 10;
+    var hd = 0;
+    while hd < 2 * m[pr + 4] {
+        if qstore.ple_where(m, t, pr, id0, id1, id2, hd, w4) < 0 {
+            return 0 - 1;
+        }
+        let blob = m[w4];
+        mem.push(m, out, blob);
+        mem.push(m, out, m[blob + 1] + m[w4 + 1]);
+        mem.push(m, out, 4 * words_);
+        mem.push(m, out, blob);
+        mem.push(m, out, m[blob + 1] + m[w4 + 2]);
+        mem.push(m, out, words_ / 2);
+        hd = hd + 1;
+    }
+    return 0;
+}
+
 // The next line for the session: -1 when the answer is whole, -2 with a refusal when the store could not be read. The line `restart` is the engine's own (the carried
 // states as their files have them, then `seek 0`), answered 0.
 pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j: int) -> [fs_read(""), file_read] int {

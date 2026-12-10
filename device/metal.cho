@@ -47,5 +47,9 @@ extern fn cgpu_flush[&f](ffi: &f Ffi("libmetalgpu")) -> [ffi("libmetalgpu")] int
 // Fill buffer `buf` with zeros.
 extern fn cgpu_zero[&f](ffi: &f Ffi("libmetalgpu"), buf: int) -> [ffi("libmetalgpu")] int;
 
+// Tell the kernel that ranges of a file are about to be read (docs/qwen4.md section 21): `data` is the path, a zero byte, then (offset, length) pairs of 64-bit
+// little-endian integers. Nothing is read for the caller. The ranges advised, or -1.
+extern fn cgpu_advise[&f, &s](ffi: &f Ffi("libmetalgpu"), data: &s [byte]) -> [ffi("libmetalgpu")] int;
+
 // Bind buffer `buf` from byte `offset` as the next argument.
 extern fn cgpu_arg_at[&f](ffi: &f Ffi("libmetalgpu"), buf: int, offset: int) -> [ffi("libmetalgpu")] int;

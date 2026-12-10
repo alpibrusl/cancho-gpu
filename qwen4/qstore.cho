@@ -501,7 +501,7 @@ pub fn ints[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, 
 }
 
 // The n-gram table of the store's PLE, for `ple_row`: `[the names' start, the multipliers, the heads' sizes, their places, the heads an n-gram, the rows a shard, the words a
-// row, the first shard's name, the PLE's layer, the shards]`; -1 with a refusal, -2 where no layer has a PLE. The shards are five words each, found once: a shard's blob,
+// row, the first shard's name, the PLE's layer, the shards, four words of scratch]`; -1 with a refusal, -2 where no layer has a PLE. The shards are five words each, found once: a shard's blob,
 // where its codes begin in it, its rows, where its scales begin, and the bits of its one f32 scale.
 pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, nl: int, heads: int, pe: int) -> [fs_read(""), file_read] int {
     let p = ple_layer(m, t, store, nl);
@@ -562,7 +562,8 @@ pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: i
             s = s + 1;
         }
     }
-    let pr = mem.grab(m, 10);
+    // and four words for `ple_where`'s answer, which `ple_row` reads
+    let pr = mem.grab(m, 14);
     m[pr] = pre;
     m[pr + 1] = mult;
     m[pr + 2] = sizes;
@@ -576,6 +577,40 @@ pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: i
     return pr;
 }
 
+// Where head `hd` of the token `id0` reads (docs/qwen4.md section 21): `m[out]` its shard's blob, `m[out + 1]` the place of its 4 x words codes in the blob's data, `m[out + 2]` that
+// of its words / 2 scales, `m[out + 3]` the shard's f32 scale's bits. The first heads by the hash of the id and the one before (`id1`), the others by that of the last three.
+// 0, or -1 with a refusal; nothing read and nothing allocated.
+pub fn ple_where[&m, &t](m: &!m [int], t: &!t [byte], pr: int, id0: int, id1: int, id2: int, hd: int, out: int) -> [] int {
+    let heads = m[pr + 4];
+    let per = m[pr + 5];
+    let words_ = m[pr + 6];
+    let shards = m[pr + 9];
+    var mixed = wrapping_mul(id0, m[m[pr + 1]]) ^ wrapping_mul(id1, m[m[pr + 1] + 1]);
+    if hd >= heads {
+        mixed = mixed ^ wrapping_mul(id2, m[m[pr + 1] + 2]);
+    }
+    let size = m[m[pr + 2] + hd];
+    let off = m[m[pr + 3] + hd];
+    if size < 1 || off < 0 || off > 1000000000000 || size > 1000000000000 {
+        return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "an n-gram head of `$` has not a size from 1 and a place from 0", m[pr + 7]));
+    }
+    var rem = mixed % size;
+    if rem < 0 {
+        rem = rem + size;
+    }
+    let row = rem + off;
+    let sh = row / per;
+    let at = row % per;
+    if 5 * sh >= mem.size(m, shards) || at >= mem.get(m, shards, 5 * sh + 2) {
+        return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "the n-gram table of `$` has no row $", m[pr + 7], text.num(m, t, row)));
+    }
+    m[out] = mem.get(m, shards, 5 * sh);
+    m[out + 1] = mem.get(m, shards, 5 * sh + 1) + at * 4 * words_;
+    m[out + 2] = mem.get(m, shards, 5 * sh + 3) + at * (words_ / 2);
+    m[out + 3] = mem.get(m, shards, 5 * sh + 4);
+    return 0;
+}
+
 // The n-gram rows of the token `id0`, decoded, as the PLE row's f32 at the third part of the store's scratch (docs/qwen4.md section 12): the first heads by the hash of the id
 // and the one before (`id1`), the others by that of the last three; the caller gives the end token for a place before the text's start. 0, or -1 with a refusal. Two reads a
 // row, and nothing allocated.
@@ -584,37 +619,17 @@ pub fn ple_row[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: in
     let scales = raw + in_cap();
     let out = raw + 2 * in_cap();
     let heads = m[pr + 4];
-    let per = m[pr + 5];
     let words_ = m[pr + 6];
-    let shards = m[pr + 9];
-    let two = wrapping_mul(id0, m[m[pr + 1]]) ^ wrapping_mul(id1, m[m[pr + 1] + 1]);
-    let three = two ^ wrapping_mul(id2, m[m[pr + 1] + 2]);
+    let w4 = pr + 10;
     var hd = 0;
     while hd < 2 * heads {
-        var mixed = two;
-        if hd >= heads {
-            mixed = three;
-        }
-        let size = m[m[pr + 2] + hd];
-        let off = m[m[pr + 3] + hd];
-        if size < 1 || off < 0 || off > 1000000000000 || size > 1000000000000 {
-            return err.fail(m, t, "qwen4-tensor", text.f1(m, t, "an n-gram head of `$` has not a size from 1 and a place from 0", m[pr + 7]));
-        }
-        var rem = mixed % size;
-        if rem < 0 {
-            rem = rem + size;
-        }
-        let row = rem + off;
-        let sh = row / per;
-        let at = row % per;
-        if 5 * sh >= mem.size(m, shards) || at >= mem.get(m, shards, 5 * sh + 2) {
-            return err.fail(m, t, "qwen4-tensor", text.f2(m, t, "the n-gram table of `$` has no row $", m[pr + 7], text.num(m, t, row)));
-        }
-        let blob = mem.get(m, shards, 5 * sh);
-        if fetch(m, t, fs, blob, mem.get(m, shards, 5 * sh + 1) + at * 4 * words_, raw, 4 * words_, m[pr + 7]) < 0 || fetch(m, t, fs, blob, mem.get(m, shards, 5 * sh + 3) + at * (words_ / 2), scales, words_ / 2, m[pr + 7]) < 0 {
+        if ple_where(m, t, pr, id0, id1, id2, hd, w4) < 0 {
             return 0 - 1;
         }
-        let gv = f32.from_bits32(mem.get(m, shards, 5 * sh + 4));
+        if fetch(m, t, fs, m[w4], m[w4 + 1], raw, 4 * words_, m[pr + 7]) < 0 || fetch(m, t, fs, m[w4], m[w4 + 2], scales, words_ / 2, m[pr + 7]) < 0 {
+            return 0 - 1;
+        }
+        let gv = f32.from_bits32(m[w4 + 3]);
         var b = 0;
         while b < 4 * words_ {
             let sc = int_of(t[scales + b / 8]);
