@@ -770,3 +770,108 @@ The main thread, in samples of the second run (about 1 ms each):
 * **The host is now about a fifth of the step, outside the waits.** Most of that fifth is the program's own code. The binary has no symbols for cancho's functions (`lexs_N`), so it cannot be named from this sample.
 * **A small find: `getenv` in every launch.** `cgpu_launch_async` and `cgpu_sync` call `getenv` for `CANCHOGPU_SKIP`, `CANCHOGPU_NOOP` and `CANCHOGPU_PROFILE` each time. That is 251 samples at the top of the stack in `__findenv_locked` (1.5 %, about 0.36 ms a step **[reckoned]**). Reading them once removes it. **[Built, 2026-12-10: the shim reads them at its first launch, wait or overlap (not at `cgpu_open`, which a session may not call first). `__findenv_locked` is gone from the sample (0 samples). Steps were 22.8 and 23.1 ms a token, against 23.6 and 22.9 for `main` in alternate runs (load average 5 to 7 at the start): a 0.3 ms gain, which matches the reckoning but is within the noise. With `CANCHOGPU_PROFILE=1` the server still writes its `sync:` lines, and the 683-token greedy answer is the same bytes.]**
 * **What is left is the GPU's time.** Nearly four fifths of the step is waiting on the GPU: per-token kernels, the experts, the head, and the syncs at the indexer's choices. Further gains on the step come from there (the indirect command buffer and the expert work of 20.4), not from the host.
+
+## 22. P8: a pass's tokens grouped by expert (design, 2026-12-10, written before the code)
+
+What it is for: a prompt is read at about 125 tokens a second (21.6) and Ollama reads 875 (section 16). Section 20 found a pass's GPU time at 5.4 to 6 ms a token, about half of it the experts, which a pass does not share: each token runs its own two expert launches (`expert8_gu_fp4_b`, `expert8_down_fp4_b`), 2 `PB` launches a layer. 17.5 proposed reading an expert once for all the tokens that chose it. This section measures what that would save before designing it, and finds the saving in the decoding, not the reading.
+
+### 22.1 What bounds the experts now **[measured, 2026-12-10, M4 Max, layer 0's real expert weights, `CANCHOGPU_PROFILE=2` (each launch alone, the command buffer's clock), the median of 15 to 35 requests; scratch session files, not committed]**
+
+**The reads are not the bound.** Sixteen launches of `expert8_gu_fp4` (a token's 8 experts' gate and up products, 2 x 512 x 2,048 NVFP4 each) took:
+* 1.05 ms with every pick expert 0, so the weights come from the cache;
+* 1.21 ms with 128 different experts, 141 MB, so they come from memory.
+
+That is **65 µs a launch hot and 76 µs cold**, about 124 GB/s cold, a quarter of the chip's 546. Reading an expert once instead of once a token would save at most the 13 % between the two.
+
+**Decoding each weight once for several rows is the saving.** `matvec_fp4_pass_h` (NVFP4, `bm` rows of x a threadgroup, the weight tile decoded once for them) over all 256 experts' gate and up rows of layer 0 as one matrix (262,144 x 2,048, 302 MB), with `bm` rows of x:
+
+| rows | the launch | an expert's product for one row |
+|---|---|---|
+| 1 | 1.76 ms | 6.9 µs |
+| 8 | 1.37 ms | **0.67 µs** |
+| 16 | 2.43 ms | 0.59 µs |
+| 32 | 5.13 ms | 0.63 µs |
+
+* Today a token's expert product costs about 8 µs (65 µs for 8). **Eight rows of the same expert cost 0.67 µs a row, 10 to 12 times less.** Beyond 8 rows there is little more to gain.
+* One expert alone (1,024 x 2,048) took 20 µs for 1 to 8 rows, 27 µs for 16 and 53 µs for 32. At `bm` 64 it took 2.4 ms: something in that form (the threadgroup's memory, perhaps) fails at 64 rows. It is not used.
+
+**How many rows an expert gets depends on the pass.** A token picks 8 of 256, so a pass of `PB` tokens makes `8 PB` choices. The experts chosen at least once are about `256 (1 - (31/32)^PB)` **[reckoned]**:
+
+| `PB` | choices | experts chosen | rows an expert, on average |
+|---|---|---|---|
+| 16 | 128 | 102 | 1.3 |
+| 64 | 512 | 222 | 2.3 |
+| 128 | 1,024 | 252 | 4.1 |
+| 256 | 2,048 | 256 | 8.0 |
+| 512 | 4,096 | 256 | 16 |
+
+So grouping pays at passes of about 256, and is worth little at 16 or 64. **The design is two things: passes of 256, and the experts grouped in them.**
+
+### 22.2 Passes of 256
+
+Section 20.1 found two limits past 16, and the design removes each:
+
+* **`rows_cat${PB}` takes a buffer a row**, and Metal binds 31. It serves two things in a pass:
+  * The expert outputs: grouping (22.3) replaces them.
+  * The embedding rows: each is a table bound `by Qcur.y $b`, one buffer a token. A new kernel, **`emb_pick_rows`**, reads the pass's ids and picks the rows itself, as P1 moved the experts' choice into the kernel: grid over the `PB` tokens and the row's tiles, `pick r under V from ids[b]`, and the row `r` of the resident `emb.f16`. One launch with three buffers, at any `PB`, and the per-token tables of the pass go.
+* **The server's line is at most 1 MiB**, about 18 tokens of PLE rows as text. `line_cap` becomes `64 + PB x 28 x 2,049` and a margin: 14.7 MB at 256 tokens, inside the 512 MiB byte pool. The text costs the host time; at 256 tokens it is reckoned in 22.5, and sending the rows another way is a design of its own if that measure asks for one.
+* **The kernels written for `PB`**: the three recurrences at `R` = 256 (`scripts/gen-qwen4-kernels.sh` makes them for any `R`; section 20 ran 32 and 64), and the full layers' attention and masks at 256 rows (Kolibri's `_pb` forms take the rows as a grid axis).
+* **Memory.** A pass's activations grow 16 times, and the memory is already full while the server runs (33.5 GB wired, 20.3). P8a measures the server's footprint at 16, 64, 128 and 256 before anything else is built on it.
+
+**And first, whether larger passes are right.** At 32 and 64 the greedy answers differed from 16's from the first token (20.3); it is not known whether that is a near tie or an error. P8a compares the logits of the first new token after a prompt read in passes of 16, 32, 64 and 256 with the logits after the same prompt read in steps. They must agree within the bound of 17.2 (the sums' order), and the top token must be the same where the top two are further apart than that.
+
+### 22.3 The experts grouped
+
+For each layer of a pass, after the router (`moe_soft_b`, which writes `idx` and `wt`: 8 experts and their weights a token), the choices are arranged by expert. Every expert's rows start at a multiple of `R` = 8, so that a threadgroup takes 8 rows of one expert. Everything is done by kernels: no wait, no host. The language has `pick` in loads and stores, `step` and products, and nothing else is needed:
+
+| kernel | what it writes | how |
+|---|---|---|
+| **`moe_group_rank`** | for each of the `8 PB` choices, how many choices before it picked the same expert | grid over the choices; `eq(a, b) = step(0.5 - (a - b)) step(0.5 + (a - b))`, summed over the choices before (a triangle of the host's numbers, as `index_take` of 19.3) |
+| **`moe_group_start`** | for each expert, its count `c`; its chunks `sum over j of step(c - 8 j)`, which is `ceil(c / 8)` without a division; its first chunk, the sum of the chunks of the experts before it | grid over the experts, a row of the counts each |
+| **`moe_group_rows`** | for each place `p` of the grouped rows (at most `8 PB + 7 x 256`): the expert, the sum of `step` over the experts' ends; and the token whose choice is that expert at that rank, a sum of the choices' tokens times `eq` of expert and of rank. Also, for each choice, its place: `8 x first chunk + rank` | grid over the places |
+| **`moe_gather_rows`** | the input rows in grouped order: row `p` is the token's row of `x` | grid over the places, `pick t under PB from tok[p]` |
+| **`expert_gu_grp`** | each chunk's gate and up and the activation for its 8 rows | grid over the chunks and the output's tiles; `pick e under NE from ex[8 g]`; the expert's tile decoded once, its product with the 8 rows (`matvec_fp4_pass_h`'s form) |
+| **`expert_down_grp`** | each chunk's down product | the same over the grouped hidden rows, which are already in order |
+| **`moe_ungroup`** | each token's output: its 8 choices' rows weighted by the router's `wt` and summed, as `expert8_down_fp4` sums them now | grid over the tokens and the output's tiles; 8 `pick`s of the choices' places |
+
+**A place past an expert's count** (the padding of its last chunk) gets token 0 from the sum and a row nobody reads: `moe_ungroup` reads only the places of real choices. Some chunks past the last expert's end are also run, because the grid is fixed at `PB` + 256 chunks. Their expert is held to 255 by `pick` and their rows are token 0; they cost arithmetic, and their weight tiles come from the cache. At `PB` 256 about 384 of the 512 chunks are real **[reckoned: an expert's count is about Poisson with mean 8]**, so about a quarter of the arithmetic is wasted, and the 22.4 reckoning counts it.
+
+**What it must equal.** The same products, summed in another order (a row's eight experts in `moe_ungroup`'s order; each product over `k` in the 8-row form's order). So it is held as a pass is: on the CPU session, to the steps within 1e-5 of the largest value; on the GPU, the logits of the first new token after the prompt as 22.2 says.
+
+### 22.4 What it should give **[reckoned from 22.1 and 20.2]**
+
+* **The experts of a layer at `PB` 256:** 512 chunks of 8 rows each for the gate and up, about 2.7 ms (22.1's 8-row rate, 1.37 ms for 256 chunks). The down product, half the weights, about 1.4 ms. The six grouping kernels are small: `moe_gather_rows` copies 3,840 rows of 8 KB, about 31 MB, and the others compare a few million numbers. **About 4.5 ms a layer, 180 ms a pass of 256, 0.7 ms a token, against about 3 ms a token now.**
+* **A pass's token on the GPU**: from 5.4 to 6 ms to about 3 ms. The other per-token kernels (about 2 ms) are not changed by this.
+* **With the host as it is** (after P7a about 2 ms a token outside the GPU's waits at 16 a pass, 21.6), a token at about 5 ms: **about 200 tokens a second, against 125**. This is the reckoning to be measured, not a claim. The host's share at 256 is measured in P8a (the text of the line, the indexer's choice on 256 rows), and P6 (section 19) or another design follows only if that measure asks.
+
+### 22.5 How it is held
+
+* **Each kernel against the interpreter and on both emulators**, with cases and goldens. The cases include:
+  * picks spread over all experts;
+  * every token choosing the same 8 experts (8 experts with `PB` rows each, the rest none);
+  * an expert with exactly 8, 9 and 16 rows (the chunk edge);
+  * a pass of one token's choices repeated.
+* **`moe_group_*` against a sort.** The places and tokens are checked against the interpreter's own sort of the choices (a test program in cancho, as `tests/index_choose.sh` was planned for 19.4). Mutants, each to be killed: the rank counted from the choices after; `step(c - 8 j)` with `>=` (a chunk too many at a multiple of 8); a place without the padding; `moe_ungroup` reading the place of the choice before.
+* **The toy model** (`tests/qwen4_step.sh`) with `PB` = 4 and `GROUP=1`: a pass grouped answers what the steps answer, as P4b's test, on the CPU session and by hand on the Metal session. The toy's 12 experts make chunks with 1 to 4 rows.
+* **The real model, by hand:** the logits of 22.2 at `PB` 256 with and without `GROUP=1`, and the needle of 18.7 at 24,172 tokens.
+* **Done when** the above hold and the 24,486-token prompt of 20.2 is read **faster than 175 tokens a second** on an idle machine, three runs, the load printed. If it is not, this section is corrected with the numbers and `CANCHOGPU_PROFILE` of a pass names what is left.
+
+### 22.6 Slices
+
+* **P8a. Passes of 256 without grouping**:
+  * `emb_pick_rows` and the pass's embedding through it;
+  * `line_cap` by `PB`;
+  * the recurrences and attention forms at 256;
+  * the footprint at 16 to 256;
+  * the logits against the steps at 16, 32, 64 and 256;
+  * the prompt's speed (expected about the same as now: the experts unshared).
+* **P8b. The seven kernels** (the grouping kernels and the grouped products), with cases, goldens, mutants and the emulators; each timed alone on layer 0's weights at `PB` 256 against the 2 `PB` per-token launches.
+* **P8c. The model file's grouped pass** (`GROUP=1`), the toy test, the real model's logits and the needle, and the speed.
+
+### 22.7 What it will not be
+
+* The step: a step is one token, and grouping needs many.
+* MTP drafts (P5).
+* The indexer's choice on the device (section 19), unless P8a's measure asks for it.
+* An expert's rows read from memory once a pass: 22.1 shows the reads are not the bound.
+* Passes of other sizes than 16 and 256 tuned. 128 is measured in P8a if 256 does not fit in memory.
