@@ -840,7 +840,7 @@ For each layer of a pass, after the router (`moe_soft_b`, which writes `idx` and
 
 ### 22.4 What it should give **[reckoned from 22.1 and 20.2]**
 
-* **The experts of a layer at `PB` 256:** 512 chunks of 8 rows each for the gate and up, about 2.7 ms (22.1's 8-row rate, 1.37 ms for 256 chunks). The down product, half the weights, about 1.4 ms. The six grouping kernels are small: `moe_gather_rows` copies 3,840 rows of 8 KB, about 31 MB, and the others compare a few million numbers. **About 4.5 ms a layer, 180 ms a pass of 256, 0.7 ms a token, against about 3 ms a token now.**
+* **The experts of a layer at `PB` 256:** 512 chunks of 8 rows each for the gate and up, about 2.7 ms (22.1's 8-row rate, 1.37 ms for 256 chunks). The down product, half the weights, about 1.4 ms. The five grouping kernels are small: `moe_gather_rows` copies 3,840 rows of 8 KB, about 31 MB, and the others compare a few million numbers. **About 4.5 ms a layer, 180 ms a pass of 256, 0.7 ms a token, against about 3 ms a token now.**
 * **A pass's token on the GPU**: from 5.4 to 6 ms to about 3 ms. The other per-token kernels (about 2 ms) are not changed by this.
 * **With the host as it is** (after P7a about 2 ms a token outside the GPU's waits at 16 a pass, 21.6), a token at about 5 ms: **about 200 tokens a second, against 125**. This is the reckoning to be measured, not a claim. The host's share at 256 is measured in P8a (the text of the line, the indexer's choice on 256 rows), and P6 (section 19) or another design follows only if that measure asks.
 
