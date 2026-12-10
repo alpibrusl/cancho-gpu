@@ -330,12 +330,35 @@ int64_t cgpu_arg_at(int64_t buf, int64_t offset) {
 /* Encode a dispatch into the pending command buffer, without waiting: a token's
  * hundreds of kernels then cost one commit instead of one each. Metal orders
  * dispatches that use the same buffers; `cgpu_sync` commits and waits. */
+/* The CANCHOGPU_* switches, read once (docs/qwen4.md section 21.7): `getenv` in every launch and wait was 1.5 % of a step. They are read at the first launch, wait or
+ * overlap, so a variable set after that is not seen; they are all set before the program starts. */
+static struct {
+    int ready;
+    int serial, no_overlap, profile, profile2;
+    const char *skip, *noop;
+} env;
+
+static void env_load(void) {
+    if (env.ready) {
+        return;
+    }
+    const char *p = getenv("CANCHOGPU_PROFILE");
+    env.serial = getenv("CANCHOGPU_SERIAL") != NULL;
+    env.no_overlap = getenv("CANCHOGPU_NO_OVERLAP") != NULL;
+    env.profile = p != NULL;
+    env.profile2 = p != NULL && p[0] == '2';
+    env.skip = getenv("CANCHOGPU_SKIP");
+    env.noop = getenv("CANCHOGPU_NOOP");
+    env.ready = 1;
+}
+
 static double prof_ns[4096];
 static int64_t prof_n[4096];
 int64_t cgpu_prof_dump(void);
 
 int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
     @autoreleasepool {
+        env_load();
         if (fn < 0 || fn >= g.n_functions) {
             g.n_args = 0;
             return fail("cgpu_launch_async", "no such function");
@@ -346,7 +369,7 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
                 g.n_args = 0;
                 return fail("cgpu_launch_async", "failed to create command buffer");
             }
-            g.enc = [g.cmd computeCommandEncoderWithDispatchType:(getenv("CANCHOGPU_SERIAL") ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent)];
+            g.enc = [g.cmd computeCommandEncoderWithDispatchType:(env.serial ?MTLDispatchTypeSerial : MTLDispatchTypeConcurrent)];
             g.fresh = 1;
             if (!g.enc) {
                 g.cmd = nil;
@@ -354,7 +377,7 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
                 return fail("cgpu_launch_async", "failed to create compute encoder");
             }
         }
-        if (getenv("CANCHOGPU_SKIP") && strstr(prof_name[fn], getenv("CANCHOGPU_SKIP"))) {
+        if (env.skip && strstr(prof_name[fn], env.skip)) {
             /* Ablation for timing only: leave this kernel out (the outputs are then wrong). */
             g.n_args = 0;
             return 0;
@@ -366,7 +389,7 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
         g.n_launch += 1;
         g.fresh = 0;
         g.overlap = 0;
-        if (getenv("CANCHOGPU_NOOP") && strstr(prof_name[fn], getenv("CANCHOGPU_NOOP"))) {
+        if (env.noop && strstr(prof_name[fn], env.noop)) {
             /* Ablation for timing only: launch this kernel's grid but do no work (outputs are wrong). Splits a
              * kernel's cost into its launch and dependency latency (what is left) and its work (what goes). */
             static id<MTLComputePipelineState> noop = nil;
@@ -391,7 +414,7 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
         [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, 1)
               threadsPerThreadgroup:MTLSizeMake((NSUInteger)threads, 1, 1)];
         g.n_args = 0;
-        if (getenv("CANCHOGPU_PROFILE") && getenv("CANCHOGPU_PROFILE")[0] == '2') {
+        if (env.profile2) {
             /* Per-kernel breakdown: run each launch in a buffer of its own and
              * add up its GPU time by function. Slower than the real schedule. */
             [g.enc endEncoding];
@@ -425,7 +448,8 @@ int64_t cgpu_prof_dump(void) {
  * since the last barrier): the GPU may run them together. */
 int64_t cgpu_overlap(void) {
     /* CANCHOGPU_NO_OVERLAP=1: a barrier before every launch, as before docs/qwen4.md section 16, P3 (a control) */
-    g.overlap = getenv("CANCHOGPU_NO_OVERLAP") ? 0 : 1;
+    env_load();
+    g.overlap = env.no_overlap ? 0 : 1;
     return 0;
 }
 
@@ -447,9 +471,10 @@ int64_t cgpu_flush(void) {
  * the last command buffer, in nanoseconds (0 if nothing was submitted). */
 int64_t cgpu_sync(void) {
     @autoreleasepool {
+        env_load();
         cgpu_flush();
         if (!g.last) {
-            if (getenv("CANCHOGPU_PROFILE") && getenv("CANCHOGPU_PROFILE")[0] == '2') {
+            if (env.profile2) {
                 cgpu_prof_dump();
             }
             return 0;
@@ -463,14 +488,14 @@ int64_t cgpu_sync(void) {
             return -1;
         }
         int64_t ns = (int64_t)(([g.last GPUEndTime] - [g.last GPUStartTime]) * 1e9);
-        if (getenv("CANCHOGPU_PROFILE")) {
+        if (env.profile) {
             double wall = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
             fprintf(stderr, "sync: waited %.3f ms, last buffer gpu %.3f ms, %ld launches, %ld barriers\n", wall, ns / 1e6, g.n_launch, g.n_barrier);
         }
         g.last = nil;
         g.n_launch = 0;
         g.n_barrier = 0;
-        if (getenv("CANCHOGPU_PROFILE") && getenv("CANCHOGPU_PROFILE")[0] == '2') {
+        if (env.profile2) {
             cgpu_prof_dump();
         }
         return ns;
