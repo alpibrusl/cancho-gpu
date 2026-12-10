@@ -227,7 +227,7 @@ swapped for `exp2f`; each is refused for its reason.
 * *NVRTC accepting the source.* The emulator accepts a superset (any arithmetic
   type converts to `__half`; `min`/`max` of any two types) and implements no
   more of `cuda_fp16.h` than the emitter uses. `scripts/cuda_check.sh` or a real
-  NVRTC is the only check.
+  NVRTC is the only check. `docs/cuda-audit.md` designs that check, with `ptxas`'s registers and spills, in the gate.
 * *Hardware numerics.* Tensor-core accumulation order and truncation (the emulator
   uses `fmaf` in k order), `expf`/`tanhf`/`rsqrtf` ulp (the CPU libm's, not CUDA's),
   FMA contraction choices (the C++ compiler's, not NVRTC's).
