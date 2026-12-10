@@ -1,0 +1,131 @@
+edition 9;
+
+// `advise_main <file>` -- the Metal shim's `cgpu_advise` (docs/qwen4.md section 21) on a file of the test's own, run by tests/advise.sh. A line a case: its name and what
+// `cgpu_advise` answered; then whether `fileio.read_at` gives the same bytes after the advice as before it.
+
+import std.io;
+import fileio;
+import metal;
+
+// The path then a zero byte at `t[0..]`: where the ranges begin.
+fn path_into[&t, &p](t: &!t [byte], path: &p [byte]) -> [] int {
+    var i = 0;
+    while i < len(path) {
+        t[i] = path[i];
+        i = i + 1;
+    }
+    t[i] = byte_of(0);
+    return i + 1;
+}
+
+fn put64[&t](t: &!t [byte], at: int, v: int) -> [] int {
+    var b = 0;
+    var x = v;
+    while b < 8 {
+        t[at + b] = byte_of(x & 255);
+        x = x >> 8;
+        b = b + 1;
+    }
+    return at + 8;
+}
+
+fn say[&i](io: &!i Io, name: &static [byte], v: int) -> [io_write] int {
+    io.write_all(io, name);
+    io.write_all(io, " ");
+    if v < 0 {
+        io.write_all(io, "-1\n");
+    } else {
+        digits(io, v);
+        io.write_all(io, "\n");
+    }
+    return 0;
+}
+
+fn digits[&i](io: &!i Io, v: int) -> [io_write] int {
+    if v >= 10 {
+        digits(io, v / 10);
+    }
+    io.write_all(io, "0123456789"[v % 10..v % 10 + 1]);
+    return 0;
+}
+
+fn run[&i, &f, &g, &t, &p](io: &!i Io, fs: &f Fs(""), ffi: &g Ffi("libmetalgpu"), t: &!t [byte], path: &p [byte]) -> [io_write, ffi("libmetalgpu"), fs_read(""), file_read] int {
+    // the bytes before any advice, at 8192 and 3
+    if fileio.read_at(t, fs, path, 8192, 60000, 64) != 64 || fileio.read_at(t, fs, path, 3, 60064, 8) != 8 {
+        io.write_all(io, "the file does not read\n");
+        return 1;
+    }
+    var w = path_into(t, path);
+    w = put64(t, w, 8192);
+    w = put64(t, w, 64);
+    w = put64(t, w, 3);
+    w = put64(t, w, 8);
+    say(io, "two-ranges", metal.cgpu_advise(ffi, t[0..w]));
+    say(io, "odd-bytes", metal.cgpu_advise(ffi, t[0..w - 1]));
+    say(io, "path-only", metal.cgpu_advise(ffi, t[0..path_into(t, path)]));
+    say(io, "no-zero", metal.cgpu_advise(ffi, t[0..len(path)]));
+    var e = path_into(t, path);
+    e = put64(t, e, 16384);
+    e = put64(t, e, 1);
+    say(io, "past-end", metal.cgpu_advise(ffi, t[0..e]));
+    e = path_into(t, path);
+    e = put64(t, e, 0);
+    e = put64(t, e, 0);
+    say(io, "empty-range", metal.cgpu_advise(ffi, t[0..e]));
+    e = path_into(t, "/nonexistent/advise/file");
+    e = put64(t, e, 0);
+    e = put64(t, e, 1);
+    say(io, "no-file", metal.cgpu_advise(ffi, t[0..e]));
+    // the same bytes after the advice
+    if fileio.read_at(t, fs, path, 8192, 61000, 64) != 64 || fileio.read_at(t, fs, path, 3, 61064, 8) != 8 {
+        io.write_all(io, "the file does not read after the advice\n");
+        return 1;
+    }
+    var same = 1;
+    var k = 0;
+    while k < 72 {
+        if t[60000 + k] != t[61000 + k] {
+            same = 0;
+        }
+        k = k + 1;
+    }
+    say(io, "same-bytes", same);
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(net);
+    release(clock);
+    let gpu = narrow(ffi, "libmetalgpu");
+    var status = 2;
+    borrow mut heap as &!h in {
+        var tb = box_slice(h, 65536, byte_of(0));
+        borrow mut tb as &!tr in {
+            let t = contents(tr);
+            borrow mut io as &!i in {
+                borrow fs as &f in {
+                    borrow gpu as &g in {
+                        borrow args as &a in {
+                            if arg_count(a) == 2 {
+                                status = run(i, f, g, t, arg(a, 1));
+                            } else {
+                                io.error_all(i, "usage: advise_main <file>\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(fs);
+    release(args);
+    release(gpu);
+    return status;
+}

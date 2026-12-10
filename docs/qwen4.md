@@ -709,7 +709,7 @@ What it does not do: read through the shim (no table bytes cross the FFI), read 
 ### 21.4 How it is held
 
 * **The same bytes:** the greedy answer of 64 tokens after 20.3's 2,539-token prompt at 16 a pass, recorded on `main` before the change and after it, must be equal byte for byte (the reads are the same reads; only their order with the kernel's advice moves). And the 683-token prompt's answer, which reads a whole pass and a tail of steps.
-* **`ple_where` against `ple_row`:** `tests/qwen4_gpu.cho` gains a `ple-where` command that, for the ids of 13's prompt, prints each head's shard and offsets beside the row `ple_row` decodes; a check reads those offsets with `fileio.read_at` and decodes them again, equal to the bit. It needs the store, so it is run by hand where the model is, as Q4's checks are (section 12), and not in the gate.
+* **`ple_where` against `ple_row`:** `tests/qwen4_gpu.cho` gains a `ple-where` command that, for the ids of 13's prompt, prints each head's shard and offsets beside the row `ple_row` decodes; a check reads those offsets with `fileio.read_at` and decodes them again, equal to the bit. It needs the store, so it is run by hand where the model is, as Q4's checks are (section 12), and not in the gate. **[Corrected when built (21.6): no new command. `ple_row` now reads through `ple_where`, so a check of the one against the other would check it against itself; what is held instead is that `qwen4_gpu drive` prints the same PLE rows, byte for byte, built from `main` and from P7a.]**
 * **`cgpu_advise` in the gate** (macOS, where the Metal shim builds; Linux has no Metal shim and skips it as the other Metal tests): on a file of the test's own, a list of ranges answers their number; an odd-length list, a range past the end and a path that does not exist answer -1 without a crash; and `fileio.read_at` after the advice gives the bytes it gives without.
 * **Done when** the above hold and, on an idle machine (the load printed): the 24,486-token prompt of 20.2 is read **faster than 120 tokens a second**, three runs; and a step of 64 new tokens is **faster than before by 2 ms or more**, measured by the 64 tokens' wall time against `main`'s on the same prompt. If either misses, this section is corrected with the numbers and the profile of 20.3 is taken again.
 
@@ -718,3 +718,26 @@ What it does not do: read through the shim (no table bytes cross the FFI), read 
 * **P7a.** `ple_where`, `spans`, `cgpu_advise` and the metal server's advice; 21.4's tests and measures; this section corrected with them.
 * **P7b, only if P7a's profile asks.** The opens: each shard's file held open across requests. The language holds a `File` as a linear value in a `match`, and the server keeps its state in integer pools, so 128 open files carried from request to request is a question for the language (a held file a handle can name) or for the shim (the reads made there and their bytes given back, as `cgpu_download` gives a buffer's). Either is a design of its own, with 21.1's numbers against it.
 * **Not planned:** reading a pass ahead (21.1: the GPU's time between does not help), threads in the server, and the table on the device or held in memory (11.5 GB more with the memory full).
+
+### 21.6 P7a built and measured **[measured, 2026-12-10, M4 Max, load average 1.6 to 2.9]**
+
+Built as 21.2 says: `qstore.ple_where` (and `ple_row` through it), `qserve.spans`, `cgpu_advise` in the Metal shim, and `advise` in `qwen4/serve-metal-main.cho` before each line. `tests/advise.sh` (in the gate; macOS only) holds the shim's eight cases of 21.4.
+
+**The same bytes:**
+* `qwen4_gpu drive` printed the same 196,686 bytes of PLE rows for 8 tokens, built from `main` and from P7a.
+* The server's greedy answers were byte for byte equal on `main` and on P7a: 64 tokens after the 683-token prompt, and 64 after the 2,539-token prompt (a pass of 16 at a time, then steps).
+
+**The prompt:** `main` and P7a on the same machine, one after the other, the 24,484-token prompt under a first line of its own each run:
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `main` | 106.8 tok/s | 110.6 | 110.2 |
+| P7a | **124.5** | **125.3** | **124.5** |
+
+**About 15 % faster, and over 21.4's 120.** It is under 21.3's reckoned 133. The 2,539-token prompt with 64 new tokens took 20.2 s against 26.9.
+
+**The step: no gain measured.** The step's time was taken as (the wall time with 256 new tokens − the wall time with 1) / 255, after the 683-token prompt, three runs each. Sampled (temperature 1, seeds that differ between the builds), so that no row was read in an earlier run: `main` gave 16.1, 23.5 and 19.5 ms; P7a 17.8, 21.9 and 21.8 ms. Greedy runs gave 20.4 to 23.9 for `main` and 22.1 to 22.4 for P7a. The spread of `main`'s runs, about 7 ms, comes from the 1-token request's time (5.0 to 8.4 s), which is mostly the prompt's own reads. **So the 21.4 bar of 2 ms is not shown either way: a gain of 3 ms is inside this method's noise.** Two things are not known:
+* whether the step's 32 reads are cold in the server at all (its rows may be in memory from the prompt's, as tokens repeat);
+* whether the 32 advised reads take the probe's 0.4 ms.
+
+What follows, before P7b: the profile of 20.3 taken again on the step (`sample` while generating 256 tokens) to see whether `pread` is still in it. The same profile on a pass shows whether the opens (21.1) are now the larger part.
