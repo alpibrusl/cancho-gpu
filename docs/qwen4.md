@@ -659,14 +659,62 @@ What was asked: whether a prompt is read faster in larger passes, as llm.asm's 5
 | encoding the launches (`cgpu_launch_async`) | 21 | 0.2 % |
 | the rest of the program: the indexer's choice, the codec, the line written and read | 1,653 | 14.0 % |
 
-**The reads are the PLE's n-gram table** (section 4: it stays in the 11.5 GB file). A token's row is 16 rows of the table, each its 64 bytes of codes and 8 of scales: 32 reads at offsets that a hash spreads over the file, each through `fileio.read_at`, which opens the file again. At about 105 tokens a second, a quarter of the time is some **80 µs a read [reckoned]**, a read from the disk and not from memory. The machine's memory is full while the server runs (33.5 GB wired, 60 MB free), and the same prompt read twice took the same time (236.6 and 236.9 s), so the table's pages are not kept from one request to the next.
+**The reads are the PLE's n-gram table** (section 4: it stays in its files). **[Corrected, 2026-12-10, section 21: the table is 128 files, a shard each, of 90 MB; 11.5 GB is all of them. A read reopens its shard's file.]** A token's row is 16 rows of the table, each its 64 bytes of codes and 8 of scales: 32 reads at offsets that a hash spreads over the file, each through `fileio.read_at`, which opens the file again. At about 105 tokens a second, a quarter of the time is some **80 µs a read [reckoned]**, a read from the disk and not from memory. **[Measured since, section 21.1: 96 to 108 µs a read, one at a time, with the server holding the memory.]** The machine's memory is full while the server runs (33.5 GB wired, 60 MB free), and the same prompt read twice took the same time (236.6 and 236.9 s), so the table's pages are not kept from one request to the next.
 
-**The step pays the same 32 reads a token** (`qserve.next`). **[reckoned, not measured]** At 80 µs that is about 2.5 ms of a step's 23.5 to 25.3 ms (section 16), beside the 4.0 ms of encoding that P3 measured.
+**The step pays the same 32 reads a token** (`qserve.next`). **[reckoned, not measured]** At 80 µs that is about 2.5 ms of a step's 23.5 to 25.3 ms (section 16), beside the 4.0 ms of encoding that P3 measured. **[Measured since, outside the server, section 21.1: a step's 32 reads take 3.3 to 4.5 ms one at a time.]**
 
 The greedy answers of 64 tokens after the 2,539-token prompt differ between 16, 32 and 64 a pass from the first token (`*` against `-`, both a bullet). A pass is held to the steps within 1e-4 (17, P4b) at 4 a pass on the toy only; whether 32 and 64 are right or a near tie fell the other way is **not known**. Nothing of them is kept.
 
 ### 20.4 What follows
 
-* **The n-gram rows, before any larger pass.** They cost the prompt about a quarter of its time and the step perhaps a tenth, and the GPU waits through them. In a pass every id is known ahead, so a pass's rows can be read while the GPU runs the pass before: the host waits on the GPU more than half the time, which is longer than the reads take. A step's rows depend on the token just chosen, and cannot be read ahead. Other ways: the file opened once and not each read; the table on the device (11.5 GB more held, with the memory already full: Ollama does not either, section 2). Their measures come first, in a design of their own.
+* **The n-gram rows, before any larger pass.** They cost the prompt about a quarter of its time and the step perhaps a tenth, and the GPU waits through them. In a pass every id is known ahead, so a pass's rows can be read while the GPU runs the pass before: the host waits on the GPU more than half the time, which is longer than the reads take. A step's rows depend on the token just chosen, and cannot be read ahead. **[Corrected, section 21: the reads were measured, and what costs is that they go one at a time; told to the kernel all at once, a pass's 512 take about 2 ms whether or not the GPU runs meanwhile, so reading ahead is not needed for the most of it.]** Other ways: each shard's file opened once and not each read; the table on the device (11.5 GB more held, with the memory already full: Ollama does not either, section 2). Their measures come first, in a design of their own.
 * **The GPU's 5.4 to 6 ms a token in a pass** is mostly what a pass does not share: the experts, each token's own, and the per-token kernels. Ollama's 875 tokens a second is an expert read once for all the tokens that chose it, at hundreds of tokens a pass (17.5). That needs passes larger than 16, and so the two limits of 20.1 are lifted first.
 * **The indexer's choice (section 19)** is within the 14 % of 20.3; P6a still measures it, and P6b is expected not to follow.
+
+## 21. P7: the n-gram rows told to the kernel before they are read (design, 2026-12-10, written before the code)
+
+What it is for: section 20 found a quarter of a prompt's time, and perhaps a tenth of a step's, in reading the PLE's n-gram rows, and proposed reading a pass's rows while the GPU runs the pass before. Measured first, the reads are slow because they go one at a time, not because they wait for the GPU: the disk answers many at once nearly as fast as one. So the design is to tell the kernel every range a line will read before reading any of them, and the reading-ahead of section 20 becomes a later slice, if any.
+
+### 21.1 What the reads cost, four ways **[measured, 2026-12-10, M4 Max, a scratch C program, not committed]**
+
+The table is **128 files, a shard each, of 90,002,532 bytes** (the manifest's `ngram_embedding.shard_N.weight` layers), not one file of 11.5 GB as 20.3 said. The probe reads rows at random over the 128 files as `ple_row` does: a row's 64 bytes of codes in the first part of its shard, and its 8 of scales near the end, so two reads a row and 32 a token. Each run draws new rows (no row read twice). Run while the server of section 18 held the memory (3,678 pages of 16 KB free), so the reads come from the disk, as in 20.3:
+
+| the reads | 32 (a step) | 512 (a pass of 16) |
+|---|---|---|
+| `open`, `pread`, `close` each, as `fileio.read_at` does now | — | 54.0 to 55.2 ms, 105 to 108 µs a read |
+| one `pread` each, the files opened once | 3.3 to 4.5 ms, 102 to 139 µs a read | 49.2 to 50.1 ms, 96 to 98 µs a read |
+| **`fcntl(F_RDADVISE)` for all, then one `pread` each** | **0.32 to 0.41 ms** (0.12 to 0.18 the advice, 0.20 to 0.23 the reads) | **2.1 to 2.5 ms** (1.7 to 2.1 the advice, 0.32 to 0.48 the reads) |
+| the same, with 90 ms between the advice and the reads, as a GPU pass | — | the reads 0.40 to 0.42 ms |
+| `pread` from 16 threads (`dispatch_apply`) | 0.40 to 0.50 ms | 4.6 to 5.5 ms |
+
+* **Told all at once, the reads are about 10 times faster for a step and 20 times for a pass**, and a read after its advice comes from memory (under 1 µs). Waiting 90 ms between the two adds nothing: whether the GPU runs meanwhile does not matter, so the reads need not move across passes.
+* **Opening the file each read is about 8 to 11 µs** (the first two rows). Beside a read from the disk it was small (the 2.1 % of `fopen` in 20.3); after the advice it is most of what is left: 512 opens are some 4.5 ms a pass **[reckoned]**, more than the advised reads.
+* With the server not running (memory free, the same files), the numbers were the same to within a few per cent: the table's pages were not in memory then either.
+
+### 21.2 What changes
+
+* **`qstore.ple_where`**, split out of `ple_row`: the hash of the three ids to the 16 heads' rows, each as its shard, the offsets of its codes and of its scales, with `ple_row`'s refusals (`qwen4-tensor`) unchanged. `ple_row` calls it, and reads and decodes as now: nothing in what it reads or answers changes.
+* **`qserve.spans`**, for the line `next` is about to make: the 32 ranges a token (`pb` tokens in a pass, one in a step) as `(shard, offset, length)`, from `ple_where`, in the order the reads will be made.
+* **`cgpu_advise(path, ranges)`**, new in `shim/canchogpu-metal.mm` and `device/metal.cho`: for one file, `fcntl(F_RDADVISE)` on each `(offset, length)` of a list of 64-bit pairs. The shim keeps the file open after its first advice (128 descriptors for the life of the server), so the advice does not pay the opens. **It returns no bytes**: the reads stay `fileio.read_at`'s, under the `Fs` the server was given, and `cgpu_advise` is called only on a path that `fileio.covers` answered for. It answers the ranges advised, or -1 (a path that does not open, a list that is not pairs, a range past the file's end); **a -1 is not a refusal**: the advice is a hint, so the reads go on as now and give the same bytes or the refusal they give now. With `--trace`, a -1 is written to standard error once a request.
+* **`serve-metal-main.cho`**: before each line, its spans are grouped by shard and advised, one `cgpu_advise` a shard touched; then the line is made as now. The CPU server (`serve-cpu-main.cho`, which has no shim) does not advise and is unchanged.
+
+What it does not do: read through the shim (no table bytes cross the FFI), read a pass ahead, or hold the table in memory.
+
+### 21.3 What it should give **[reckoned from 21.1 and 20.2]**
+
+* **A pass of 16**: the reads from about 50 ms to about 2 ms of advice plus 512 opens and reads from memory, some 5 ms after it: about 43 ms less a pass, **2.7 ms a token**. At 98 tokens a second (10.2 ms a token) that is about **133 a second** at 24,486 tokens.
+* **A step**: the 32 reads from 3.3 to 4.5 ms to about 0.6 ms, **about 3 ms less** of 23.5 to 25.3.
+* The opens are then the larger part of what is left (21.1). Holding each shard's file open in the program is P7b's question, not this slice's.
+
+### 21.4 How it is held
+
+* **The same bytes:** the greedy answer of 64 tokens after 20.3's 2,539-token prompt at 16 a pass, recorded on `main` before the change and after it, must be equal byte for byte (the reads are the same reads; only their order with the kernel's advice moves). And the 683-token prompt's answer, which reads a whole pass and a tail of steps.
+* **`ple_where` against `ple_row`:** `tests/qwen4_gpu.cho` gains a `ple-where` command that, for the ids of 13's prompt, prints each head's shard and offsets beside the row `ple_row` decodes; a check reads those offsets with `fileio.read_at` and decodes them again, equal to the bit. It needs the store, so it is run by hand where the model is, as Q4's checks are (section 12), and not in the gate.
+* **`cgpu_advise` in the gate** (macOS, where the Metal shim builds; Linux has no Metal shim and skips it as the other Metal tests): on a file of the test's own, a list of ranges answers their number; an odd-length list, a range past the end and a path that does not exist answer -1 without a crash; and `fileio.read_at` after the advice gives the bytes it gives without.
+* **Done when** the above hold and, on an idle machine (the load printed): the 24,486-token prompt of 20.2 is read **faster than 120 tokens a second**, three runs; and a step of 64 new tokens is **faster than before by 2 ms or more**, measured by the 64 tokens' wall time against `main`'s on the same prompt. If either misses, this section is corrected with the numbers and the profile of 20.3 is taken again.
+
+### 21.5 Slices
+
+* **P7a.** `ple_where`, `spans`, `cgpu_advise` and the metal server's advice; 21.4's tests and measures; this section corrected with them.
+* **P7b, only if P7a's profile asks.** The opens: each shard's file held open across requests. The language holds a `File` as a linear value in a `match`, and the server keeps its state in integer pools, so 128 open files carried from request to request is a question for the language (a held file a handle can name) or for the shim (the reads made there and their bytes given back, as `cgpu_download` gives a buffer's). Either is a design of its own, with 21.1's numbers against it.
+* **Not planned:** reading a pass ahead (21.1: the GPU's time between does not help), threads in the server, and the table on the device or held in memory (11.5 GB more with the memory full).
