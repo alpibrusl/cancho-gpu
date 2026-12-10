@@ -566,7 +566,7 @@ So the library is not what stops it: the programs it gets right are the same two
 
 Every request read its prompt from nothing in 15 to 25 minutes (a task's guide is its own, so nothing is kept from the task before), and a task took 19 to 44 minutes; the machine was loaded by other work (load average 30 to 120).
 
-## 19. P5: the indexer's choice on the device (design, 2026-12-10, written before the code)
+## 19. P6: the indexer's choice on the device (design, 2026-12-10, written before the code)
 
 What it is for: a prompt of 24,172 tokens is read at 34 to 47 tokens a second against 138 at 391 (18.7), and 18.3 named the choice on the host as the likely cost without measuring it. 18.6 left "a top-k on the device" to a design of its own if the measure asked for it. This is that design, and its first slice is the measure. (The prompted-by: a reading of `alesha-pro/llm.asm`, whose Qwen3.5 engine keeps its MoE router's top-8 of 256 on the GPU and runs a token as one submission with no host wait **[read: its `qwen35-moe/REPORT.md` and `host_graph.asm`]**. Its "Qwen4" has no indexer, so nothing of it carries over but the pattern.)
 
@@ -581,13 +581,13 @@ At each `choose` record, that is in each of the 10 full-attention layers, once a
 
 So a pass of 16 tokens stops the GPU 10 times, and moves about 1.3 million numbers back and 0.34 million out through the host's codec at 32,768 positions. How much of a pass's 0.34 to 0.47 s this is has **not** been measured.
 
-### 19.2 P5a: the measure first
+### 19.2 P6a: the measure first
 
 `CANCHOGPU_PROFILE=1` makes `msession` add up, over a run, the wall time in four places: the wait in `cgpu_sync` at a choice, the read-back and decode, `choose_mask` itself, and the encode and upload. It prints the four, the number of choices, and the run's wall time at the end. The session's behaviour is unchanged (the toy's and the step's tests the same with and without it). Run on the needle prompt of 18.7 cut to 391, 4,096, 12,288 and 24,172 tokens, the machine otherwise idle as far as it can be (the load is printed with the table).
 
-**Decision, stated now:** if the last three of the four (the host's own work: read-back, choice, send) are 30 % of the pass or more at 24,172 tokens, P5b follows. If not, this section is corrected in place with the table, and the next design looks at the GPU's time per program in a pass instead (Metal's GPU timestamps a program, as llm.asm's `PROFILE_QMD` does a kernel). The wait itself is not counted for the decision: P5b removes it as well, but it is time the GPU spends working, not the host.
+**Decision, stated now:** if the last three of the four (the host's own work: read-back, choice, send) are 30 % of the pass or more at 24,172 tokens, P6b follows. If not, this section is corrected in place with the table, and the next design looks at the GPU's time per program in a pass instead (Metal's GPU timestamps a program, as llm.asm's `PROFILE_QMD` does a kernel). The wait itself is not counted for the decision: P6b removes it as well, but it is time the GPU spends working, not the host.
 
-### 19.3 P5b: the choice as kernels
+### 19.3 P6b: the choice as kernels
 
 The choice is the same function as `choose.index_groups` with `TOP` 512, `FIRST` and `LAST` 0, `G` 4, written as kernels of the pass and the step, so that the session has no `choose` record in Qwen4's model and nothing to wait for between the first layer and the logits. **The list it writes is the session's to the number** (groups rising, each group's 4 positions, the tail, then -1), so `gather_kv` and the attention are unchanged; only the wiring is: `link A${i}ix.ix -> A${i}gv.ix` where `choose A${i}gv.ix ...` is now.
 
@@ -600,9 +600,9 @@ Each row's position `j` comes from a new table of the run, `pos.f32` (`NS` rows 
 | **`index_take`** | `take_g`: 1 where `e_g > edge`, or `e_g == edge` and the equal ones before `g` are fewer than `512 - count(e > edge)`; then `at_g`, the number of taken groups before `g` | prefix counts as products with a triangle of ones a chunk of 64, then over the chunks' totals (Kolibri's `gather_chunks` uses a product the same way) |
 | **`index_list`** | slot `q` of `IK`: for `q < 4 * taken`, `4 g + q % 4` of the `g` with `at_g == q / 4`; then the tail `4 ((j + 1) / 4) ..  j`; then -1 | the one-hot sum of `rank_onehot`, a tile at a time, over the groups |
 
-**The loop's length [reckoned]:** the scores are sums of `relu`, so a complete group's `e` is 0 or more and a masked one -1; the halving reaches two neighbouring floats from any interval inside [-1, 2^24] in under 190 steps, including an edge of exactly 0, which ties make common. So 192 steps, a constant of the kernel, and the case "edge 0 with ties" is one of its tests. A score larger than 2^24 is refused nowhere: the toy and the model are checked for it (the largest score of the 24,172-token prompt is printed in P5a).
+**The loop's length [reckoned]:** the scores are sums of `relu`, so a complete group's `e` is 0 or more and a masked one -1; the halving reaches two neighbouring floats from any interval inside [-1, 2^24] in under 190 steps, including an edge of exactly 0, which ties make common. So 192 steps, a constant of the kernel, and the case "edge 0 with ties" is one of its tests. A score larger than 2^24 is refused nowhere: the toy and the model are checked for it (the largest score of the 24,172-token prompt is printed in P6a).
 
-**What it costs [reckoned]:** at `T` = 32,768, a row is 8,192 groups: `index_edge` 192 counts of 8,192, `index_list` 2,112 slots against 8,192 groups, both for 16 rows and 10 layers: about 3 billion simple operations a pass (0.25 in `index_edge`, 2.8 in `index_list`), against a pass of 0.34 s now. If P5a measures the GPU at less than that saves, `index_list` is the one to change (a scatter would be 8,192 writes a row; the language has a gather and no scatter, and adding one is its own design).
+**What it costs [reckoned]:** at `T` = 32,768, a row is 8,192 groups: `index_edge` 192 counts of 8,192, `index_list` 2,112 slots against 8,192 groups, both for 16 rows and 10 layers: about 3 billion simple operations a pass (0.25 in `index_edge`, 2.8 in `index_list`), against a pass of 0.34 s now. If P6a measures the GPU at less than that saves, `index_list` is the one to change (a scatter would be 8,192 writes a row; the language has a gather and no scatter, and adding one is its own design).
 
 ### 19.4 How it is held
 
@@ -614,9 +614,9 @@ Each row's position `j` comes from a new table of the run, `pos.f32` (`NS` rows 
 
 ### 19.5 Slices
 
-* **P5a.** The profile and its table (19.2); this section corrected with it.
-* **P5b.** The four kernels with their cases, goldens and `tests/index_choose.sh`.
-* **P5c.** The model file and `pos.f32`; the toy, the step, the needle and the speed.
+* **P6a.** The profile and its table (19.2); this section corrected with it.
+* **P6b.** The four kernels with their cases, goldens and `tests/index_choose.sh`.
+* **P6c.** The model file and `pos.f32`; the toy, the step, the needle and the speed.
 
 ### 19.6 What it will not be
 
