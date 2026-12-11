@@ -1063,3 +1063,35 @@ Not attributed: the machine's swap stood at 5.2 GB used after the runs, which is
 **What it leaves for P8b** [measured, with what is not known marked]:
 * **256 now fits, but it is 11 % slower than 128**: 131 tokens a second against 147. Why is not measured; the attention is not it. A per-kernel profile at 256 against 128 names it before P8b.
 * **Grouping (22.3) wants 8 rows an expert, which is 256 tokens.** At 128 an expert gets about 4 rows a pass (22.1's table). P8b's first measure is the grouped products at 4 and at 8 rows, on layer 0's weights, at 128 and at 256 tokens a pass.
+
+### 23.8 Why passes of 256 are slower than 128 **[measured, 2026-12-11, M4 Max with 64 GiB, load average 2.3 to 3.0, main at 820d21d]**
+
+23.7 left this open: at 256 tokens a pass the server reads the 24k prompt 11 % slower than at 128, though the attention is faster. Measured four ways; the scratch instruments were not committed.
+
+**The kernels are not it.** `CANCHOGPU_PROFILE=2` (each launch alone) over the same 2,816 tokens of passes and 127 steps: 22.77 s of GPU at 128 and 22.78 s at 256. No family of kernels differs by more than 0.3 s.
+
+**There is no swap.** The server read the 24,484-token prompt twice at each size. Each run had 32 to 160 swap-ins, with footprints of 27 and 30 GB.
+
+**The time is in waiting for the GPU while it does not run.** The server, with `CANCHOGPU_PROFILE=1` (each sync's wait, and the last command buffer's GPU time):
+
+| passes of | the prompt, wall | waits | GPU time of the waited buffers | the rest, the host between waits |
+|---|---|---|---|---|
+| 128 | 175.6, 176.5, 174.1 s | 121.1 s | 119.5 s | 54.5 s |
+| 256 | 223.6, 223.5, 224.4 s | 150.9 s | 121.4 s | 72.7 s |
+
+A pass sends a layer group's launches as one command buffer at each of its ten choices; that is the "pass buffer" below. With a scratch line in the shim printing Metal's own times for the buffer, an average pass buffer was:
+
+| passes of | the wait | the GPU running it | the OS scheduling it, before the GPU starts (`kernelEndTime - kernelStartTime`) |
+|---|---|---|---|
+| 128 | 62.6 ms | 61.9 ms | **0.3 ms** |
+| 256 | 151.9 ms | 122.0 ms | **29.4 ms** (22 to 61) |
+
+* **At 256, each pass buffer waits about 30 ms in the OS driver before the GPU starts it.** That is 29 s over the prompt, most of the 48 s.
+* What the driver does in that time is not measured. Making the buffers' memory resident is the likely work: it grows with the memory a buffer touches, and macOS lets the GPU's wired memory shrink and grow (`iogpu.dynamic_lwm` is 1 on this machine). Another process held 8 GB during these runs (a virtual machine of another session).
+* **The other 18 s are the host's**, between the waits: choosing the positions, the line's text, the n-gram rows. Not located.
+* In the standalone session (its driver in another process), the waits beyond the GPU's time are 20 to 25 ms a pass buffer at both sizes. The 18 s and the standalone's gap are not explained here.
+
+**What follows** [reckoned]:
+* **First, see the scheduling time.** `CANCHOGPU_PROFILE=1`'s line gains Metal's scheduling time, as the scratch line did, so that any run can show it.
+* **Then keep the session's buffers resident.** A Metal residency set holds them (`MTLResidencySet`, macOS 15 and later), made once at the session's open and attached to the queue. That is a design of its own in the shim. It is done when a pass buffer at 256 is scheduled in under 1 ms, and the prompt is read faster at 256 than at 128.
+* Until then, the server's passes stay at 128. P8b's grouping is measured at 128 (about 4 rows an expert) and at 256 (8).
