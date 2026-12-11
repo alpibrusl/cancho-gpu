@@ -1095,3 +1095,50 @@ A pass sends a layer group's launches as one command buffer at each of its ten c
 * **First, see the scheduling time.** `CANCHOGPU_PROFILE=1`'s line gains Metal's scheduling time, as the scratch line did, so that any run can show it.
 * **Then keep the session's buffers resident.** A Metal residency set holds them (`MTLResidencySet`, macOS 15 and later), made once at the session's open and attached to the queue. That is a design of its own in the shim. It is done when a pass buffer at 256 is scheduled in under 1 ms, and the prompt is read faster at 256 than at 128.
 * Until then, the server's passes stay at 128. P8b's grouping is measured at 128 (about 4 rows an expert) and at 256 (8).
+
+## 24. The session's buffers kept resident (design, 2026-12-11, written before the code)
+
+What it is for: 23.8 found that at 256 tokens a pass, each pass's command buffer waits about 30 ms in the OS driver's scheduling before the GPU starts it. That is 29 s over the 24k prompt. This section keeps every buffer of the session resident, so that the driver has nothing to make resident when a buffer is scheduled.
+
+### 24.1 Measured before the design **[measured, 2026-12-11, M4 Max with 64 GiB, load average 4.1; a scratch shim in a scratch worktree, not committed]**
+
+The probe changed only the shim. Behind a switch, `cgpu_alloc` added each new buffer to one Metal residency set (`MTLResidencySet`, macOS 15 and later), committed it, and asked for residency. The set was attached to the command queue at the first allocation. The server read the 24,484-token prompt once in each row:
+
+| passes of | the set | the prompt, wall | waits | a pass buffer: wait, GPU, scheduling | swap-ins |
+|---|---|---|---|---|---|
+| 256 | none | 240.4 s | 153.2 s | 154.2, 122.1, **31.6 ms** | 12 |
+| 256 | every buffer | **197.2 s** | 123.3 s | 123.6, 122.1, **1.1 ms** | 0 |
+| 128 | every buffer | 184.9 s | 121.3 s | 62.5, 61.9, 0.1 ms | 0 |
+
+* **The set removes the scheduling wait.** At 256 it fell from 31.6 ms to 1.1 ms a pass buffer, and the prompt from 240 to 197 s, 18 % faster.
+* **256 is still slower than 128** by 12 s, with this machine loaded (a load average of 4.1 against 23.8's 2.5). That is the host's part of 23.8, which the set does not touch.
+* Not measured: what the set costs at the session's open (one commit for each of the session's buffers), and whether it matters to other processes that 30 GB stays resident.
+
+### 24.2 The design
+
+All of it is in `shim/canchogpu-metal.mm`. Nothing in cancho changes: the shim's entry points keep their signatures.
+
+* **At `cgpu_open`:** where the system has residency sets (`@available(macOS 15.0, *)`), the shim makes one set (`newResidencySetWithDescriptor:`) and attaches it to the queue (`addResidencySet:`). Elsewhere there is no set, and the shim does what it does now.
+* **At `cgpu_alloc`:** the new buffer is added to the set (`addAllocation:`) and the set is marked changed. The shim does not commit at each allocation: a session makes its buffers one after another at its open.
+* **Before a command buffer is committed** (`cgpu_flush`, `cgpu_launch`, the serial and profile paths): if the set changed, it is committed (`commit`) and asked for residency (`requestResidency`). So the first commit after a session's open makes all its buffers resident at once.
+* **At `cgpu_close`:** the set's allocations are removed, the set is detached from the queue and released, before the buffers are.
+* **A switch to turn it off:** `CANCHOGPU_NO_RESIDENCY`, read once in `env_load` as the other switches are (#344). It is for measuring, as `CANCHOGPU_NO_OVERLAP` is.
+* **The profile line shows the scheduling.** `CANCHOGPU_PROFILE=1`'s `sync:` line gains `sched X ms`, the last command buffer's `kernelEndTime - kernelStartTime`. That is 23.8's first next step, so that any run can see it.
+
+**What it keeps resident:** every buffer the session allocates, as the probe did: about 30 GB at 256 tokens a pass, 27 GB at 128. The weights are most of it, and they are read by every pass and step. The OS can no longer page these buffers out while the session is open. That is the trade: other processes on the machine get less room. Today the server's footprint is already that size and is read in full by every pass.
+
+### 24.3 How it is held
+
+* **Answers unchanged.** Residency does not change what a kernel computes. The Metal tests the gate runs on macOS (`tests/advise.sh`, `tests/overlap.sh` against the mock, the toy and step tests on the CPU session) still pass. Run by hand on the Metal device: the first-token logits of 22.8's method at 128 and 256 tokens a pass equal, to the bit, the same run with `CANCHOGPU_NO_RESIDENCY`.
+* **The shim's own test**, a new case in `tests/advise.sh`, the test that builds and runs the real shim (renamed in the test's text to "the Metal shim"): with the set and without it, a small session's answers are the same bytes; and `cgpu_close` then `cgpu_open` again allocates and runs, so the set is released and made again.
+* **The profile line**: `tests/advise.sh` checks that `CANCHOGPU_PROFILE=1` prints `sched` with a number.
+* **Done when** the above hold and, on the server, the load printed:
+  * a pass buffer at 256 is scheduled in under 2 ms on average;
+  * the 24k prompt at 256 is read faster with the set than with `CANCHOGPU_NO_RESIDENCY`, three runs each, in alternation;
+  * the server's time to be ready is measured with and without the set.
+
+### 24.4 What it will not be
+
+* Several sets, or a set per phase: one set for the session.
+* Removing buffers from the set before close: a session frees nothing before it closes.
+* The host's part of 23.8 (the 12 to 18 s by which 256 is still slower than 128). That is the next measure after this, with the server's main thread sampled at both sizes.
