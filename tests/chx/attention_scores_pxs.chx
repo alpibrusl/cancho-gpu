@@ -1,0 +1,30 @@
+// A pass's scores against keys read from the cache through each row's list (docs/qwen4.md section 23): row b's g query heads of head h against the ts entries
+// sp * ts .. (sp + 1) * ts of its list ix[b], each the position of a row of k, a cache that is a roll of positions ([t, c]: a position's nkv heads one after another).
+// An entry under 0 is no position: it reads row 0 and its score is pushed down by 1e9, as gather_kv.chx's mask does. The lists are copied to lo for the products.
+//
+//     sc = q k[ix]^T * scale + mask
+algo attention_scores_pxs(r, nkv, g, t, n, ts, d, scale)
+  in  q:  f32[r * nkv * g, d]
+  in  k:  f32[t, nkv * d]
+  in  ix: f32[r, n]
+  out sc: f32[r * nkv * g, n]
+  out lo: f32[r, n]
+{
+  grid h over nkv, sp over n / ts, b over r
+  let qt = load q[(b * nkv + h) * g, 0 ; g, d]
+  let kc = load k[0, h * d ; t, d]
+  let it = load ix[b, sp * ts ; 1, ts]
+  let kt = gather kc &it
+  let s  = matmul_nt qt kt
+  let sd = s * scale
+  let a  = &it + 0.5
+  let st = step a
+  let u  = st - 1.0
+  let mk = u * 1000000000.0
+  store sd + mk -> sc[(b * nkv + h) * g, sp * ts]
+  store it -> lo[b, sp * ts]
+}
+
+schedule attention_scores_pxs for apple-m-series { threads 512 }
+schedule attention_scores_pxs for nvidia-ada     { threads 128 }
+schedule attention_scores_pxs for amd-cdna3      { threads 128 }

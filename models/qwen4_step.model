@@ -536,21 +536,19 @@ block pattn(i)
         program QA${i}is $CHX/index_score_bs.chx r=$PB nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
         link QA${i}ir.y -> QA${i}is.q
         link QA${i}gr.y -> QA${i}is.k
-        program QA${i}gv $CHX/gather_kv.chx t=$T n=${PB * IK} c=${NKV * QD} bn=$IGB
-        window QA${i}gv.k K$i
-        window QA${i}gv.v V$i
-        choose QA${i}gv.ix by QA${i}is.s $ITOP 0 0 index group 4
-        program QA${i}as $CHX/attention_scores_pgs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK ts=$TS d=$QD scale=$SC
+        # the keys and values of each row's chosen positions read from the cache through its list (section 23), not gathered: the list goes on to the products
+        program QA${i}as $CHX/attention_scores_pxs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK ts=16 d=$QD scale=$SC
         link QA${i}rq.y -> QA${i}as.q
-        link QA${i}gv.ko -> QA${i}as.k
-        link QA${i}gv.mk -> QA${i}as.mask
+        window QA${i}as.k K$i
+        choose QA${i}as.ix by QA${i}is.s $ITOP 0 0 index group 4
         program QA${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$IK cs=$TS
         link QA${i}as.sc -> QA${i}st.sc
-        program QA${i}ap $CHX/attention_pvl_pg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$IK cs=$TS dw=16 d=$QD
+        program QA${i}ap $CHX/attention_pvl_pxg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK cs=$TS dw=16 d=$QD
         link QA${i}as.sc -> QA${i}ap.sc
         link QA${i}st.m -> QA${i}ap.m
         link QA${i}st.z -> QA${i}ap.z
-        link QA${i}gv.vo -> QA${i}ap.v
+        window QA${i}ap.v V$i
+        link QA${i}as.lo -> QA${i}ap.ix
         program QA${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
         link QA${i}ap.o -> QA${i}ag.o
         link QA${i}qp.y -> QA${i}ag.qg

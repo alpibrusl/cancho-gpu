@@ -35,8 +35,10 @@ pub fn chunk_cap() -> [] int {
     return 134217728;
 }
 
+// The interpreter's numbers, as the Metal server's (qwen4/serve-metal-main.cho): a choice keeps its scores twice and its mask, about 3 million numbers a full layer of
+// Qwen4's at 128 tokens a pass and 32,768 positions, and 32 million refused it (docs/qwen4.md section 23.3).
 pub fn floats_cap() -> [] int {
-    return 32000000;
+    return 128000000;
 }
 
 // The longest request line read from standard input: a pass of 256 of Qwen4's tokens, each an id and 2,048 PLE numbers as text (14.7 MB), and a margin (docs/qwen4.md

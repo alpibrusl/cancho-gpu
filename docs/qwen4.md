@@ -1012,3 +1012,54 @@ The step keeps `gather_kv`: 2,112 rows, 0.024 ms a launch.
 * A fused attention, with the scores, the softmax and the products in one kernel and no scores buffer: at 256 tokens the scores are 34.6 MB a layer, not the bound.
 * A change to the step's gather.
 * A change to the indexer's choice.
+
+### 23.7 P8b0 built and measured **[measured, 2026-12-11, M4 Max with 64 GiB, load average 2.5 to 3.2]**
+
+**What was built** is 23.3 as written:
+* the two kernels, with cases and goldens;
+* `tests/qwen4_pxs.sh` in the gate: the pair answers the gathered form to the bit on the CPU session, and its five mutants are killed;
+* the model file's pass layer;
+* `floats_cap`.
+
+In the kernels, the list is borrowed for the mask and consumed by the products' gather, which the language's ownership rules require. In `tests/qwen4_step.sh`, the mutant "a pass's attention reads the keys for its values" now names the products' `window`.
+
+**Right** [measured]: the first new token's logits after 700 ids, the passes against the steps, at 32,768 positions (22.8 ran at 1,024). The new id is 11 in every row.
+
+| passes of | largest logit difference | the standalone session's peak footprint | wall |
+|---|---|---|---|
+| 16 | 0.0016 | 25.2 GB | 13.4 s |
+| 128 | 2.0e-5 | 28.2 GB | 30.2 s |
+| 256 | 0.0034 | **31.7 GB** (22.8: 51.9 GB at 1,024 positions) | 68.2 s |
+
+* At 16, 22.8's flip at token 247 does not occur at these positions' tables: 0.0016, as on main.
+* The greedy texts of the server: at 128, the same 683- and 2,539-token texts as P8a's at 128. At 256, the 683-token text parts from 16's in its first line ("3.1 billion" for "3.9"), as P8a's at 256 did.
+
+**The server** [measured]: the 24,484-token prompt three times, and 64 greedy tokens after the 2,539-token prompt read before.
+
+| passes of | prompt tok/s | 64 steps | footprint after |
+|---|---|---|---|
+| 128, P8a | 139.1, 139.8, 139.7 | 20.1 s | 37 GB |
+| **128** | **146.3, 147.9, 146.9** | 18.9 s | **27 GB** |
+| 256, P8a | 108.7, 80.7, 104.1 (swapping) | 29.0 s | 50 GB |
+| **256** | **130.6, 131.5, 131.1** | 23.3 s | **30 GB** |
+
+**The attention's GPU time** [measured, as 23.2: `CANCHOGPU_PROFILE=2`, passes of 128, the first 2,900 ids]:
+
+| a pass of 128 tokens | gathered (23.2), ms | read in place, ms |
+|---|---|---|
+| `gather_kv` | 29.1 | — |
+| the scores | 14.7 | 13.0 |
+| `attention_stats` | 0.8 | 0.7 |
+| the products | 22.9 | 16.0 |
+| **in all** | **67.5** | **29.7** |
+
+**Done when** (23.4):
+* The tests hold.
+* 256 fits: 30 GB, under the 40 asked.
+* The attention takes 29.7 ms, under the 67.5 it replaced.
+
+Not attributed: the machine's swap stood at 5.2 GB used after the runs, which is also what P8a's runs left. **[open]**
+
+**What it leaves for P8b** [measured, with what is not known marked]:
+* **256 now fits, but it is 11 % slower than 128**: 131 tokens a second against 147. Why is not measured; the attention is not it. A per-kernel profile at 256 against 128 names it before P8b.
+* **Grouping (22.3) wants 8 rows an expert, which is 256 tokens.** At 128 an expert gets about 4 rows a pass (22.1's table). P8b's first measure is the grouped products at 4 and at 8 rows, on layer 0's weights, at 128 and at 256 tokens a pass.

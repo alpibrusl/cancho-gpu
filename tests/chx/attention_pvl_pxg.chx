@@ -1,0 +1,31 @@
+// attention_pvl_pg.chx with the values read from the cache through each row's list (docs/qwen4.md section 23): row b's head i, the columns dc * dw .. (dc + 1) * dw,
+// the values of chunk c the rows of v that the entries c * cs .. (c + 1) * cs of ix[b] name (an entry under 0 reads row 0; its score was pushed down by
+// attention_scores_pxs.chx). A row's arithmetic is attention_pvl_pg.chx's on the same values.
+algo attention_pvl_pxg(r, nkv, g, t, n, cs, dw, d)
+  in  sc: f32[r * nkv * g, n]
+  in  m:  f32[r * nkv * g]
+  in  z:  f32[r * nkv * g]
+  in  v:  f32[t, nkv * d]
+  in  ix: f32[r, n]
+  out o:  f32[r * nkv * g, d]
+{
+  grid i over nkv, dc over d / dw, b over r
+  let a0 = zeros f32[g, dw]
+  let acc = for c in 0 .. n / cs with a0 {
+    let sm = load sc[(b * nkv + i) * g, c * cs ; g, cs]
+    let mm = load m[(b * nkv + i) * g ; g]
+    let zz = load z[(b * nkv + i) * g ; g]
+    let sh = sm - mm
+    let e  = exp sh
+    let p  = e / zz
+    let vc = load v[0, i * d + dc * dw ; t, dw]
+    let it = load ix[b, c * cs ; 1, cs]
+    let vt = gather vc it
+    yield a0 + matmul p vt
+  }
+  store acc -> o[(b * nkv + i) * g, dc * dw]
+}
+
+schedule attention_pvl_pxg for apple-m-series { threads 256 }
+schedule attention_pvl_pxg for nvidia-ada     { threads 128 }
+schedule attention_pvl_pxg for amd-cdna3      { threads 128 }
