@@ -18,14 +18,14 @@ fn digits[&i](io: &!i Io, v: int) -> [io_write] int {
 
 // The byte at `k` of round `r` before the kernel, and after the kernel has run `n` times on it.
 fn start(r: int, k: int) -> [] int {
-    return (k * 7 + r * 13) & 255;
+    return k * 7 + r * 13 & 255;
 }
 
 fn after(r: int, k: int, n: int) -> [] int {
     var x = start(r, k);
     var j = 0;
     while j < n {
-        x = (x * 3 + 1) & 255;
+        x = x * 3 + 1 & 255;
         j = j + 1;
     }
     return x;
