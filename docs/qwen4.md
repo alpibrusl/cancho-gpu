@@ -920,4 +920,95 @@ For each layer of a pass, after the router (`moe_soft_b`, which writes `idx` and
 **What this means for P8b** [reckoned]: grouping as 22.3 designs it needs about 256 tokens a pass, 8 rows an expert, and 256 does not fit while every token gathers its own keys. Two ways on:
 
 * **Group at 128**: 4 rows an expert. 22.1 measured 8 rows at 0.67 µs a row and one row at 6.9 µs; 4 rows were not measured.
-* **Make 256 fit first**: the pass's tokens gather one set of keys between them. The positions a pass's tokens choose overlap mostly, since they are neighbours. This is a design of its own: the indexer chooses per token today.
+* **Make 256 fit first**: the pass's tokens gather one set of keys between them. ~~The positions a pass's tokens choose overlap mostly, since they are neighbours.~~ **[Corrected 2026-12-11, measured in 23.1: they do not. 256 neighbours choose most of the cache between them. Section 23 reads each token's keys from the cache in place instead.]** This is a design of its own: the indexer chooses per token today.
+
+## 23. P8b0: the pass's keys read from the cache, not gathered (design, 2026-12-11, written before the code)
+
+What it is for: passes of 256 do not fit (22.8: 50 GB on 64 GiB, and swap). Most of the growth is `gather_kv`'s copies, each token's 2,112 keys and values in each of the ten full layers, 8.65 MB a token a layer. 22.8 proposed that the pass's tokens gather one set between them. That was measured first, and refused (23.1). This section reads each token's own keys from the cache through its list, with no copy.
+
+### 23.1 Shared keys, measured **[measured, 2026-12-11, M4 Max; a scratch log in the session's choice, not committed; the 24,484-token prompt of 20.2 in passes of 128 at 32,768 positions]**
+
+For each full layer, the log counted the distinct groups that the tokens of a block of `B` consecutive positions choose between them: each token's 512 groups and the group of its tail. Blocks that start at 4,096 positions or later:
+
+| `B` | 4k to 8k positions: mean, largest | 8k to 16k | 16k to 24k |
+|---|---|---|---|
+| 16 | 1,101, 1,613 | 1,506, 2,351 | 1,689, 2,815 |
+| 32 | 1,258, 1,836 | 1,888, 3,031 | 2,212, 3,583 |
+| 64 | 1,383, 1,957 | 2,278, 3,464 | 2,815, 4,394 |
+| 128 | 1,479, 2,000 | 2,639, 3,708 | 3,450, 4,971 |
+| 256 | 1,547, 2,045 | 2,905, 3,863 | 4,056, 5,639 |
+| 512 | 1,597, 2,049 | 3,071, 4,016 | 4,577, 5,766 |
+
+The complete groups a token can choose from are 1,024 to 2,048, 2,048 to 4,096 and 4,096 to 6,121 in the three columns.
+
+* **Neighbours do not choose alike.** 16 consecutive tokens already choose 2 to 3.3 times one token's 512 groups between them. At 256 tokens they choose most of the cache: about 4,000 of some 5,000 complete groups at 16k to 24k positions.
+* **So a shared set is the cache itself.** Each token would score about 16,000 keys a layer instead of 2,112, eight times the attention's work. The scores alone would be `PB x 16 x U` numbers a layer: 266 MB at the mean, and 537 MB at `U` = 32,768. That is the only bound that can be promised: the largest union seen is 5,766 groups, 23,064 positions. A pass whose union overflowed a smaller fixed buffer could not be read at all. **Refused.**
+
+### 23.2 What the gather costs now **[measured, 2026-12-11, `CANCHOGPU_PROFILE=2` (each launch alone), passes of 128 over the first 2,900 ids at 32,768 positions: 22 passes, 220 launches of each full-layer kernel]**
+
+| a pass of 128 tokens | GPU ms |
+|---|---|
+| `gather_kv` (n = 270,336) | 29.1 |
+| `attention_scores_pgs` | 14.7 |
+| `attention_pvl_pg` | 22.9 |
+| `attention_stats` | 0.8 |
+| the pass's kernels in all | about 720 |
+| of which the experts (`expert8_gu_fp4_b`, `expert8_down_fp4_b`) | 354 |
+
+The gather is 4 % of a pass's GPU time, but it is the memory: `2 x 2,112 x 512` floats a token a layer, 22 GB at 256 tokens.
+
+### 23.3 The design
+
+**The choice is unchanged.** Each token keeps its own 512 groups and tail, the model's semantics, which the needle of 18.7 holds. The session's `choose ... index group 4` still writes each row's list of `IK` positions (-1 past the last). Only what reads the list changes.
+
+**Two new kernels read the cache through the list.** `gather` is an expression of the language (`docs/chx.md`): the rows of a tile that an index row names.
+
+* **`attention_scores_pxs`** (r, nkv, g, t, n, ts, d, scale). Inputs: `q` [r·nkv·g, d], the cache `k` [t, nkv·d] (the layer's roll, a `window` as `gather_kv` takes it), the lists `ix` [r, n]. Outputs: `sc` [r·nkv·g, n], and the lists again as `lo` [r, n] for the products. The grid is `h` over nkv, `sp` over n / ts and `b` over r:
+
+  ```
+  let qt = load q[(b * nkv + h) * g, 0 ; g, d]
+  let kc = load k[0, h * d ; t, d]
+  let it = load ix[b, sp * ts ; 1, ts]
+  let kt = gather kc &it
+  let s  = matmul_nt qt kt
+  ```
+
+  then `s * scale` plus `gather_kv`'s mask, computed from `it` in the kernel: 0 for a position, -1e9 for an entry under 0. **[measured: a probe of this kernel at r=3, t=16, n=8, d=64 matches the interpreter on the Metal device to 2.2e-8. At the model's size it lowers on all three targets with `ts` = 16. At `ts` = 32 it needs 33,792 B of threadgroup memory against Apple's 32,768; at 64 it needs 65,536 B against CUDA's static 49,152.]**
+* **`attention_pvl_pxg`** (r, nkv, g, t, n, cs, dw, d): `attention_pvl_pg` with the values gathered from the cache a chunk at a time. Each chunk is `cs` entries of `lo` and `dw` columns of head `i`: `gather (load v[0, i * d + dc * dw ; t, dw]) &it`.
+* `attention_stats` is unchanged, over `n` = `IK`.
+
+**The model file** (the pass's full layer only):
+* `QA${i}gv` goes. `choose QA${i}as.ix by QA${i}is.s $ITOP 0 0 index group 4`.
+* `window QA${i}as.k K$i` and `window QA${i}ap.v V$i`.
+* `link QA${i}as.lo -> QA${i}ap.ix`.
+
+The step keeps `gather_kv`: 2,112 rows, 0.024 ms a launch.
+
+**The standalone session's numbers.** `msession.floats_cap` goes from 32 million to 128 million, as the server's went in P8a. At 32,768 positions and 128 tokens a pass, the standalone session refused the choice, "the choice does not fit the interpreter's memory" **[measured, found while measuring 23.1]**. The logits of 23.4 are taken at 32,768 positions.
+
+**What it saves [reckoned]:** memory of `2 x 2,112 x 512 x 4` bytes a token a layer, 22 GB at 256 tokens. 22.8's 51.9 GB would be about 30 GB. In time, the gather's 29 ms a pass of 128 goes. The products then read the same key rows from the cache instead of from the copy, scattered rows of 1 KB each, with four times as many threadgroups at `ts` = 16. Whether that costs more than the copy saved is not known; P8b0 measures it.
+
+### 23.4 How it is held
+
+* **The kernels**: cases and goldens at the model's size (r=256, t=32,768, n=2,112) and small `--run` cases, on the interpreter and both emulators. A new `tests/qwen4_pxs.sh` checks the pair against `gather_kv` + `attention_scores_pgs` + `attention_stats` + `attention_pvl_pg` on the interpreter, both at `ts` = 16. The lists have -1 tails, repeated positions and a position at `t - 1`. **Equal to the bit, since the sums are the same sums in the same order.** If not, this claim is corrected with the difference.
+* **Mutants**, each killed: every row reads row 0's list (`ix[0, ...]`); the mask dropped; the head's column offset `h * d` dropped in either kernel; the values gathered by `ix` of row 0.
+* **The toy and the step** (`tests/qwen4_toy.sh`, `tests/qwen4_step.sh`): the pass against awk, as now.
+* **The model**, against the steps (the method of 22.8, at 32,768 positions): the first token's logits after 700 ids in passes of 16, 128 and 256. Within 22.8's differences at each size (0.0034 or less where no choice tips), and the same new id. The needle of 18.7, 3 of 3.
+* **Done when** the above hold, and on an idle machine with the load printed:
+  * the server at 256 tokens a pass stays under 40 GB and does not swap;
+  * the 24,486-token prompt is read three times at 128 and at 256, beside P8a's 139.5;
+  * the pass's attention kernels (`attention_scores_pxs`, `attention_stats`, `attention_pvl_pxg`) take no more GPU time than the four kernels they replace, 67.5 ms a pass of 128 (23.2's profile, taken again).
+
+  If the last does not hold, this section is corrected with the profile, and P8b goes on at the larger pass anyway if 256 is then faster.
+
+### 23.5 Slices
+
+* **P8b0**: the two kernels with cases, goldens, `tests/qwen4_pxs.sh` and mutants; the model file; `floats_cap`; the measures of 23.4.
+* **P8b and P8c** as 22.6, at the pass size P8b0 leaves.
+
+### 23.6 What it will not be
+
+* Shared keys (23.1).
+* A fused attention, with the scores, the softmax and the products in one kernel and no scores buffer: at 256 tokens the scores are 34.6 MB a layer, not the bound.
+* A change to the step's gather.
+* A change to the indexer's choice.
