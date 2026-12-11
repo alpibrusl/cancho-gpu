@@ -180,7 +180,7 @@ gmutant() { # name, a kernel's file or `model`, the text, what replaces it
 # the experts picked in the kernels (section 16, P1): the files are the generator's, and four mutants of them
 mkdir "$T/gen"; sh scripts/gen-qwen4-kernels.sh "$T/gen"; genbad=""
 for f in "$T"/gen/*.chx; do cmp -s "$f" "tests/chx/$(basename "$f")" || genbad="$genbad $(basename "$f")"; done
-if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 10 ]; then echo "ok   the 10 kernels of scripts/gen-qwen4-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-qwen4-kernels.sh writes:$genbad"; fail=1; fi
+if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 4 ]; then echo "ok   the 4 kernels of scripts/gen-qwen4-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-qwen4-kernels.sh writes:$genbad"; fail=1; fi
 gmutant "every expert's gate and up from slot 0's choice" expert8_gu_fp4.chx 'from sel\[3\]' 'from sel[0]'
 gmutant "an expert's up rows where its gate rows are" expert8_gu_fp4.chx 'let d2 = load q\[p2 \* 2 \* n + n + i' 'let d2 = load q[p2 * 2 * n + 0 + i'
 gmutant "an expert's down product from slot 0's choice" expert8_down_fp4.chx 'pick p5 under ne from sel\[5\]' 'pick p5 under ne from sel[0]'
@@ -207,11 +207,14 @@ pgen() { # the kernels' directory, the model file: ok, or what differs
 }
 r=$(pgen "$CHX" "$MODEL")
 if [ "$r" = ok ]; then echo "ok   a prompt of $NP ids through a pass of 4 and two steps: the new ids $(cat "$T/new.txt") and every step's id and logits are the steps'"; else echo "FAIL a prompt through a pass: $r"; fail=1; fi
-for mu in "every token of a pass takes token 0's embedding row|by Qcur.y \$b|by Qcur.y 0" "the pass's PLE value from token 0's embedding row and not the request's rows|link Qpe.y -> QPv.x|link Qe0.y -> QPv.x"; do
-  name=${mu%%|*}; rest=${mu#*|}; from=${rest%%|*}; to=${rest#*|}
-  cp "$MODEL" "$T/m.model"; sed "s|$from|$to|" "$MODEL" > "$T/m.model"
-  if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $name"; fail=1; continue; fi
-  r=$(pgen "$CHX" "$T/m.model")
+# the embedding's rows picked in one launch (section 22.2, P8a): a mutant of the kernel or of the model file, each `name|file or model|text|what replaces it`
+for mu in "every token of a pass takes token 0's embedding row|emb_pick_rows.chx|from ids\[b\]|from ids[0]" "a token's four streams all stored in its first row|emb_pick_rows.chx|y\[s \* b + i, 0\]|y[s * b, 0]" \
+  "the pass's PLE value from the embedding rows and not the request's rows|model|link Qpe.y -> QPv.x|link Qcur.y -> QPv.x"; do
+  name=${mu%%|*}; rest=${mu#*|}; file=${rest%%|*}; rest=${rest#*|}; from=${rest%%|*}; to=${rest#*|}
+  mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
+  if [ "$file" = model ]; then sed "s|$from|$to|" "$MODEL" > "$T/m.model"; was=$MODEL; now=$T/m.model; else sed "s|$from|$to|" "tests/chx/$file" > "$T/chx/$file"; was=tests/chx/$file; now=$T/chx/$file; fi
+  if cmp -s "$was" "$now"; then echo "FAIL the mutant's text was not found in $file: $name"; fail=1; continue; fi
+  r=$(pgen "$T/chx" "$T/m.model")
   if [ "$r" = ok ]; then echo "FAIL the mutant survives: $name"; fail=1; else echo "ok   the mutant is killed: $name ($(printf '%s' "$r" | head -c 100))"; fi
 done
 NP=4; PROMPT="60 2 $EOS 33"; GEXTRA=""

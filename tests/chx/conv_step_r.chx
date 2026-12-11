@@ -1,0 +1,40 @@
+// conv_step.chx over the r tokens of a pass, in order, in one launch (docs/qwen4.md sections 17.2b and 22.2): token t's output is what conv_step.chx gives it after the tokens
+// before it, with the same sums in the same order. The window of the last 3 inputs is carried through the tokens in a loop, starting as cs's rows, and stored as ns after the
+// last (so ns may be cs's buffer). One kernel for any r, as delta_step1_r.chx.
+algo conv_step_r(r, c)
+  in  x:  f32[r, c]
+  in  cs: f32[3, c]
+  in  cw: f32[4, c]
+  out y:  f32[r, c]
+  out ns: f32[3, c]
+  tile bc
+{
+  grid i over c / bc
+  let c0 = load cs[0, i * bc ; 1, bc]
+  let c1 = load cs[1, i * bc ; 1, bc]
+  let c2 = load cs[2, i * bc ; 1, bc]
+  let n0, n1, n2 = for t in 0 .. r with c0, c1, c2 {
+    let xt = load x[t, i * bc ; 1, bc]
+    let wa = load cw[0, i * bc ; 1, bc]
+    let wb = load cw[1, i * bc ; 1, bc]
+    let wc = load cw[2, i * bc ; 1, bc]
+    let wd = load cw[3, i * bc ; 1, bc]
+    let a  = c0 * wa
+    let b  = &c1 * wb
+    let d  = &c2 * wc
+    let e  = &xt * wd
+    let ab = a + b
+    let de = d + e
+    let tt = ab + de
+    let sg = sigmoid &tt
+    store tt * sg -> y[t, i * bc]
+    yield c1, c2, xt
+  }
+  store n0 -> ns[0, i * bc]
+  store n1 -> ns[1, i * bc]
+  store n2 -> ns[2, i * bc]
+}
+
+schedule conv_step_r for apple-m-series { threads 256 bc 256 }
+schedule conv_step_r for nvidia-ada     { threads 256 bc 256 }
+schedule conv_step_r for amd-cdna3      { threads 256 bc 256 }

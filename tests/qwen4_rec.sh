@@ -1,7 +1,7 @@
 #!/bin/sh
 # tests/qwen4_rec.sh [session binary] -- Qwen4's recurrences over a pass's tokens (docs/qwen4.md section 17.2b) leave what the step's kernels leave, token by token: on the CPU
 # session (the gate) to the bit, as each token's arithmetic is the step kernel's in its order; given its binary, on the Metal session (by hand) to the GPU's rounding. A session of the
-# step's kernel (conv_step, conv_step_d3, delta_step1) carrying its state, and a phase `pass` of stride 4 of the generated form (conv_step_r4, ...) whose state is the step's, by
+# step's kernel (conv_step, conv_step_d3, delta_step1) carrying its state, and a phase `pass` of stride 4 of the form that loops over its tokens (conv_step_r, ...; section 22.2) whose state is the step's, by
 # `share` (docs/resident.md section 35.1). The tokens' rows are tables; 8 tokens through steps alone, through passes alone, and the two mixed, each answer of each.
 set -u
 cd "$(dirname "$0")/.."
@@ -34,7 +34,7 @@ rows 8 256 7 > "$T/x.txt"; rows 4 256 11 > "$T/cw.txt"; zeros 768 > "$T/z3.txt";
 for k in conv_step:3 conv_step_d3:9; do
   name=${k%:*}; w=${k#*:}
   printf '%s\n' "program a $CHX/$name.chx c=256" "table a.x $T/x.txt 8" "resident a.cs $T/z$w.txt" "resident a.cw $T/cw.txt" "carry a.ns -> a.cs" \
-    "phase pass 4" "program p $CHX/${name}_r4.chx c=256" "table p.x $T/x.txt 8 span" "share a.cs p.cs" "resident p.cw $T/cw.txt" "carry p.ns -> p.cs" \
+    "phase pass 4" "program p $CHX/${name}_r.chx r=4 c=256" "table p.x $T/x.txt 8 span" "share a.cs p.cs" "resident p.cw $T/cw.txt" "carry p.ns -> p.cs" \
     "steps" "answer a.y" "answer p.y" > "$T/$name.session"
   check "$name" "$T/$name.session"
 done
@@ -43,21 +43,21 @@ rows 16 128 3 > "$T/q.txt"; rows 16 128 5 > "$T/k.txt"; rows 8 256 13 > "$T/v.tx
 awk 'BEGIN { x = 19; for (t = 0; t < 8; t++) { for (h = 0; h < 2; h++) { x = (x * 1103515245 + 12345) % 2147483648; g = 0.5 + 0.5 * x / 2147483648; for (j = 0; j < 128; j++) printf "%s%.6f", (h || j ? " " : ""), g } printf "\n" } }' > "$T/g.txt"
 awk '{ printf "%s%s", (NR % 2 ? "" : " "), $0; if (NR % 2 == 0) printf "\n" }' "$T/q.txt" > "$T/q2.txt"; awk '{ printf "%s%s", (NR % 2 ? "" : " "), $0; if (NR % 2 == 0) printf "\n" }' "$T/k.txt" > "$T/k2.txt"
 printf '%s\n' "program a $CHX/delta_step1.chx nk=2" "resident a.s $T/s0.txt" "table a.q $T/q2.txt 8" "table a.k $T/k2.txt 8" "table a.v $T/v.txt 8" "table a.g $T/g.txt 8" "table a.bt $T/bt.txt 8" "carry a.so -> a.s" \
-  "phase pass 4" "program p $CHX/delta_step1_r4.chx nk=2" "share a.s p.s" "table p.q $T/q2.txt 8 span" "table p.k $T/k2.txt 8 span" "table p.v $T/v.txt 8 span" "table p.g $T/g.txt 8 span" "table p.bt $T/bt.txt 8 span" "carry p.so -> p.s" \
+  "phase pass 4" "program p $CHX/delta_step1_r.chx r=4 nk=2" "share a.s p.s" "table p.q $T/q2.txt 8 span" "table p.k $T/k2.txt 8 span" "table p.v $T/v.txt 8 span" "table p.g $T/g.txt 8 span" "table p.bt $T/bt.txt 8 span" "carry p.so -> p.s" \
   "steps" "answer a.y" "answer p.y" > "$T/delta.session"
 check delta_step1 "$T/delta.session"
 }
 all
-# mutants of the generated kernels: each must turn one of the checks above into a failure
+# mutants of the pass kernels: each must turn one of the checks above into a failure
 mutant() { # name, file, text, what replaces it
   mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"
   if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi
   keep=$fail; out=$(CHX=$T/chx; fail=0; all); fail=$keep
   case "$out" in *FAIL*) echo "ok   the mutant is killed: $1" ;; *) echo "FAIL the mutant survives: $1"; fail=1 ;; esac
 }
-mutant "a pass's second token reads the first's key" delta_step1_r4.chx 'let kb1  = load k\[1 \* nk' 'let kb1  = load k[0 * nk'
-mutant "a pass's state written from the token before the last" delta_step1_r4.chx 'store sn3 -> so' 'store sn2 -> so'
-mutant "a pass's window after it one row early" conv_step_r4.chx 'let n0 = load x\[1, ' 'let n0 = load x[0, '
-mutant "the PLE's pass's last token's third tap a row early" conv_step_d3_r4.chx 'let d3r = load x\[0, ' 'let d3r = load cs[8, '
+mutant "every token of a pass reads the first's key" delta_step1_r.chx 'let kb = load k\[t \* nk' 'let kb = load k[0 * nk'
+mutant "a pass's state not moved by its tokens' values" delta_step1_r.chx 'let sx = sg + u' 'let sx = sg + (u * 0.0)'
+mutant "a pass's window carried in the wrong order" conv_step_r.chx 'yield c1, c2, xt' 'yield c2, c1, xt'
+mutant "the PLE's pass's third tap a row late" conv_step_d3_r.chx 'let d  = &c6 \* wc' 'let d  = \&c7 * wc'
 if [ $fail -ne 0 ]; then echo "FAIL qwen4_rec"; exit 1; fi
 echo "qwen4_rec: ok"

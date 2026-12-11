@@ -38,8 +38,10 @@ fn bytes_cap() -> [] int {
     return 536870912;
 }
 
+// The host's numbers: a pass's choice of positions keeps the indexer's group scores twice and its mask, PB x T / 2 and more a full layer, 47 million over the ten at
+// 256 tokens and 32,768 positions (docs/qwen4.md section 22.8), which 32 million with the rest did not hold
 fn floats_cap() -> [] int {
-    return 32000000;
+    return 128000000;
 }
 
 fn usage[&i](io: &!i Io) -> [err_write] int {

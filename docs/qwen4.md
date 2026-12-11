@@ -815,8 +815,8 @@ Section 20.1 found two limits past 16, and the design removes each:
   * The expert outputs: grouping (22.3) replaces them.
   * The embedding rows: each is a table bound `by Qcur.y $b`, one buffer a token. A new kernel, **`emb_pick_rows`**, reads the pass's ids and picks the rows itself, as P1 moved the experts' choice into the kernel: grid over the `PB` tokens and the row's tiles, `pick r under V from ids[b]`, and the row `r` of the resident `emb.f16`. One launch with three buffers, at any `PB`, and the per-token tables of the pass go.
 * **The server's line is at most 1 MiB**, about 18 tokens of PLE rows as text. `line_cap` becomes `64 + PB x 28 x 2,049` and a margin: 14.7 MB at 256 tokens, inside the 512 MiB byte pool. The text costs the host time; at 256 tokens it is reckoned in 22.5, and sending the rows another way is a design of its own if that measure asks for one.
-* **The kernels written for `PB`**: the three recurrences at `R` = 256 (`scripts/gen-qwen4-kernels.sh` makes them for any `R`; section 20 ran 32 and 64), and the full layers' attention and masks at 256 rows (Kolibri's `_pb` forms take the rows as a grid axis).
-* **Memory.** A pass's activations grow 16 times, and the memory is already full while the server runs (33.5 GB wired, 20.3). P8a measures the server's footprint at 16, 64, 128 and 256 before anything else is built on it.
+* **The kernels written for `PB`**: the three recurrences at `R` = 256 (`scripts/gen-qwen4-kernels.sh` makes them for any `R`; section 20 ran 32 and 64), and the full layers' attention and masks at 256 rows (Kolibri's `_pb` forms take the rows as a grid axis). **[Corrected 2026-12-11, found building P8a: the recurrences written a token at a time are 4,100 to 4,400 lines at 256, and Metal took 52 s to compile one. They are now one kernel each for any `R`, a loop over the tokens that carries the state (22.8). The attention forms already took the rows as a constant.]**
+* **Memory.** A pass's activations grow 16 times, and the memory is already full while the server runs (33.5 GB wired, 20.3). P8a measures the server's footprint at 16, 64, 128 and 256 before anything else is built on it. **[Measured, 22.8: 25 GB at 16, 37 GB at 128 and 50 GB at 256, which swaps on this 64 GiB machine.]**
 
 **And first, whether larger passes are right.** At 32 and 64 the greedy answers differed from 16's from the first token (20.3); it is not known whether that is a near tie or an error. P8a compares the logits of the first new token after a prompt read in passes of 16, 32, 64 and 256 with the logits after the same prompt read in steps. They must agree within the bound of 17.2 (the sums' order), and the top token must be the same where the top two are further apart than that.
 
@@ -875,3 +875,49 @@ For each layer of a pass, after the router (`moe_soft_b`, which writes `idx` and
 * The indexer's choice on the device (section 19), unless P8a's measure asks for it.
 * An expert's rows read from memory once a pass: 22.1 shows the reads are not the bound.
 * Passes of other sizes than 16 and 256 tuned. 128 is measured in P8a if 256 does not fit in memory.
+
+### 22.8 P8a built and measured **[measured, 2026-12-11, M4 Max with 64 GiB, load average 0.7 to 2.3]**
+
+**What was built:**
+
+* **`emb_pick_rows`**: the pass's embedding rows in one launch, as 22.2 says. For it, `pick`'s element may now be affine in the grid's indices, `pick p under nv from ids[b]` (`docs/chx.md`). An element that reads another picked index is refused (rule `offset`), and an element past the parameter over the grid (rule `bounds`); both have fixtures in `tests/reject/`. The kernel's matrix is a resident `emb.f16`, and the Metal session gives that resident the buffer of the step's table of the same file, so the 1 GB embedding is held once.
+* **The recurrences as loops**: `conv_step_r.chx`, `conv_step_d3_r.chx` and `delta_step1_r.chx` take `r` as a constant and carry the window or the state through `for t in 0 .. r with ...`. On the interpreter they answer the unrolled forms byte for byte at `R` = 16, and `tests/qwen4_rec.sh` holds them to the steps with four new mutants. The six generated files and their goldens are gone; `scripts/gen-qwen4-kernels.sh` writes the four expert kernels only.
+  * The window's carries shift by one each token (`yield c1, c2, x`). The Metal, CUDA and HIP lowering refused any carry that reads another carry's register. It now assigns them in order, and refuses only a source carry earlier in the list, which would already be overwritten.
+  * On Metal the loop forms round some sums differently from the step kernels: they are within 2e-7 on the toy, where the unrolled forms were exact. The step kernel's sum is one expression, which the Metal compiler may contract into fused multiply-adds as it likes; the loop keeps the intermediates.
+* **The expert outputs past 16 tokens** go through two `rows_cat` launches, 16 rows a block and then the blocks (`rows_cat2` and `rows_cat8` added to `scripts/gen-kolibri-kernels.sh`). `PB` must then be a multiple of 16.
+* **The line caps**: the server's pass line and the stdin session's line are 16 MiB (22.2's 14.7 MB at 256 tokens and a margin).
+* **The server's host numbers are 128 million (512 MB).** At 256 tokens the pass's choice of positions holds the indexer's group scores twice and a mask, about 4.7 million numbers a full layer, 47 million over the ten. The old 32 million refused to open the session.
+
+**Right: passes of every size answer the steps' first token** [measured]. The first 700 ids of the 2,539-token prompt are driven through the standalone Metal session, in steps and in passes (`qwen4_gpu drive` and `drive-pass`, 1,024 positions). The table compares the logits of the first new token with the steps'. The new id is 11 in every row, with a top logit of 19.88 and the top two 1.216 apart.
+
+| reading | largest logit difference | mean difference | the session's peak footprint |
+|---|---|---|---|
+| passes of 16, main's kernels | 0.0016 | 0.0002 | 24.9 GB |
+| passes of 16 | 1.46 | 0.195 | 24.9 GB |
+| passes of 32 | 1.46 | 0.195 | 26.7 GB |
+| passes of 64 | 0.0034 | 0.0004 | 30.3 GB |
+| passes of 128 | 2.1e-5 | 3e-6 | 37.5 GB |
+| passes of 256 | 0.0034 | 0.0004 | 51.9 GB |
+
+* **The 1.46 at 16 and 32 is a near tie that fell the other way, not an error.** Bisected by kernel: with the old PLE convolution it is 0.0016, as on main, and with only the new `conv_step_d3_r` it is 1.46.
+* That kernel alone on the Metal device answers the interpreter within 9e-8.
+* Over the first 240 tokens, passes of 16 with the new kernels stay within 2.3e-4 of passes of 16 with the old ones (6e-5 or less but in one pass). At token 247 the difference jumps to 0.39 in one token and stays. A wrong kernel would differ from the first full window, at token 9. A discrete choice tipped by the last bits does this, most likely a router's eighth expert.
+* So 17.2's bound "to the sums' order" is not a bound on the logits: one tipped choice moves every later state. What holds is the top token wherever the top two are far apart, here 1.2. The greedy texts below differ the same way.
+
+**The server** [measured]: the 24,486-token prompt three times, and 64 greedy tokens after the 2,539-token prompt read before.
+
+| passes of | prompt tok/s (three runs) | 64 steps | footprint after | the greedy texts |
+|---|---|---|---|---|
+| 16 (P7a, main) | 125 | 19.4 s | 25 GB | — |
+| 16 | 126.3, 126.1, 125.5 | 19.4 s | 25 GB | 683: main's; 2,539: "-" for main's "*" (20.3's near tie) |
+| 128 | 139.1, 139.8, 139.7 | 20.1 s | 37 GB | 683: 16's; 2,539: 16's for 104 characters, then "," for " (`mm`)," |
+| 256 | 108.7, 80.7, 104.1 | 29.0 s | 50 GB, 6.8 GB of swap | 683: "3.1" for 16's "3.9" in its first line |
+
+* **128 is 11% faster than 16** before any grouping: fewer, larger launches.
+* **256 does not fit**: 50 GB on a 64 GiB machine swaps, and the prompt and the steps both slow.
+* **What grows** [reckoned]: the pass's attention gathers each token's own 2,112 keys and values, `gather_kv`'s `ko` and `vo`, 2 x 2,112 x 512 floats a token for each of the ten full layers. That is 86 MB a token, against the 104 MB a token the footprint grows from 16 to 256.
+
+**What this means for P8b** [reckoned]: grouping as 22.3 designs it needs about 256 tokens a pass, 8 rows an expert, and 256 does not fit while every token gathers its own keys. Two ways on:
+
+* **Group at 128**: 4 rows an expert. 22.1 measured 8 rows at 0.67 µs a row and one row at 6.9 µs; 4 rows were not measured.
+* **Make 256 fit first**: the pass's tokens gather one set of keys between them. The positions a pass's tokens choose overlap mostly, since they are neighbours. This is a design of its own: the indexer chooses per token today.

@@ -357,7 +357,7 @@ end
 block pstreams(dst, i)
     if i == 0
         if GEN
-            link Qemb.o -> $dst
+            link Qemb.y -> $dst
         else
             table $dst $X/x0.f32 $NS $F32 span
         end
@@ -425,7 +425,7 @@ block pple()
     program QPn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
     link QPg.gv -> QPn.x
     resident QPn.w $W/ple.nc.f32 $F32
-    program QPc $CHX/conv_step_d3_r${PB}.chx c=${4 * D}
+    program QPc $CHX/conv_step_d3_r.chx r=$PB c=${4 * D}
     link QPn.y -> QPc.x
     share Pc.cs QPc.cs
     resident QPc.cw $W/ple.conv.f32 $F32
@@ -456,7 +456,7 @@ block pattn(i)
         program QA${i}pb $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
         link QH${2 * i}m.y -> QA${i}pb.x
         resident QA${i}pb.w $W/a$i.la.b.f32 $F32
-        program QA${i}cv $CHX/conv_step_r${PB}.chx c=${4 * NK * 128}
+        program QA${i}cv $CHX/conv_step_r.chx r=$PB c=${4 * NK * 128}
         link QA${i}qkv.y -> QA${i}cv.x
         share A${i}cv.cs QA${i}cv.cs
         resident QA${i}cv.cw $W/a$i.la.conv.f32 $F32
@@ -468,7 +468,7 @@ block pattn(i)
         link QA${i}pb.y -> QA${i}gt.b
         resident QA${i}gt.aa $W/a$i.la.aexp.f32 $F32
         resident QA${i}gt.dtb $W/a$i.la.dtb.f32 $F32
-        program QA${i}ds $CHX/delta_step1_r${PB}.chx nk=${2 * NK}
+        program QA${i}ds $CHX/delta_step1_r.chx r=$PB nk=${2 * NK}
         share A${i}ds.s QA${i}ds.s
         link QA${i}sp.qn -> QA${i}ds.q
         link QA${i}sp.kn -> QA${i}ds.k
@@ -599,9 +599,23 @@ block pmlp(i)
         resident QM${i}ed$b.m $W/m$i.zero_d.f32 $F32
         link QM${i}pk.idx -> QM${i}ed$b.sel
     end
-    program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
-    repeat b in 0 .. PB
-        link QM${i}ed$b.mo -> QM${i}ec.y$b
+    # the tokens' rows as one matrix; past 16 tokens in two steps, 16 rows a block and then the blocks (section 22.2: Metal binds 31 buffers to a launch), PB a multiple of 16
+    if PB > 16
+        repeat h in 0 .. PB / 16
+            program QM${i}ec$h $CHX/rows_cat16.chx n=$D bn=$BN
+        end
+        repeat b in 0 .. PB
+            link QM${i}ed$b.mo -> QM${i}ec${b / 16}.y${b - b / 16 * 16}
+        end
+        program QM${i}ec $CHX/rows_cat${PB / 16}.chx n=${16 * D} bn=$BN
+        repeat h in 0 .. PB / 16
+            link QM${i}ec$h.o -> QM${i}ec.y$h
+        end
+    else
+        program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
+        repeat b in 0 .. PB
+            link QM${i}ed$b.mo -> QM${i}ec.y$b
+        end
     end
     program QM${i}sg $CHX/matmul_mx8_pass.chx m=$PB n=$EH k=$D bm=$PBM
     link QH${2 * i + 1}m.y -> QM${i}sg.x
@@ -706,18 +720,14 @@ if SAVE
 end
 if PASS
     phase pass $PB
-    # GEN=1: the request's PB ids pick the embedding's rows, a program a token, and its PB rows of PE n-gram numbers follow
+    # GEN=1: the request's PB ids pick the embedding's rows in one launch (section 22.2: the kernel reads token b's id, so a pass of any size is one program and three
+    # buffers; the matrix is the step's table's buffer on the device), and its PB rows of PE n-gram numbers follow
     if GEN
         program Qcur $CHX/copy_rows.chx n=$PB d=1
         input Qcur.x
-        repeat b in 0 .. PB
-            program Qe$b $CHX/emb_streams.chx n=$D r=4
-            table Qe$b.x $W/emb.f16 $V $F16 by Qcur.y $b
-        end
-        program Qemb $CHX/rows_cat${PB}.chx n=${4 * D} bn=$BN
-        repeat b in 0 .. PB
-            link Qe$b.y -> Qemb.y$b
-        end
+        program Qemb $CHX/emb_pick_rows.chx r=$PB nv=$V n=$D s=4
+        link Qcur.y -> Qemb.ids
+        resident Qemb.x $W/emb.f16 $F16
         program Qpe $CHX/copy_rows.chx n=$PB d=$PE
         input Qpe.x
     end

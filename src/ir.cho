@@ -399,7 +399,8 @@ pub fn finish[&m](m: &!m [int], b: int) -> [] int {
     return p;
 }
 
-// A picked index (`pick NAME under N from PARAM[E]`): a fresh index variable, recorded as (variable, N, the parameter's number, E).
+// A picked index (`pick NAME under N from PARAM[E]`): a fresh index variable, recorded as (variable, N, the parameter's number, E), E an affine index over the grid's
+// coordinates (docs/qwen4.md section 22.2: token b's row, picked by ids[b]).
 pub fn pick[&m, &t](m: &!m [int], t: &!t [byte], b: int, n: int, param: int, el: int) -> [] int {
     let v = fresh_lit(m, t, b, "pick", index_ty());
     mem.push(m, m[b + 11], mem.rec4(m, v, n, param, el));
@@ -409,4 +410,16 @@ pub fn pick[&m, &t](m: &!m [int], t: &!t [byte], b: int, n: int, param: int, el:
 // The picked indices of a program: records (variable, extent, parameter, element).
 pub fn p_picks[&m](m: &!m [int], p: int) -> [] int {
     return m[p + 11];
+}
+
+// Whether variable v is one of program p's picked indices.
+pub fn is_pick[&m](m: &!m [int], p: int, v: int) -> [] bool {
+    var i = 0;
+    while i < mem.size(m, m[p + 11]) {
+        if m[mem.get(m, m[p + 11], i)] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
 }

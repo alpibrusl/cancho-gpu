@@ -99,7 +99,7 @@ EOF
     } > "$D/$name.chx"
   done
 done
-for B in 4 16; do
+for B in 2 4 8 16; do
   {
     echo "// Written by scripts/gen-kolibri-kernels.sh: do not edit. $B rows of n as one matrix (docs/kolibri.md section 20): what each of a pass's tokens computed alone (its embedding row,"
     echo "// its experts' sum), for the kernels that take the pass's rows together. bn columns a threadgroup."

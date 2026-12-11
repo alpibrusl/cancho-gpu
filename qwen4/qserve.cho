@@ -95,9 +95,11 @@ pub fn c_pass() -> [] int {
     return 25;
 }
 
-// The longest line the sessions read (device/msession.cho's `line_cap`, and the CPU session's).
+// The longest pass line the server writes. The servers hand the session their lines in the process (`msession.ask`); it is the stdin session's cap too
+// (device/msession.cho's `line_cap`): it is 16 MiB, a pass of 256 tokens of the real model's id and 2,048 PLE numbers each (64 + 256 x 28 x 2,049 bytes, 14.7 MB) and a
+// margin (docs/qwen4.md section 22.2). The line is held in its own part of the text pool, which `passes` sets aside.
 fn line_cap() -> [] int {
-    return 1048576;
+    return 16777216;
 }
 
 // The pass's part of the server, when the session is open: the stride of its phase `pass`, and a line long enough for one. The stride (0 for none), or -1 with a refusal.
