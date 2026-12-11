@@ -1,0 +1,114 @@
+edition 9;
+
+// `resident_main` -- the Metal shim's residency set (docs/qwen4.md section 24), run by tests/advise.sh. Two rounds, each a session of its own: open, compile a kernel,
+// allocate and upload 256 bytes, run the kernel once through the queued path (`cgpu_launch_async`, `cgpu_sync`) and once through `cgpu_launch`, download, close. A
+// line a round: whether each call succeeded, and whether the bytes are what the CPU computes. The second round shows that `cgpu_close` released the set and the next
+// `cgpu_open` made it again. tests/advise.sh runs it with the set and with `CANCHOGPU_NO_RESIDENCY`, and compares the two outputs.
+
+import std.io;
+import metal;
+
+fn digits[&i](io: &!i Io, v: int) -> [io_write] int {
+    if v >= 10 {
+        digits(io, v / 10);
+    }
+    io.write_all(io, "0123456789"[v % 10..v % 10 + 1]);
+    return 0;
+}
+
+// The byte at `k` of round `r` before the kernel, and after the kernel has run `n` times on it.
+fn start(r: int, k: int) -> [] int {
+    return k * 7 + r * 13 & 255;
+}
+
+fn after(r: int, k: int, n: int) -> [] int {
+    var x = start(r, k);
+    var j = 0;
+    while j < n {
+        x = x * 3 + 1 & 255;
+        j = j + 1;
+    }
+    return x;
+}
+
+// One session: the number of calls that failed, and in `ok` whether the bytes are right.
+fn round[&i, &g, &t](io: &!i Io, ffi: &g Ffi("libmetalgpu"), t: &!t [byte], r: int) -> [io_write, ffi("libmetalgpu")] int {
+    var failed = 0;
+    if metal.cgpu_open(ffi) < 0 {
+        failed = failed + 1;
+    }
+    let lib = metal.cgpu_compile(ffi, "#include <metal_stdlib>\nusing namespace metal;\nkernel void bump(device uchar *x [[buffer(0)]], uint k [[thread_position_in_grid]]) { x[k] = (uchar)(x[k] * 3 + 1); }\n");
+    let f = metal.cgpu_function(ffi, lib, "bump");
+    let buf = metal.cgpu_alloc(ffi, 256);
+    if lib < 0 || f < 0 || buf < 0 {
+        failed = failed + 1;
+    }
+    var k = 0;
+    while k < 256 {
+        t[k] = byte_of(start(r, k));
+        k = k + 1;
+    }
+    if metal.cgpu_upload(ffi, buf, t[0..256]) < 0 {
+        failed = failed + 1;
+    }
+    if metal.cgpu_arg(ffi, buf) < 0 || metal.cgpu_launch_async(ffi, f, 1, 1, 256) < 0 || metal.cgpu_sync(ffi) < 0 {
+        failed = failed + 1;
+    }
+    if metal.cgpu_arg(ffi, buf) < 0 || metal.cgpu_launch(ffi, f, 1, 1, 256) < 0 {
+        failed = failed + 1;
+    }
+    if metal.cgpu_download(ffi, buf, t[256..512]) < 0 {
+        failed = failed + 1;
+    }
+    var right = 1;
+    k = 0;
+    while k < 256 {
+        if int_of(t[256 + k]) != after(r, k, 2) {
+            right = 0;
+        }
+        k = k + 1;
+    }
+    if metal.cgpu_close(ffi) < 0 {
+        failed = failed + 1;
+    }
+    io.write_all(io, "round ");
+    digits(io, r);
+    io.write_all(io, " failed ");
+    digits(io, failed);
+    io.write_all(io, " right ");
+    digits(io, right);
+    io.write_all(io, "\n");
+    return failed + 1 - right;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(net);
+    release(clock);
+    release(fs);
+    release(args);
+    let gpu = narrow(ffi, "libmetalgpu");
+    var status = 0;
+    borrow mut heap as &!h in {
+        var tb = box_slice(h, 512, byte_of(0));
+        borrow mut tb as &!tr in {
+            let t = contents(tr);
+            borrow mut io as &!i in {
+                borrow gpu as &g in {
+                    status = round(i, g, t, 1) + round(i, g, t, 2);
+                }
+            }
+        }
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(gpu);
+    if status != 0 {
+        return 1;
+    }
+    return 0;
+}

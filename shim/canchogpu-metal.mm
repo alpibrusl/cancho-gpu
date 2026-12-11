@@ -53,8 +53,47 @@ static struct {
     int fresh;
     /* The last command buffer committed, which `cgpu_sync` waits for. */
     id<MTLCommandBuffer> last;
+    /* Every buffer of the session, kept resident (docs/qwen4.md section 24): an `id<MTLResidencySet>` where the system has them
+     * (macOS 15), else nil. `set_changed`: a buffer was added since the set was last committed. */
+    id set;
+    int set_changed;
     char error[4096];
 } g;
+
+/* The CANCHOGPU_* switches, read once (docs/qwen4.md section 21.7): `getenv` in every launch and wait was 1.5 % of a step. They are read at the open, or at the first launch, wait or
+ * overlap, so a variable set after that is not seen; they are all set before the program starts. */
+static struct {
+    int ready;
+    int serial, no_overlap, no_residency, profile, profile2;
+    const char *skip, *noop;
+} env;
+
+static void env_load(void) {
+    if (env.ready) {
+        return;
+    }
+    const char *p = getenv("CANCHOGPU_PROFILE");
+    env.serial = getenv("CANCHOGPU_SERIAL") != NULL;
+    env.no_overlap = getenv("CANCHOGPU_NO_OVERLAP") != NULL;
+    env.no_residency = getenv("CANCHOGPU_NO_RESIDENCY") != NULL;
+    env.profile = p != NULL;
+    env.profile2 = p != NULL && p[0] == '2';
+    env.skip = getenv("CANCHOGPU_SKIP");
+    env.noop = getenv("CANCHOGPU_NOOP");
+    env.ready = 1;
+}
+
+/* Before a command buffer is committed: if buffers were added to the set, commit it and ask for residency, so the first commit after a
+ * session's open makes all its buffers resident at once (docs/qwen4.md section 24.2). */
+static void set_commit(void) {
+    if (g.set && g.set_changed) {
+        if (@available(macOS 15.0, *)) {
+            [(id<MTLResidencySet>)g.set commit];
+            [(id<MTLResidencySet>)g.set requestResidency];
+        }
+        g.set_changed = 0;
+    }
+}
 
 static int64_t fail(const char *what, const char *detail) {
     snprintf(g.error, sizeof g.error, "%s%s%s", what, detail ? ": " : "", detail ? detail : "");
@@ -98,7 +137,23 @@ int64_t cgpu_open(void) {
         if (!g.queue) {
             return fail("no command queue", "newCommandQueue returned NULL");
         }
-    
+
+        /* One residency set for the session, attached to the queue (section 24.2). CANCHOGPU_NO_RESIDENCY: none, as before (a control). */
+        env_load();
+        if (@available(macOS 15.0, *)) {
+            if (!env.no_residency) {
+                NSError *e = nil;
+                id<MTLResidencySet> set = [g.device newResidencySetWithDescriptor:[[MTLResidencySetDescriptor alloc] init] error:&e];
+                if (!set) {
+                    g.queue = nil;
+                    g.device = nil;
+                    return fail("no residency set", e ? [[e localizedDescription] UTF8String] : "newResidencySetWithDescriptor returned NULL");
+                }
+                [g.queue addResidencySet:set];
+                g.set = set;
+                g.set_changed = 0;
+            }
+        }
         return 0;
     }
 }
@@ -196,7 +251,13 @@ int64_t cgpu_alloc(int64_t bytes) {
         if (!buffer) {
             return fail("cgpu_alloc", "failed to allocate buffer");
         }
-    
+        if (g.set) {
+            if (@available(macOS 15.0, *)) {
+                [(id<MTLResidencySet>)g.set addAllocation:buffer];
+                g.set_changed = 1;
+            }
+        }
+
         g.buffers[g.n_buffers] = buffer;
         g.sizes[g.n_buffers] = bytes;
         return g.n_buffers++;
@@ -330,28 +391,6 @@ int64_t cgpu_arg_at(int64_t buf, int64_t offset) {
 /* Encode a dispatch into the pending command buffer, without waiting: a token's
  * hundreds of kernels then cost one commit instead of one each. Metal orders
  * dispatches that use the same buffers; `cgpu_sync` commits and waits. */
-/* The CANCHOGPU_* switches, read once (docs/qwen4.md section 21.7): `getenv` in every launch and wait was 1.5 % of a step. They are read at the first launch, wait or
- * overlap, so a variable set after that is not seen; they are all set before the program starts. */
-static struct {
-    int ready;
-    int serial, no_overlap, profile, profile2;
-    const char *skip, *noop;
-} env;
-
-static void env_load(void) {
-    if (env.ready) {
-        return;
-    }
-    const char *p = getenv("CANCHOGPU_PROFILE");
-    env.serial = getenv("CANCHOGPU_SERIAL") != NULL;
-    env.no_overlap = getenv("CANCHOGPU_NO_OVERLAP") != NULL;
-    env.profile = p != NULL;
-    env.profile2 = p != NULL && p[0] == '2';
-    env.skip = getenv("CANCHOGPU_SKIP");
-    env.noop = getenv("CANCHOGPU_NOOP");
-    env.ready = 1;
-}
-
 static double prof_ns[4096];
 static int64_t prof_n[4096];
 int64_t cgpu_prof_dump(void);
@@ -418,6 +457,7 @@ int64_t cgpu_launch_async(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
             /* Per-kernel breakdown: run each launch in a buffer of its own and
              * add up its GPU time by function. Slower than the real schedule. */
             [g.enc endEncoding];
+            set_commit();
             [g.cmd commit];
             [g.cmd waitUntilCompleted];
             if (check_cmd(g.cmd, "cgpu_launch_async") < 0) { g.cmd = nil; g.enc = nil; return -1; }
@@ -459,6 +499,7 @@ int64_t cgpu_flush(void) {
             return 0;
         }
         [g.enc endEncoding];
+        set_commit();
         [g.cmd commit];
         g.last = g.cmd;
         g.cmd = nil;
@@ -490,7 +531,9 @@ int64_t cgpu_sync(void) {
         int64_t ns = (int64_t)(([g.last GPUEndTime] - [g.last GPUStartTime]) * 1e9);
         if (env.profile) {
             double wall = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-            fprintf(stderr, "sync: waited %.3f ms, last buffer gpu %.3f ms, %ld launches, %ld barriers\n", wall, ns / 1e6, g.n_launch, g.n_barrier);
+            /* sched: the time the OS kernel took to schedule the buffer (kernelStartTime to kernelEndTime; docs/qwen4.md section 23.8) */
+            double sched = ([g.last kernelEndTime] - [g.last kernelStartTime]) * 1e3;
+            fprintf(stderr, "sync: waited %.3f ms, last buffer gpu %.3f ms, %ld launches, %ld barriers, sched %.3f ms\n", wall, ns / 1e6, g.n_launch, g.n_barrier, sched);
         }
         g.last = nil;
         g.n_launch = 0;
@@ -544,6 +587,7 @@ int64_t cgpu_launch(int64_t fn, int64_t gx, int64_t gy, int64_t threads) {
         [computeEncoder endEncoding];
     
         // Commit and wait for completion
+        set_commit();
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
         if (check_cmd(commandBuffer, "cgpu_launch") < 0) {
@@ -635,6 +679,16 @@ int64_t cgpu_close(void) {
         return 0;
     }
     
+    // The residency set first: its allocations removed, detached from the queue, released (docs/qwen4.md section 24.2)
+    if (g.set) {
+        if (@available(macOS 15.0, *)) {
+            [(id<MTLResidencySet>)g.set removeAllAllocations];
+            [(id<MTLResidencySet>)g.set commit];
+            [g.queue removeResidencySet:(id<MTLResidencySet>)g.set];
+        }
+        g.set = nil;
+        g.set_changed = 0;
+    }
     // Release all resources
     for (int64_t i = 0; i < g.n_buffers; i++) {
         g.buffers[i] = nil;
