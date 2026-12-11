@@ -1088,7 +1088,7 @@ A pass sends a layer group's launches as one command buffer at each of its ten c
 
 * **At 256, each pass buffer waits about 30 ms in the OS driver before the GPU starts it.** That is 29 s over the prompt, most of the 48 s.
 * What the driver does in that time is not measured. Making the buffers' memory resident is the likely work: it grows with the memory a buffer touches, and macOS lets the GPU's wired memory shrink and grow (`iogpu.dynamic_lwm` is 1 on this machine). Another process held 8 GB during these runs (a virtual machine of another session).
-* **The other 18 s are the host's**, between the waits: choosing the positions, the line's text, the n-gram rows. Not located.
+* ~~**The other 18 s are the host's**, between the waits: choosing the positions, the line's text, the n-gram rows. Not located.~~ Corrected by 24.5: the other 18 s are not in the request. The wall above is curl's, from a server just started. The server binds its port before it loads, so curl's connection waits while the server sets up the session, and that setup takes about 29 s at 256 and 11.5 s at 128.
 * In the standalone session (its driver in another process), the waits beyond the GPU's time are 20 to 25 ms a pass buffer at both sizes. The 18 s and the standalone's gap are not explained here.
 
 **What follows** [reckoned]:
@@ -1111,8 +1111,8 @@ The probe changed only the shim. Behind a switch, `cgpu_alloc` added each new bu
 | 128 | every buffer | 184.9 s | 121.3 s | 62.5, 61.9, 0.1 ms | 0 |
 
 * **The set removes the scheduling wait.** At 256 it fell from 31.6 ms to 1.1 ms a pass buffer, and the prompt from 240 to 197 s, 18 % faster.
-* **256 is still slower than 128** by 12 s, with this machine loaded (a load average of 4.1 against 23.8's 2.5). That is the host's part of 23.8, which the set does not touch.
-* Not measured: what the set costs at the session's open (one commit for each of the session's buffers), and whether it matters to other processes that 30 GB stays resident.
+* **256 is still slower than 128** by 12 s, with this machine loaded (a load average of 4.1 against 23.8's 2.5). That is the host's part of 23.8, which the set does not touch. (24.5: it is the server's setup before the first request, not the reading.)
+* Not measured: what the set costs at the session's open (one commit for each of the session's buffers), and whether it matters to other processes that 30 GB stays resident. (24.5 measured the first: the open takes as long with the set as without. The second is still not measured.)
 
 ### 24.2 The design
 
@@ -1135,10 +1135,33 @@ All of it is in `shim/canchogpu-metal.mm`. Nothing in cancho changes: the shim's
 * **Done when** the above hold and, on the server, the load printed:
   * a pass buffer at 256 is scheduled in under 2 ms on average;
   * the 24k prompt at 256 is read faster with the set than with `CANCHOGPU_NO_RESIDENCY`, three runs each, in alternation;
-  * the server's time to be ready is measured with and without the set.
+  * the server's time to be ready is measured with and without the set. (Corrected in place after 24.5: the server binds its port before it loads and sets up the session (`qwen4/serve-metal-main.cho`, `run`), and prints "listening" after. A connection made in between waits. So the setup is the first request's wall time, less the time the server logs for the request, which starts when the request is handled.)
 
 ### 24.4 What it will not be
 
 * Several sets, or a set per phase: one set for the session.
 * Removing buffers from the set before close: a session frees nothing before it closes.
-* The host's part of 23.8 (the 12 to 18 s by which 256 is still slower than 128). That is the next measure after this, with the server's main thread sampled at both sizes.
+* The host's part of 23.8 (the 12 to 18 s by which 256 is still slower than 128). That is the next measure after this, with the server's main thread sampled at both sizes. (24.5 placed it: it is the server's setup of the session, before its first request, not the reading of the prompt.)
+
+### 24.5 Results **[measured, 2026-12-11, M4 Max with 64 GiB, load average 2.7 to 4.2]**
+
+Built as 24.2 says: `shim/canchogpu-metal.mm` alone; `tests/advise.sh` gained the shim's own case (`tests/resident_main.cho`).
+
+**Answers.** The standalone session's first-token answer after 700 ids (22.8's method), at 128 and at 256 tokens a pass, with the set and with `CANCHOGPU_NO_RESIDENCY`: the same bytes, and the same bytes as 23.7's runs. The new id is 11 in all four.
+
+**The server, the 24,484-token prompt at 256 tokens a pass,** three runs each, in alternation, with the set first. The request's time is the one the server logs, from when it handles the request. Wall is curl's time for the first request, made as soon as the port is bound, so it also waits for the server's setup:
+
+| run | the set | wall | the request | wall less the request | a pass buffer: wait, GPU, scheduling | swap-ins |
+|---|---|---|---|---|---|---|
+| 1 | every buffer | 201.3 s | 171.0 s | 30.3 s | 122.6, 121.9, **0.2 ms** | 36 |
+| 1 | none | 227.8 s | 198.9 s | 28.9 s | 151.0, 121.9, **28.6 ms** | 252 |
+| 2 | every buffer | 199.0 s | 170.3 s | 28.7 s | 122.4, 121.8, **0.2 ms** | 0 |
+| 2 | none | 228.6 s | 199.7 s | 28.9 s | 152.3, 122.0, **29.8 ms** | 12 |
+| 3 | every buffer | 200.6 s | 172.0 s | 28.7 s | 123.2, 122.5, **0.2 ms** | 180 |
+| 3 | none | 232.5 s | 203.3 s | 29.1 s | 154.7, 122.4, **31.8 ms** | 16 |
+| (128) | every buffer | 182.2 s | 170.7 s | 11.5 s | 62.6, 62.0, 0.2 ms | 8 |
+
+* **Done when holds.** A pass buffer at 256 is scheduled in 0.2 ms with the set, against 30 ms without. The prompt is faster with the set in all three pairs: 200.3 s against 229.6 s on average, 13 % less wall; the request alone takes 171 s against 201 s, 15 % less.
+* **The setup costs the same with the set.** Wall less the request is 29.2 s with the set and 29.0 s without, on average. The server binds its port 1.8 to 2.3 s after it starts, with the set or without. So the server is ready about 31 s after it starts at 256 and 13 s at 128, with the set or without.
+* **With the set, 256 reads the prompt as fast as 128:** 171 s against 170.7 s for the request. What still makes 256 slower is the server's setup: 29 s against 11.5 s. That is 23.8's 18 s, now placed (corrected there). *[measured as a difference only: what in the setup grows with the pass size is not measured. Timing the parts of `msession.setup` at both sizes is the next measure.]*
+* The swap-ins are a few hundred pages at most, in both rows: nothing swaps in a way that counts.
