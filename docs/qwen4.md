@@ -1165,3 +1165,65 @@ Built as 24.2 says: `shim/canchogpu-metal.mm` alone; `tests/advise.sh` gained th
 * **The setup costs the same with the set.** Wall less the request is 29.2 s with the set and 29.0 s without, on average. The server binds its port 1.8 to 2.3 s after it starts, with the set or without. So the server is ready about 31 s after it starts at 256 and 13 s at 128, with the set or without.
 * **With the set, 256 reads the prompt as fast as 128:** 171 s against 170.7 s for the request. What still makes 256 slower is the server's setup: 29 s against 11.5 s. That is 23.8's 18 s, now placed (corrected there). *[measured as a difference only: what in the setup grows with the pass size is not measured. Timing the parts of `msession.setup` at both sizes is the next measure.]*
 * The swap-ins are a few hundred pages at most, in both rows: nothing swaps in a way that counts.
+
+## 25. The server's setup, timed (measured 2026-12-11; the design written before the code)
+
+What it is for: 24.5 found that with the residency set, 256 tokens a pass reads the 24k prompt as fast as 128, and that what still makes 256 slower is the server's setup before its first request: about 29 s against 11.5 s. This section says where that time goes, and how the setup stops growing with the pass size.
+
+### 25.1 Where the time goes **[measured, M4 Max with 64 GiB; a scratch copy of the server with timers in `run` and in the shim, not committed]**
+
+The server's `run` (`qwen4/serve-metal-main.cho`), timed step by step, the weights already in the page cache, two runs at each size:
+
+| passes of | to "listening" | `qserve.load` | `session.open` | `msession.setup` | the rest |
+|---|---|---|---|---|---|
+| 128 | 12.6, 13.6 s | 0.15 s | 1.4 s | 9.1, 10.1 s | under 5 ms |
+| 256 | 30.5, 31.1 s | 0.15 s | 4.3 s | 24.1, 24.8 s | under 5 ms |
+
+(A first run after other work read the weights from disk: `msession.setup` took 20.8 s at 128 and 41.4 s at 256.)
+
+**What `msession.setup` spends it on.** The shim's calls in it, timed in the shim, total 2.0 s at 128 and 2.0 s at 256:
+
+| passes of | compiles | allocations | the weights' uploads (22.6 GB) | zeroed buffers |
+|---|---|---|---|---|
+| 128 | 361, 13 ms | 15,952, 90 ms | 2,150 calls, 1.3 to 1.7 s | 30, 61 ms |
+| 256 | 617, 22 ms | 26,512, 207 ms | 2,150 calls, 1.6 s | 30, 63 ms |
+
+The rest is cancho's own loops. A sample of the server at 256 has 78 % of `msession.setup`'s time in the function's own code, calling nothing. The session's sizes explain it:
+
+| passes of | programs | parameters | links | resident lines | tables | carries |
+|---|---|---|---|---|---|---|
+| 128 | 13,547 | 89,569 | 35,444 | 39,879 | 261 | 122 |
+| 256 | 24,107 | 167,009 | 66,484 | 75,719 | 261 | 122 |
+
+* **For each parameter, `msession.setup` looks through every link and every resident line** for the ones that name it. That is 89,569 × 75,323 ≈ 6.7e9 steps at 128, and 167,009 × 142,203 ≈ 2.4e10 at 256.
+* **For each resident line, it looks through every earlier one** for one that sent the same buffer: 8e8 steps at 128, 2.9e9 at 256.
+* **`session.open`'s growth** is one search: 76 % of its samples at 256 are a function that walks the list of programs comparing names, then finds the parameter by name. That is a program looked up by its name for each line that names one, through 24,107 programs. *[read from the disassembly; the function's shape is `find` in `src/phase.cho`, and `prog_index` in `src/session.cho` is another of the same kind.]*
+
+### 25.2 The probe **[measured, a scratch worktree, not committed]**
+
+The two loops of `msession.setup`, replaced in a scratch copy:
+
+* The links and the resident lines indexed once by (program, parameter): a list of the first parameter's place of each program, and for each parameter of the session the link and the resident line that name it.
+* The resident lines' search of the earlier ones replaced by a mark for each buffer: set for the binary tables first, then as each binary resident line is passed.
+
+| passes of | to "listening", before | after | `msession.setup`, before | after |
+|---|---|---|---|---|
+| 128 | 12.6, 13.6 s | 6.4, 7.2 s | 9.1, 10.1 s | 2.9, 3.6 s |
+| 256 | 30.5, 31.1 s | 9.7, 9.8 s | 24.1, 24.8 s | 3.6, 3.7 s |
+
+* **The answers are unchanged:** the standalone session's first-token answer after 700 ids (22.8's method) is the same bytes as 23.7's runs, at 128 and at 256.
+* **The standalone runs are faster too**, since they set up the same way: 27.2 s to 21.3 s at 128, and 68.6 s to 43.5 s at 256.
+* With only the links and resident lines indexed, `msession.setup` took 6.5 s at 128 and 12.1 s at 256. The search of the earlier lines is the other half.
+* Not in the probe: `session.open`'s search of the programs by name (4.3 s at 256).
+
+### 25.3 The design
+
+* **`device/msession.cho`, `setup`:** the probe's two changes, written for the session file's rules. One link to a parameter is all the session file allows: a parameter is supplied once. The index keeps the last link and the last binary resident line, as the loops did. The type check of a link stays at each parameter that has one. The marks of the buffers are as many as the session's largest buffer number, plus one.
+* **`src/session.cho` and `src/phase.cho`:** the programs' names indexed once, where the session file's programs are known: a table from a name to the program's place, open addressing over the names' bytes. `prog_index` and `phase.find` look in it. The refusals are as now, with the same tags: a name that is not a program is still refused, by the same rule.
+* Nothing else: the compiles, allocations and uploads are 2 s and do not grow with the pass size.
+
+### 25.4 How it is held
+
+* **Answers unchanged:** the gate's session tests, which hold the CPU and mock Metal sessions to their goldens, pass. By hand on the Metal device, the first-token answer at 128 and at 256 is the same bytes as 23.7's runs.
+* **The refusals unchanged:** the session file's refusals (a link to no program, a parameter that is not there, a link between element types that differ) keep their tests and their tags. A new case: a session file in which two programs have names that hash to the same slot reads as it does now.
+* **Done when** the server's time to "listening" at 256 is under 10 s and grows by less than 3 s from 128 to 256, two runs each with the weights in the page cache; and the 24k prompt's wall, from a server just started, is 256's under 128's.
