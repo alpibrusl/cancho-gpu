@@ -836,7 +836,7 @@ pub fn check[&m, &t](m: &!m [int], t: &!t [byte], prog: int, tg: int) -> [] int 
         m[r + 1] = 0;
         m[r + 2] = ir.p_grid3(m, prog) - 1;
     }
-    // a picked index: a number of an f32 parameter the kernel only reads, held to its extent
+    // a picked index: a number of an f32 parameter the kernel only reads, held to its extent; its element, over every instance of the grid, one the parameter has
     let picks = ir.p_picks(m, prog);
     var pk = 0;
     while pk < mem.size(m, picks) {
@@ -845,8 +845,9 @@ pub fn check[&m, &t](m: &!m [int], t: &!t [byte], prog: int, tg: int) -> [] int 
         if ir.param_writable(m, prm) || ir.param_dtype(m, prm) != kinds.f32() {
             diag(m, t, c, "type", text.f1(m, t, "a picked index is read from an F32 parameter the kernel does not write: `$` is not one", ir.param_name(m, prm)));
         }
-        if m[pr + 1] < 1 || m[pr + 3] >= mem.product(m, ir.param_shape(m, prm)) {
-            diag(m, t, c, "bounds", text.f2(m, t, "a picked index is under 1 or more, from an element `$` has: element $", ir.param_name(m, prm), text.num(m, t, m[pr + 3])));
+        let (known, lo, hi) = expr_range(m, t, c, m[pr + 3]);
+        if known && (m[pr + 1] < 1 || lo < 0 || hi >= mem.product(m, ir.param_shape(m, prm))) {
+            diag(m, t, c, "bounds", text.f3(m, t, "a picked index is under 1 or more, from an element `$` has: elements $ .. $", ir.param_name(m, prm), text.num(m, t, lo), text.num(m, t, hi)));
         }
         define(m, c, m[pr], ir.index_ty(), top);
         let r = rng(m, c, m[pr]);

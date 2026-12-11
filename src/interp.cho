@@ -833,17 +833,13 @@ fn first_four[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], at: int,
 
 // Run `prog` over the tensors `globals` (from `inputs`), in place.
 // Answers 0, or -1.
-pub fn execute[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], prog: int, globals: int) -> [] int {
-    let it = new_interp(m, prog, globals);
-    let pid = ir.p_pid(m, prog);
-    let pid2 = ir.p_pid2(m, prog);
-    let pid3 = ir.p_pid3(m, prog);
-    // A picked index is the number its parameter holds, as a whole number held to its extent: under 0 or no number is 0.
-    let picks = ir.p_picks(m, prog);
+// An instance's picked indices: each the number its parameter holds at the instance's element, as a whole number held to its extent (under 0 or no number is 0).
+fn picks[&m, &f](m: &!m [int], fm: &!f [float], it: int, prog: int, globals: int) -> [] int {
+    let ps = ir.p_picks(m, prog);
     var pk = 0;
-    while pk < mem.size(m, picks) {
-        let pr = mem.get(m, picks, pk);
-        let v = fm[m[mem.get(m, globals, m[pr + 2]) + 2] + m[pr + 3]];
+    while pk < mem.size(m, ps) {
+        let pr = mem.get(m, ps, pk);
+        let v = fm[m[mem.get(m, globals, m[pr + 2]) + 2] + eval(m, it, m[pr + 3])];
         var at = 0;
         if v >= float_of(m[pr + 1] - 1) {
             at = m[pr + 1] - 1;
@@ -853,6 +849,14 @@ pub fn execute[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], prog: i
         put(m, it, m[pr], 2, at);
         pk = pk + 1;
     }
+    return 0;
+}
+
+pub fn execute[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], prog: int, globals: int) -> [] int {
+    let it = new_interp(m, prog, globals);
+    let pid = ir.p_pid(m, prog);
+    let pid2 = ir.p_pid2(m, prog);
+    let pid3 = ir.p_pid3(m, prog);
     // Instances are independent by construction, so one after another is
     // faithful, and reproducible.
     var g3 = 0;
@@ -870,6 +874,7 @@ pub fn execute[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], prog: i
                 if pid >= 0 {
                     put(m, it, pid, 2, g);
                 }
+                picks(m, fm, it, prog, globals);
                 // Every instance's tiles are dead once it ends: give the
                 // memory back, so a large grid runs in the space of one.
                 let mark = m[mem.float_slot()];

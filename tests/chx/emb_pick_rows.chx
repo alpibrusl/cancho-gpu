@@ -1,0 +1,18 @@
+// The first rows of r tokens (docs/qwen4.md section 22.2, P8a): token b's row of the embedding x, the row its id ids[b] names, as its s rows of f32, rows s b .. s b + s - 1
+// of y. emb_streams_b.chx with the row picked in the kernel, as section 16's P1 picks the experts: one launch and three buffers at any r, where a table bound a token each took
+// a buffer a token (Metal binds 31) and, in the step, a wait to read the id back.
+algo emb_pick_rows(r, nv, n, s)
+  in  ids: f32[r]
+  in  x:   f16[nv, n]
+  out y:   f32[r * s, n]
+{
+  grid i over s, b over r
+  pick p under nv from ids[b]
+  let a = load x[p, 0 ; 1, n]
+  let c = stage f32 a
+  store c -> y[s * b + i, 0]
+}
+
+schedule emb_pick_rows for apple-m-series { threads 64 }
+schedule emb_pick_rows for nvidia-ada     { threads 64 }
+schedule emb_pick_rows for amd-cdna3      { threads 64 }

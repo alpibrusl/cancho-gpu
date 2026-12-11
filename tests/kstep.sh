@@ -315,7 +315,7 @@ PB=4; PTWL=8; NL=$((NL + 1))
 # the kernels that have as many parameters as a token has experts or a pass has tokens are written by a script: the files are what it writes
 mkdir "$T/gen"; sh scripts/gen-kolibri-kernels.sh "$T/gen"
 genbad=""; for f in "$T"/gen/*.chx; do cmp -s "$f" "tests/chx/$(basename "$f")" || genbad="$genbad $(basename "$f")"; done
-if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 8 ]; then echo "ok   the 8 kernels of scripts/gen-kolibri-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-kolibri-kernels.sh writes:$genbad ($(ls "$T/gen" | wc -l | tr -d ' ') files)"; fail=1; fi
+if [ -z "$genbad" ] && [ "$(ls "$T/gen" | wc -l | tr -d ' ')" = 10 ]; then echo "ok   the 10 kernels of scripts/gen-kolibri-kernels.sh are the files in tests/chx"; else echo "FAIL tests/chx is not what scripts/gen-kolibri-kernels.sh writes:$genbad ($(ls "$T/gen" | wc -l | tr -d ' ') files)"; fail=1; fi
 awk -v PB=$PB -v PTW=$PTWL -v WIN=$WINL -v X="$T/xl" 'BEGIN {
   for (b = 0; b < PB; b++) { printf "0 " > (X "/zpb.f32"); for (c = 0; c < 64; c++) { printf "1 " > (X "/onep.f32"); printf "0 " > (X "/zerop.f32") } }
   for (j = 0; j <= PTW - PB + 1; j++) for (b = 0; b < PB; b++) { p = (j <= PTW - PB) ? j + b : PTW - PB + b; for (c = 0; c < PTW; c++) printf "%s ", ((c <= p && c > p - WIN) ? 0 : -1e9) > (X "/maskp.f32") }

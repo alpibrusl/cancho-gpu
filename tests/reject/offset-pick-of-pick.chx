@@ -1,0 +1,13 @@
+// RULE offset
+// ARGS n=4
+algo k(n)
+  in  w:   f32[8 * n, 4]
+  in  sel: f32[2]
+  out y:   f32[n, 4]
+{
+  pick e under 2 from sel[0]
+  pick f under 8 from sel[e]
+  let a = load w[f * n, 0 ; n, 4]
+  store a -> y
+}
+schedule k for nvidia-ada { threads 32 }

@@ -763,6 +763,8 @@ tests/chx/expert6_down41.chx r=16 b=5 n=2560 k=512 ne=8
 tests/chx/expert2_down41.chx r=4 b=1 n=64 k=32 ne=8 --run
 tests/chx/rows_cat16.chx n=2560 bn=256
 tests/chx/rows_cat4.chx n=64 bn=32 --run
+tests/chx/rows_cat2.chx n=32768 bn=256
+tests/chx/rows_cat8.chx n=64 bn=32 --run
 # S8 (docs/kolibri.md section 23): `gather`, the rows of a tile an index names. gather_kv: an indexed layer's chosen keys and values (a step's 2,240 are the same kernel with more
 # rows; the sizes here are what the emulators run in seconds). gather_spread: indices all over the tile, under 0, past its end and between whole numbers. The pass's attention on
 # keys gathered a row at a time.
@@ -934,13 +936,13 @@ tests/chx/attention_scores_pbs.chx r=3 nkv=2 g=2 t=8 ts=4 d=64 scale=0.125 --run
 tests/chx/attention_pvl_pb.chx r=3 nkv=2 g=2 t=16 cs=4 dw=16 d=64 --run
 tests/chx/matvec_few_f16_b.chx r=3 n=4 k=256 --run
 tests/chx/matvec_few_f16_b.chx r=3 n=1 k=64 --run
-# the recurrences over a pass's tokens (docs/qwen4.md section 17.2b), written by scripts/gen-qwen4-kernels.sh: the model's sizes at 16 tokens, and small runs at the toy's 4
-tests/chx/conv_step_r16.chx c=8192
-tests/chx/conv_step_d3_r16.chx c=8192
-tests/chx/delta_step1_r16.chx nk=32
-tests/chx/conv_step_r4.chx c=512 --run
-tests/chx/conv_step_d3_r4.chx c=512 --run
-tests/chx/delta_step1_r4.chx nk=2 --run
+# the recurrences over a pass's tokens (docs/qwen4.md sections 17.2b and 22.2), a loop over them: the model's sizes at 256 tokens, and small runs at the toy's 4
+tests/chx/conv_step_r.chx r=256 c=8192
+tests/chx/conv_step_d3_r.chx r=256 c=8192
+tests/chx/delta_step1_r.chx r=256 nk=32
+tests/chx/conv_step_r.chx r=4 c=512 --run
+tests/chx/conv_step_d3_r.chx r=4 c=512 --run
+tests/chx/delta_step1_r.chx r=4 nk=2 --run
 # Qwen4's sampler (docs/qwen4.md section 15): the 64 chunks with the largest maxima of 3,880, gathered for the server's draw
 tests/chx/rank_idx.chx nq=485 b=8
 tests/chx/rank_onehot.chx n=3880 k=64 bk=8
@@ -973,3 +975,5 @@ tests/chx/matvec_q4f_rows.chx n=6144 k=16384
 tests/chx/matvec_q4f_rows.chx n=16 k=64 --run
 tests/chx/matmul_q4f_pass.chx m=16 n=16384 k=6144 bm=4
 tests/chx/matmul_q4f_pass.chx m=4 n=32 k=64 bm=2 --run
+tests/chx/emb_pick_rows.chx r=256 nv=248320 n=2048 s=4
+tests/chx/emb_pick_rows.chx r=3 nv=5 n=64 s=4 --run

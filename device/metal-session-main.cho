@@ -84,7 +84,7 @@ fn run[&m, &t, &x, &i, &f, &a, &g](m: &!m [int], t: &!t [byte], fm: &!x [float],
             c = getchar(io);
         }
         if c >= 0 && c != 10 {
-            let r = err.fail(m, t, "session", text.lit(m, t, "a request line is over 1 MiB"));
+            let r = err.fail(m, t, "session", text.lit(m, t, "a request line is over 16 MiB"));
             status = cli.report(m, t, io);
             more = false;
         } else if c < 0 && n == 0 {

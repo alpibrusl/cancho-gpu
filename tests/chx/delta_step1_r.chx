@@ -1,0 +1,42 @@
+// delta_step1.chx over the r tokens of a pass, in order, in one launch (docs/qwen4.md sections 17.2b and 22.2): a threadgroup's br rows of head i's state are read once, carried
+// through the tokens in a loop and written once, after the last (so may be the buffer s is read from). Token t's q, k and g are rows t nk + i, its v, bt and y entries
+// (t nk + i) 128 ..: qkv_split2_b.chx's and gates.chx's rows, token by token. Each token's arithmetic is delta_step1.chx's, in its order. One kernel for any r: the forms written
+// a token at a time (delta_step1_r16, section 17) took Metal 52 s to compile at r = 256.
+algo delta_step1_r(r, nk)
+  in  s:  f32[nk * 128, 128]
+  in  q:  f32[r * nk, 128]
+  in  k:  f32[r * nk, 128]
+  in  v:  f32[r * nk * 128]
+  in  g:  f32[r * nk, 128]
+  in  bt: f32[r * nk * 128]
+  out so: f32[nk * 128, 128]
+  out y:  f32[r * nk * 128]
+  tile br
+{
+  grid i over nk, j over 128 / br
+  let s0 = load s[i * 128 + j * br, 0 ; br, 128]
+  let sn = for t in 0 .. r with s0 {
+    let kb = load k[t * nk + i, 0 ; 1, 128]
+    let qb = load q[t * nk + i, 0 ; 1, 128]
+    let gt = load g[t * nk + i, 0 ; 1, 128]
+    let sg = s0 * gt
+    let p  = &sg * &kb
+    let m  = rowsum p
+    let vt = load v[(t * nk + i) * 128 + j * br ; br]
+    let d  = vt - m
+    let b  = load bt[(t * nk + i) * 128 + j * br ; br]
+    let e  = d * b
+    let z  = zeros f32[br, 128]
+    let kk = z + kb
+    let u  = kk * e
+    let sx = sg + u
+    let yt = &sx * qb
+    store rowsum yt -> y[(t * nk + i) * 128 + j * br]
+    yield sx
+  }
+  store sn -> so[i * 128 + j * br, 0]
+}
+
+schedule delta_step1_r for apple-m-series { threads 256 br 8 }
+schedule delta_step1_r for nvidia-ada     { threads 128 br 32 }
+schedule delta_step1_r for amd-cdna3      { threads 128 br 32 }
