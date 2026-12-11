@@ -80,7 +80,7 @@ pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds
 pmutant "the pass's convolution window not shared" model 'share A${i}cv.cs QA${i}cv.cs' 'resident QA${i}cv.cs $W/a$i.zero_cs.f32 $F32'
 pmutant "the pass's PLE window not shared" model 'share Pc.cs QPc.cs' 'resident QPc.cs $W/ple.zero.f32 $F32'
 pmutant "every token of a pass takes token 0's experts" expert8_gu_fp4_b.chx 'from sel\[b \* 8 + 3\]' 'from sel[3]'
-pmutant "a pass's attention reads the keys for its values" model 'window QA${i}gv.v V$i' 'window QA${i}gv.v K$i'
+pmutant "a pass's attention reads the keys for its values" model 'window QA${i}ap.v V$i' 'window QA${i}ap.v K$i'
 # the indexer's, on a pass whose rows choose (the scale is not among them: every score scaled alike chooses the same groups)
 CHOOSING=1
 pmutant "a pass's indexer queries not rotated" model 'link QA${i}ir.y -> QA${i}is.q' 'link QA${i}in.y -> QA${i}is.q'

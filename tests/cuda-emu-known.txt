@@ -81,3 +81,5 @@ matvec_q4f_rows_n=6144_k=16384|noref|the interpreter's memory cannot hold the te
 matvec_q4f_rows_n=6144_k=6144|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
 matvec_q4f_rows_n=8192_k=6144|noref|the interpreter's memory cannot hold the tensors (the 22B's 4-bit products, docs/eurollm.md section 12)
 emb_pick_rows_r=256_nv=248320_n=2048_s=4|noref|the interpreter's memory cannot hold the tensors (Qwen4's embedding of 248,320 rows, docs/qwen4.md section 22.2)
+attention_scores_pxs_r=256_nkv=2_g=8_t=32768_n=2112_ts=16_d=256_scale=0.0625|noref|the interpreter's memory cannot hold the tiles (Qwen4's cache of 32,768 positions read whole by each threadgroup's gather, docs/qwen4.md section 23.3)
+attention_pvl_pxg_r=256_nkv=2_g=8_t=32768_n=2112_cs=64_dw=16_d=256|noref|the interpreter's memory cannot hold the tiles (Qwen4's cache of 32,768 positions read whole by each threadgroup's gather, docs/qwen4.md section 23.3)

@@ -957,6 +957,12 @@ tests/chx/index_score_bs.chx r=16 nq=4 g=4 nkv=1 t=8192 ts=64 d=128 scale=0.0883
 tests/chx/index_score_bs.chx r=4 nq=4 g=2 nkv=2 t=16 ts=4 d=128 scale=0.08838834764831845 --run
 tests/chx/attention_scores_pgs.chx r=16 nkv=2 g=8 t=2112 ts=64 d=256 scale=0.0625
 tests/chx/attention_scores_pgs.chx r=3 nkv=2 g=2 t=16 ts=8 d=64 scale=0.125 --run
+# P8b0 (docs/qwen4.md section 23): a pass's keys and values read from the cache through each row's list, in place of gather_kv and the _pg forms. The model's pass of 256 over
+# 32,768 positions and 2,112 entries a row; small ones run (tests/qwen4_pxs.sh holds them to the gathered form, to the bit).
+tests/chx/attention_scores_pxs.chx r=256 nkv=2 g=8 t=32768 n=2112 ts=16 d=256 scale=0.0625
+tests/chx/attention_scores_pxs.chx r=3 nkv=2 g=2 t=16 n=8 ts=4 d=64 scale=0.125 --run
+tests/chx/attention_pvl_pxg.chx r=256 nkv=2 g=8 t=32768 n=2112 cs=64 dw=16 d=256
+tests/chx/attention_pvl_pxg.chx r=3 nkv=2 g=2 t=16 n=16 cs=8 dw=16 d=64 --run
 # E3 (docs/eurollm.md section 5): dec_post_h, a Llama layer's rotary after the fused q/k/v product: no norm, the head's size a constant. EuroLLM 1.7B (16 over 8 heads of 128), a
 # step and a pass of 16; a small one run (tests/llama_rope.sh holds it to llama.cpp's rotary on given rows).
 tests/chx/dec_post_h.chx r=1 nq=16 nkv=8 hd=128
