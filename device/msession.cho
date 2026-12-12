@@ -113,6 +113,79 @@ fn upload_file[&m, &t, &f, &s](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmeta
     return 0;
 }
 
+// The place of each program's first parameter among all the session's parameters, taken in program order (docs/qwen4.md section 25.3), and last the count of them all.
+fn param_base[&m](m: &!m [int], progs: int) -> [] int {
+    let base = mem.list(m);
+    var n = 0;
+    var q = 0;
+    while q < mem.size(m, progs) {
+        mem.push(m, base, n);
+        n = n + mem.size(m, m[mem.get(m, progs, q) + 2]);
+        q = q + 1;
+    }
+    mem.push(m, base, n);
+    return base;
+}
+
+// For each parameter of the session (its place from `param_base`), the place in `recs` of the last record whose words `pw` and `aw` name it (and whose word `pw + 2` is not
+// negative, when `filed`: a binary resident file), or -1. What `setup` looked for by reading every record for every parameter: 2.4e10 steps for passes of 256 (section 25.1).
+fn by_param[&m](m: &!m [int], progs: int, base: int, recs: int, pw: int, aw: int, filed: bool) -> [] int {
+    let at = mem.list(m);
+    var z = 0;
+    while z < mem.last(m, base) {
+        mem.push(m, at, 0 - 1);
+        z = z + 1;
+    }
+    z = 0;
+    while z < mem.size(m, recs) {
+        let r = mem.get(m, recs, z);
+        let q = m[r + pw];
+        if q >= 0 && q < mem.size(m, progs) && m[r + aw] >= 0 && m[r + aw] < mem.size(m, m[mem.get(m, progs, q) + 2]) && (!filed || m[r + 2] >= 0) {
+            mem.set(m, at, mem.get(m, base, q) + m[r + aw], z);
+        }
+        z = z + 1;
+    }
+    return at;
+}
+
+// A mark for every buffer up to the largest a resident line or a table has, 0, but 1 for a binary table's: the file is in it.
+fn sent_marks[&m](m: &!m [int], bufs: int, resident: int, tables: int) -> [] int {
+    var most = 0;
+    var r = 0;
+    while r < mem.size(m, resident) {
+        let rec = mem.get(m, resident, r);
+        let b = buffer_of(m, bufs, m[rec], m[rec + 1]);
+        if b > most {
+            most = b;
+        }
+        r = r + 1;
+    }
+    r = 0;
+    while r < mem.size(m, tables) {
+        let tb = mem.get(m, tables, r);
+        let b = buffer_of(m, bufs, m[tb], m[tb + 1]);
+        if b > most {
+            most = b;
+        }
+        r = r + 1;
+    }
+    let sent = mem.list(m);
+    r = 0;
+    while r <= most {
+        mem.push(m, sent, 0);
+        r = r + 1;
+    }
+    r = 0;
+    while r < mem.size(m, tables) {
+        let tb = mem.get(m, tables, r);
+        if m[tb + 2] < 0 {
+            mem.set(m, sent, buffer_of(m, bufs, m[tb], m[tb + 1]), 1);
+        }
+        r = r + 1;
+    }
+    return sent;
+}
+
 // Compile every kernel, give every parameter a buffer (a linked input shares the buffer of the output it is linked from) and upload
 // the resident data. Answers (the list of each program's kernel function, the list of each program's buffers), or (-1, -1).
 pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), fs: &s Fs(""), sess: int) -> [ffi("libmetalgpu"), fs_read(""), file_read] (int, int) {
@@ -133,6 +206,10 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
     let tfiles = mem.list(m);
     let rollbufs = mem.list(m);
     let compiled = mem.list(m);
+    // the link and the binary resident file of each parameter, found once (docs/qwen4.md section 25.3): a parameter is supplied once, so it has one link at most
+    let base = param_base(m, progs);
+    let linkat = by_param(m, progs, base, links, 2, 3, false);
+    let fileat = by_param(m, progs, base, resident, 0, 1, true);
     var q = 0;
     while q < mem.size(m, progs) {
         let pr = mem.get(m, progs, q);
@@ -169,17 +246,15 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
             let g = mem.get(m, globals, i);
             var shared = 0 - 1;
             var k = 0;
-            while k < mem.size(m, links) {
-                let link = mem.get(m, links, k);
-                if m[link + 2] == q && m[link + 3] == i {
-                    let gs = mem.get(m, m[mem.get(m, progs, m[link]) + 2], m[link + 1]);
-                    if m[gs] != m[g] {
-                        let r = err.fail(m, t, "session", text.lit(m, t, "a link needs the same element type at both ends on a device, which shares the buffer"));
-                        return (0 - 1, 0 - 1);
-                    }
-                    shared = buffer_of(m, bufs, m[link], m[link + 1]);
+            let lk = mem.get(m, linkat, mem.get(m, base, q) + i);
+            if lk >= 0 {
+                let link = mem.get(m, links, lk);
+                let gs = mem.get(m, m[mem.get(m, progs, m[link]) + 2], m[link + 1]);
+                if m[gs] != m[g] {
+                    let r = err.fail(m, t, "session", text.lit(m, t, "a link needs the same element type at both ends on a device, which shares the buffer"));
+                    return (0 - 1, 0 - 1);
                 }
-                k = k + 1;
+                shared = buffer_of(m, bufs, m[link], m[link + 1]);
             }
             // a carry is one buffer for the output and every parameter it feeds (the kernel is safe in place): the first of the group to be set up
             // allocates it and the others take it. `groups` holds (source program, source parameter, buffer).
@@ -285,13 +360,9 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
             // A carry's destination is written, so it is never shared (docs/resident.md section 23.4).
             var rpath = 0 - 1;
             if shared < 0 && group_src < 0 {
-                k = 0;
-                while k < mem.size(m, resident) {
-                    let rr = mem.get(m, resident, k);
-                    if m[rr] == q && m[rr + 1] == i && m[rr + 2] >= 0 {
-                        rpath = m[rr + 2];
-                    }
-                    k = k + 1;
+                let rk = mem.get(m, fileat, mem.get(m, base, q) + i);
+                if rk >= 0 {
+                    rpath = m[mem.get(m, resident, rk) + 2];
                 }
                 if rpath >= 0 {
                     k = 0;
@@ -364,40 +435,28 @@ pub fn setup[&m, &t, &x, &f, &s](m: &!m [int], t: &!t [byte], fm: &!x [float], f
         m[mem.text_slot()] = mark;
         tq = tq + 1;
     }
-    // The resident data goes up once. The staging bytes are given back as soon as they are sent.
+    // The resident data goes up once. The staging bytes are given back as soon as they are sent. A buffer is marked when it holds its file: a binary table's from the start,
+    // and a binary resident file's once the first line of it is passed (docs/qwen4.md section 25.3; each line looked through the earlier ones, 2.9e9 steps for passes of 256).
+    let sent = sent_marks(m, bufs, resident, tables);
     var r = 0;
     while r < mem.size(m, resident) {
         let rec = mem.get(m, resident, r);
         let g = mem.get(m, m[mem.get(m, progs, m[rec]) + 2], m[rec + 1]);
         let mark = m[mem.text_slot()];
-        var again = false;
-        var e0 = 0;
-        while e0 < r {
-            let prev = mem.get(m, resident, e0);
-            if m[prev + 2] >= 0 && buffer_of(m, bufs, m[prev], m[prev + 1]) == buffer_of(m, bufs, m[rec], m[rec + 1]) {
-                again = true;
-            }
-            e0 = e0 + 1;
+        let rb = buffer_of(m, bufs, m[rec], m[rec + 1]);
+        let again = mem.get(m, sent, rb) == 1;
+        if m[rec + 2] >= 0 {
+            mem.set(m, sent, rb, 1);
         }
-        e0 = 0;
-        while e0 < mem.size(m, tables) {
-            let tb = mem.get(m, tables, e0);
-            if m[tb + 2] < 0 && buffer_of(m, bufs, m[tb], m[tb + 1]) == buffer_of(m, bufs, m[rec], m[rec + 1]) {
-                again = true;
-            }
-            e0 = e0 + 1;
-        }
-        if again {
-            // the buffer already holds this file: an earlier declaration (or binary table) uploaded it
-            e0 = 0;
-        } else if m[rec + 2] >= 0 {
+        // when `again`, the buffer already holds this file: an earlier declaration (or binary table) uploaded it
+        if !again && m[rec + 2] >= 0 {
             if upload_binary(m, t, ffi, fs, progs, bufs, rec) < 0 {
                 return (0 - 1, 0 - 1);
             }
-        } else {
+        } else if !again {
             let at = devcodec.encode(m, t, fm, g);
             let bytes = m[g + 3] * kinds.size_bytes(m[g]);
-            if metal.cgpu_upload(ffi, buffer_of(m, bufs, m[rec], m[rec + 1]), t[at..at + bytes]) < 0 {
+            if metal.cgpu_upload(ffi, rb, t[at..at + bytes]) < 0 {
                 let e = device_fail(m, t, ffi, "uploading resident data");
                 return (0 - 1, 0 - 1);
             }

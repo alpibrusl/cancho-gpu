@@ -1227,3 +1227,28 @@ The two loops of `msession.setup`, replaced in a scratch copy:
 * **Answers unchanged:** the gate's session tests, which hold the CPU and mock Metal sessions to their goldens, pass. By hand on the Metal device, the first-token answer at 128 and at 256 is the same bytes as 23.7's runs.
 * **The refusals unchanged:** the session file's refusals (a link to no program, a parameter that is not there, a link between element types that differ) keep their tests and their tags. A new case: a session file in which two programs have names that hash to the same slot reads as it does now.
 * **Done when** the server's time to "listening" at 256 is under 10 s and grows by less than 3 s from 128 to 256, two runs each with the weights in the page cache; and the 24k prompt's wall, from a server just started, is 256's under 128's.
+
+### 25.5 Built **[measured, M4 Max with 64 GiB, the weights in the page cache]**
+
+As 25.3 says. `src/names.cho` is the index of the programs' names. `session.open` makes it over the raw program lines, whose places are the programs', and adds each line as it compiles it, so "named twice" is the index's answer. `locate`, `phase.find` and the requests `reload` and `copy` look in it; the session record keeps it as word 14. In `device/msession.cho`, `param_base` and `by_param` index the links and the binary resident lines, and `sent_marks` holds the marks of the buffers. tests/names.sh (in the gate, on the CPU session) is 25.4's new case: four programs whose names all hash to one slot of an 8-slot index, the same session under names that take their own slots, a program named twice past two others of its slot, and a link from a name of that slot that is no program.
+
+* **Answers unchanged:** the gate's session tests pass. By hand on the Metal session: tests/phase.sh, pick, seek, roll, choose and names pass. The standalone first-token answer after 700 ids is the same bytes as 23.7's runs at 128 and at 256. Its wall went from 30.2 s to 21.7 s at 128, and from 68.2 s to 40.7 s at 256.
+* **Time to "listening"**, four runs at each size, alternating (the first two with a tiny request, the last two with the 24k prompt):
+
+  | passes of | to "listening" |
+  |---|---|
+  | 128 | 10.5, 7.4, 7.6, 9.7 s |
+  | 256 | 6.7, 8.2, 6.8, 10.4 s |
+
+  From 12.6 to 13.6 s at 128, and from 30.5 to 31.1 s at 256 (25.1). **The setup no longer grows with the pass size:** the two sizes overlap, both from about 7 to 10.5 s. At 256 the time is under 10 s in three runs of four; one run took 10.4 s, and 128 has runs as slow.
+* **The 24k prompt from a server just started** (24,484 tokens, one new):
+
+  | passes of | to "listening" | the request | the two |
+  |---|---|---|---|
+  | 128 | 7.6 s | 169.6 s | 177.2 s |
+  | 256 | 6.8 s | 173.7 s | 180.5 s |
+  | 128 | 9.7 s | 170.3 s | 179.9 s |
+  | 256 | 10.4 s | 172.7 s | 183.1 s |
+
+  **256 is not under 128: it is about 3 s slower, in the request.** With the setup the same at both sizes, what is left is the request. 24.5 measured 256's request at 171 s against 128's 170.7, one run each. Here, two runs each, 256's is 2.4 to 4.1 s longer. The setup was what made 256 the slower whole (24.5), and it is gone. Passes of 256 still do not make the prompt faster than passes of 128. `scripts/qwen4-serve` is not changed: it passes 16 tokens a pass.
+* **"Done when", item by item:** the time to "listening" no longer grows from 128 to 256 (held), and is under 10 s at 256 in three runs of four (one is 10.4 s). The 24k prompt's wall is not 256's under 128's (not held): it is 2 to 3 % longer.

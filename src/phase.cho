@@ -12,6 +12,7 @@ import text;
 import err;
 import runcmd;
 import ir;
+import names;
 
 fn bad[&m, &t](m: &!m [int], t: &!t [byte], line: int, msg: int) -> [] int {
     return err.fail(m, t, "session", text.f2(m, t, "line $: $", text.num(m, t, line), msg));
@@ -138,12 +139,10 @@ pub fn share_line[&m, &t](m: &!m [int], t: &!t [byte], words: int, raw: int, lin
 }
 
 // The program `pname`'s parameter `aname`: (program index, parameter index, the parameter), or (-1, -1, -1) with a refusal.
-fn find[&m, &t](m: &!m [int], t: &!t [byte], progs: int, pname: int, aname: int, line: int) -> [] (int, int, int) {
-    var pi = 0;
-    while pi < mem.size(m, progs) && !text.eq(t, m[mem.get(m, progs, pi)], pname) {
-        pi = pi + 1;
-    }
-    if pi == mem.size(m, progs) {
+fn find[&m, &t](m: &!m [int], t: &!t [byte], progs: int, byname: int, pname: int, aname: int, line: int) -> [] (int, int, int) {
+    // the programs' names indexed (`src/names.cho`, docs/qwen4.md section 25.3)
+    let pi = names.find(m, t, byname, pname);
+    if pi < 0 {
         let r = bad(m, t, line, text.f1(m, t, "`$` is not a program of the session", pname));
         return (0 - 1, 0 - 1, 0 - 1);
     }
@@ -159,17 +158,17 @@ fn find[&m, &t](m: &!m [int], t: &!t [byte], progs: int, pname: int, aname: int,
 // The shares of the session file (docs/resident.md section 35.1), from the raw records of their lines, after the residents, links and tables: the sharing parameter is marked
 // resident in `supplied` (so a carry may go to it and nothing else may supply it), and on the CPU session it is the same stretch of the interpreter's memory as the first. The
 // list of share records, or -1 with a refusal.
-pub fn shares[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], progs: int, supplied: int, raw: int) -> [] int {
+pub fn shares[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], progs: int, byname: int, supplied: int, raw: int) -> [] int {
     let out = mem.list(m);
     var i = 0;
     while i < mem.size(m, raw) {
         let r = mem.get(m, raw, i);
         let line = m[r + 4];
-        let (sp, sa, sprm) = find(m, t, progs, m[r], m[r + 1], line);
+        let (sp, sa, sprm) = find(m, t, progs, byname, m[r], m[r + 1], line);
         if sp < 0 {
             return 0 - 1;
         }
-        let (dp, da, dprm) = find(m, t, progs, m[r + 2], m[r + 3], line);
+        let (dp, da, dprm) = find(m, t, progs, byname, m[r + 2], m[r + 3], line);
         if dp < 0 {
             return 0 - 1;
         }
