@@ -59,6 +59,10 @@ const ITS = 64
 const IGB = 8
 const IK = (4 * ITOP + 3 + TS - 1) / TS * TS
 const PBM = 4
+# a pass's MXFP8 products and their rows a threadgroup: the scalar ones, or for a PB of a multiple of 64 on Metal the matrix unit's, PMX=matmul_mx8_mma PBX=64 (docs/qwen4.md
+# section 26.4)
+const PBX = PBM
+text PMX = matmul_mx8_pass
 const KC = 64
 const CB = 8
 const GB = 8
@@ -373,14 +377,14 @@ end
 block phyper(h, pre)
     program QH${h}n $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
     resident QH${h}n.w $W/$pre.hc.norm.f32 $F32
-    program QH${h}d $CHX/matmul_mx8_pass.chx m=$PB n=$MD k=${4 * D} bm=$PBM
+    program QH${h}d $CHX/$PMX.chx m=$PB n=$MD k=${4 * D} bm=$PBX
     link QH${h}n.y -> QH${h}d.x
     resident QH${h}d.wq $W/$pre.hc.down.q8 $I8
     resident QH${h}d.ws $W/$pre.hc.down.s $F32
     resident QH${h}d.wg $W/$pre.hc.down.g $F32
     program QH${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
     link QH${h}d.y -> QH${h}a.x
-    program QH${h}u $CHX/matmul_mx8_pass.chx m=$PB n=${4 * D} k=$MD bm=$PBM
+    program QH${h}u $CHX/$PMX.chx m=$PB n=${4 * D} k=$MD bm=$PBX
     link QH${h}a.y -> QH${h}u.x
     resident QH${h}u.wq $W/$pre.hc.up.q8 $I8
     resident QH${h}u.ws $W/$pre.hc.up.s $F32
@@ -394,7 +398,7 @@ block phyper(h, pre)
 end
 
 block pple()
-    program QPk $CHX/matmul_mx8_pass.chx m=$PB n=${4 * D} k=$PE bm=$PBM
+    program QPk $CHX/$PMX.chx m=$PB n=${4 * D} k=$PE bm=$PBX
     if GEN
         link Qpe.y -> QPk.x
     else
@@ -406,7 +410,7 @@ block pple()
     program QPkn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
     link QPk.y -> QPkn.x
     resident QPkn.w $W/ple.nk.f32 $F32
-    program QPv $CHX/matmul_mx8_pass.chx m=$PB n=$D k=$PE bm=$PBM
+    program QPv $CHX/$PMX.chx m=$PB n=$D k=$PE bm=$PBX
     if GEN
         link Qpe.y -> QPv.x
     else
@@ -440,12 +444,12 @@ block pattn(i)
     use phyper(2 * i, "a$i")
     use pstreams("QH${2 * i}n.x", i)
     if i % FI != FI - 1
-        program QA${i}qkv $CHX/matmul_mx8_pass.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBM
+        program QA${i}qkv $CHX/$PMX.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBX
         link QH${2 * i}m.y -> QA${i}qkv.x
         resident QA${i}qkv.wq $W/a$i.la.qkv.q8 $I8
         resident QA${i}qkv.ws $W/a$i.la.qkv.s $F32
         resident QA${i}qkv.wg $W/a$i.la.qkv.g $F32
-        program QA${i}zz $CHX/matmul_mx8_pass.chx m=$PB n=${2 * NK * 128} k=$D bm=$PBM
+        program QA${i}zz $CHX/$PMX.chx m=$PB n=${2 * NK * 128} k=$D bm=$PBX
         link QH${2 * i}m.y -> QA${i}zz.x
         resident QA${i}zz.wq $W/a$i.la.z.q8 $I8
         resident QA${i}zz.ws $W/a$i.la.z.s $F32
@@ -480,7 +484,7 @@ block pattn(i)
         link QA${i}ds.y -> QA${i}gn.x
         link QA${i}zz.y -> QA${i}gn.z
         resident QA${i}gn.w $W/a$i.la.norm.f32 $F32
-        program QA${i}op $CHX/matmul_mx8_pass.chx m=$PB n=$D k=${2 * NK * 128} bm=$PBM
+        program QA${i}op $CHX/$PMX.chx m=$PB n=$D k=${2 * NK * 128} bm=$PBX
         link QA${i}gn.y -> QA${i}op.x
         resident QA${i}op.wq $W/a$i.la.out.q8 $I8
         resident QA${i}op.ws $W/a$i.la.out.s $F32
@@ -552,7 +556,7 @@ block pattn(i)
         program QA${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
         link QA${i}ap.o -> QA${i}ag.o
         link QA${i}qp.y -> QA${i}ag.qg
-        program QA${i}op $CHX/matmul_mx8_pass.chx m=$PB n=$D k=${NQ * QD} bm=$PBM
+        program QA${i}op $CHX/$PMX.chx m=$PB n=$D k=${NQ * QD} bm=$PBX
         link QA${i}ag.y -> QA${i}op.x
         resident QA${i}op.wq $W/a$i.fa.o.q8 $I8
         resident QA${i}op.ws $W/a$i.fa.o.s $F32
@@ -615,12 +619,12 @@ block pmlp(i)
             link QM${i}ed$b.mo -> QM${i}ec.y$b
         end
     end
-    program QM${i}sg $CHX/matmul_mx8_pass.chx m=$PB n=$EH k=$D bm=$PBM
+    program QM${i}sg $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
     link QH${2 * i + 1}m.y -> QM${i}sg.x
     resident QM${i}sg.wq $W/m$i.sh.gate.q8 $I8
     resident QM${i}sg.ws $W/m$i.sh.gate.s $F32
     resident QM${i}sg.wg $W/m$i.sh.gate.g $F32
-    program QM${i}su $CHX/matmul_mx8_pass.chx m=$PB n=$EH k=$D bm=$PBM
+    program QM${i}su $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
     link QH${2 * i + 1}m.y -> QM${i}su.x
     resident QM${i}su.wq $W/m$i.sh.up.q8 $I8
     resident QM${i}su.ws $W/m$i.sh.up.s $F32
@@ -628,7 +632,7 @@ block pmlp(i)
     program QM${i}sa $CHX/swiglu.chx n=${PB * EH}
     link QM${i}sg.y -> QM${i}sa.g
     link QM${i}su.y -> QM${i}sa.u
-    program QM${i}sd $CHX/matmul_mx8_pass.chx m=$PB n=$D k=$EH bm=$PBM
+    program QM${i}sd $CHX/$PMX.chx m=$PB n=$D k=$EH bm=$PBX
     link QM${i}sa.y -> QM${i}sd.x
     resident QM${i}sd.wq $W/m$i.sh.down.q8 $I8
     resident QM${i}sd.ws $W/m$i.sh.down.s $F32

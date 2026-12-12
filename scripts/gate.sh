@@ -95,6 +95,7 @@ tests/roll.sh build/cancho-gpu-session
 tests/choose.sh build/cancho-gpu-session
 tests/phase.sh build/cancho-gpu-session
 tests/names.sh build/cancho-gpu-session
+tests/qwen4_dense.sh
 tests/qwen4_rec.sh build/cancho-gpu-session
 tests/qwen4_pxs.sh build/cancho-gpu-session
 tests/moe.sh build/cancho-gpu-session
