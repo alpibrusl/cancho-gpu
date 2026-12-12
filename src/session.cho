@@ -29,6 +29,7 @@ import runcmd;
 import model;
 import choose;
 import phase;
+import names;
 
 // The session record's words.
 pub fn s_progs() -> [] int {
@@ -198,6 +199,11 @@ pub fn s_phase() -> [] int {
     return 12;
 }
 
+// the programs' names indexed (`src/names.cho`, docs/qwen4.md section 25.3)
+fn s_names() -> [] int {
+    return 14;
+}
+
 // A table record's word 15: the stride of the phase its program is in.
 pub fn t_span() -> [] int {
     return 15;
@@ -268,17 +274,6 @@ fn dotted[&m, &t](m: &!m [int], t: &!t [byte], word: int) -> [] (int, int) {
 }
 
 // The index of the program called `name` in the list of `(name, ...)` records, or -1.
-fn prog_index[&m, &t](m: &!m [int], t: &!t [byte], progs: int, name: int) -> [] int {
-    var i = 0;
-    while i < mem.size(m, progs) {
-        if text.eq(t, m[mem.get(m, progs, i)], name) {
-            return i;
-        }
-        i = i + 1;
-    }
-    return 0 - 1;
-}
-
 // A scale `A/B` (two numbers, or one) as (ok, the f64 bits of A, the f64 bits of B); B is not zero.
 fn scale_of[&m, &t](m: &!m [int], t: &!t [byte], word: int) -> [] (bool, int, int) {
     let slash = text.index_of(t, word, '/', 0);
@@ -649,10 +644,12 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     // layers are 5,000 programs of a hundred kernels: docs/kolibri.md section 22); each program has its own globals. `kernels` holds (key, prog, lowered).
     let progs = mem.list(m);
     let kernels = mem.list(m);
+    // a program's place is its raw line's, so the index of the raw lines' names finds the programs (docs/qwen4.md section 25.3)
+    let byname = names.make(m, progs_raw, mem.size(m, progs_raw));
     var i = 0;
     while i < mem.size(m, progs_raw) {
         let raw = mem.get(m, progs_raw, i);
-        if prog_index(m, t, progs, m[raw]) >= 0 {
+        if names.add(m, t, byname, i) != 0 - 1 {
             return bad(m, t, m[raw + 3], text.f1(m, t, "the program `$` is named twice", m[raw]));
         }
         var known = 0 - 1;
@@ -732,7 +729,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, res_raw) {
         let raw = mem.get(m, res_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 3]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 3]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -785,11 +782,11 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, link_raw) {
         let raw = mem.get(m, link_raw, i);
-        let (sp, sa, sprm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (sp, sa, sprm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if sp < 0 {
             return 0 - 1;
         }
-        let (dp, da, dprm) = locate(m, t, progs, m[raw + 2], m[raw + 3], m[raw + 4]);
+        let (dp, da, dprm) = locate(m, t, progs, byname, m[raw + 2], m[raw + 3], m[raw + 4]);
         if dp < 0 {
             return 0 - 1;
         }
@@ -824,7 +821,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, table_raw) {
         let raw = mem.get(m, table_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -850,7 +847,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
         var sp0 = 0 - 1;
         var sa0 = 0;
         if m[raw + 6] >= 0 {
-            let (sp, sa, sprm) = locate(m, t, progs, m[raw + 6], m[raw + 7], m[raw + 4]);
+            let (sp, sa, sprm) = locate(m, t, progs, byname, m[raw + 6], m[raw + 7], m[raw + 4]);
             if sp < 0 {
                 return 0 - 1;
             }
@@ -916,7 +913,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, store_raw) {
         let raw = mem.get(m, store_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -985,7 +982,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, window_raw) {
         let raw = mem.get(m, window_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 3]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 3]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -1038,7 +1035,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     }
 
     // Shares (docs/resident.md section 35.1): a parameter of one phase that is the buffer of a resident one of another, and so may be carried to.
-    let shares = phase.shares(m, t, fm, progs, supplied, share_raw);
+    let shares = phase.shares(m, t, fm, progs, byname, supplied, share_raw);
     if shares < 0 {
         return 0 - 1;
     }
@@ -1047,11 +1044,11 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, carry_raw) {
         let raw = mem.get(m, carry_raw, i);
-        let (sp, sa, sprm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (sp, sa, sprm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if sp < 0 {
             return 0 - 1;
         }
-        let (dp, da, dprm) = locate(m, t, progs, m[raw + 2], m[raw + 3], m[raw + 4]);
+        let (dp, da, dprm) = locate(m, t, progs, byname, m[raw + 2], m[raw + 3], m[raw + 4]);
         if dp < 0 {
             return 0 - 1;
         }
@@ -1084,7 +1081,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, input_raw) {
         let raw = mem.get(m, input_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 2]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 2]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -1108,7 +1105,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, choose_raw) {
         let raw = mem.get(m, choose_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 7]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 7]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -1120,7 +1117,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
             return bad(m, t, m[raw + 7], text.f2(m, t, "`$.$` is supplied twice", m[raw], m[raw + 1]));
         }
         m[cell] = 6;
-        let (sp, sa, sprm) = locate(m, t, progs, m[raw + 2], m[raw + 3], m[raw + 7]);
+        let (sp, sa, sprm) = locate(m, t, progs, byname, m[raw + 2], m[raw + 3], m[raw + 7]);
         if sp < 0 {
             return 0 - 1;
         }
@@ -1194,7 +1191,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, answer_raw) {
         let raw = mem.get(m, answer_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -1215,7 +1212,7 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, save_raw) {
         let raw = mem.get(m, save_raw, i);
-        let (pi, ai, prm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (pi, ai, prm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if pi < 0 {
             return 0 - 1;
         }
@@ -1274,11 +1271,11 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     i = 0;
     while i < mem.size(m, alias_raw) {
         let raw = mem.get(m, alias_raw, i);
-        let (sp, sa, sprm) = locate(m, t, progs, m[raw], m[raw + 1], m[raw + 4]);
+        let (sp, sa, sprm) = locate(m, t, progs, byname, m[raw], m[raw + 1], m[raw + 4]);
         if sp < 0 {
             return 0 - 1;
         }
-        let (dp, da, dprm) = locate(m, t, progs, m[raw + 2], m[raw + 3], m[raw + 4]);
+        let (dp, da, dprm) = locate(m, t, progs, byname, m[raw + 2], m[raw + 3], m[raw + 4]);
         if dp < 0 {
             return 0 - 1;
         }
@@ -1412,7 +1409,8 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
     if phase.answered(m, t, phases, progs, answers) < 0 {
         return 0 - 1;
     }
-    let sess = mem.rec(m, 14);
+    let sess = mem.rec(m, 15);
+    m[sess + s_names()] = byname;
     m[sess + phase.s_shares()] = shares;
     m[sess + s_phases()] = phases;
     m[sess + s_phase()] = 0;
@@ -1461,8 +1459,8 @@ pub fn picked_block[&m, &t](m: &!m [int], t: &!t [byte], v: float, blocks: int) 
     return err.fail(m, t, "session", text.f1(m, t, "a table of $ blocks was picked by a value that is not one of them", text.num(m, t, blocks)));
 }
 
-fn locate[&m, &t](m: &!m [int], t: &!t [byte], progs: int, pname: int, aname: int, line: int) -> [] (int, int, int) {
-    let pi = prog_index(m, t, progs, pname);
+fn locate[&m, &t](m: &!m [int], t: &!t [byte], progs: int, byname: int, pname: int, aname: int, line: int) -> [] (int, int, int) {
+    let pi = names.find(m, t, byname, pname);
     if pi < 0 {
         let r = bad(m, t, line, text.f1(m, t, "`$` is not a program of the session", pname));
         return (0 - 1, 0 - 1, 0 - 1);
@@ -1493,8 +1491,11 @@ pub fn reload_request[&m, &t](m: &!m [int], t: &!t [byte], sess: int, line: int)
     var w = 1;
     while w < mem.size(m, words) {
         let (pn, an) = dotted(m, t, mem.get(m, words, w));
-        let pi = prog_index(m, t, progs, pn);
-        if pn < 0 || pi < 0 {
+        var pi = 0 - 1;
+        if pn >= 0 {
+            pi = names.find(m, t, m[sess + s_names()], pn);
+        }
+        if pi < 0 {
             let r = err.fail(m, t, "session", text.f1(m, t, "`$` is not PROGRAM.PARAM of the session", mem.get(m, words, w)));
             return (0 - 1, 0);
         }
@@ -1544,8 +1545,8 @@ pub fn copy_request[&m, &t](m: &!m [int], t: &!t [byte], sess: int, line: int) -
             let r = err.fail(m, t, "session", text.lit(m, t, "copy PROGRAM.OUT -> PROGRAM.PARAM [...]"));
             return (0 - 1, 0);
         }
-        let sp = prog_index(m, t, progs, sn);
-        let dp = prog_index(m, t, progs, dn);
+        let sp = names.find(m, t, m[sess + s_names()], sn);
+        let dp = names.find(m, t, m[sess + s_names()], dn);
         var sa = 0 - 1;
         var da = 0 - 1;
         if sp >= 0 {

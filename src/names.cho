@@ -1,0 +1,88 @@
+edition 5;
+module names;
+
+// `names` -- the session file's programs found by name (docs/qwen4.md section 25.3). A session of passes of 256 tokens has 24,107 programs, and its lines name one 167,009
+// times: a search of the list for each took 76 % of `session.open`. The index is a table of slots, open addressing over the name's bytes, each slot the place of a record of
+// the list or -1. The records are those of a list whose records begin with their name: the session file's raw program lines, whose places are the programs'.
+//
+// An index is (the list, the slots, the slots less one, the names added). The slots are a power of two, at least twice the names the index was made for, so a slot is always
+// free; a search still stops after visiting every slot.
+
+import mem;
+import text;
+
+fn hash[&t](t: &!t [byte], name: int) -> [] int {
+    var x = 0;
+    var i = 0;
+    while i < text.size(name) {
+        x = x * 31 + text.at(t, name, i) & 1073741823;
+        i = i + 1;
+    }
+    return x;
+}
+
+// An index of room for `n` names of the records of `recs`, with none added yet.
+pub fn make[&m](m: &!m [int], recs: int, n: int) -> [] int {
+    var size = 8;
+    while size < 2 * n {
+        size = size * 2;
+    }
+    let slots = mem.list(m);
+    var i = 0;
+    while i < size {
+        mem.push(m, slots, 0 - 1);
+        i = i + 1;
+    }
+    let ix = mem.rec(m, 4);
+    m[ix] = recs;
+    m[ix + 1] = slots;
+    m[ix + 2] = size - 1;
+    m[ix + 3] = 0;
+    return ix;
+}
+
+// The slot that holds `name`, or the free slot where it would go; -1 when every slot holds another name.
+fn slot_of[&m, &t](m: &!m [int], t: &!t [byte], ix: int, name: int) -> [] int {
+    let recs = m[ix];
+    let slots = m[ix + 1];
+    let mask = m[ix + 2];
+    var s = hash(t, name) & mask;
+    var seen = 0;
+    while seen <= mask {
+        let at = mem.get(m, slots, s);
+        if at < 0 || text.eq(t, m[mem.get(m, recs, at)], name) {
+            return s;
+        }
+        s = s + 1 & mask;
+        seen = seen + 1;
+    }
+    return 0 - 1;
+}
+
+// The place of the record named `name`, or -1.
+pub fn find[&m, &t](m: &!m [int], t: &!t [byte], ix: int, name: int) -> [] int {
+    let s = slot_of(m, t, ix, name);
+    if s < 0 {
+        return 0 - 1;
+    }
+    return mem.get(m, m[ix + 1], s);
+}
+
+// The record at place `i` of the list added: -1, or the place of an earlier record of the same name (and `i` is not added). An index full to half its slots is not
+// added to (-2): the index was made for fewer names.
+pub fn add[&m, &t](m: &!m [int], t: &!t [byte], ix: int, i: int) -> [] int {
+    if 2 * m[ix + 3] >= m[ix + 2] + 1 {
+        return 0 - 2;
+    }
+    let s = slot_of(m, t, ix, m[mem.get(m, m[ix], i)]);
+    if s < 0 {
+        return 0 - 2;
+    }
+    let had = mem.get(m, m[ix + 1], s);
+    if had >= 0 {
+        return had;
+    }
+    mem.set(m, m[ix + 1], s, i);
+    m[ix + 3] = m[ix + 3] + 1;
+    return 0 - 1;
+}
