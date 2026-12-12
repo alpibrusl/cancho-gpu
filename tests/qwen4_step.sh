@@ -52,7 +52,7 @@ if [ "$r" = ok ]; then echo "ok   the $NL layers over $NS steps from the host's 
 cp "$T/got.txt" "$T/steps.txt"
 prun() { # the kernels' directory, the model file, then the requests: the answers, a value a line, into $T/got.txt
   k=$1; mf=$2; shift 2
-  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 2> "$T/perr.txt" \
+  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 GROUP=${GROUP:-0} 2> "$T/perr.txt" \
     | head -c 400000 | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
 W1=$((4 * D + V))
@@ -74,6 +74,7 @@ pmutant() { # name, a kernel's file or `model`, the text, what replaces it: the 
   if [ "$2" = model ]; then sed "s|$3|$4|" "$MODEL" > "$T/m.model"; if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
   else sed "s|$3|$4|" "tests/chx/$2" > "$T/chx/$2"; if cmp -s "tests/chx/$2" "$T/chx/$2"; then echo "FAIL the mutant's text was not found in $2: $1"; fail=1; return; fi; fi
   if [ -n "${CHOOSING:-}" ]; then pwant 8 11 7 step > "$T/want.txt"; prun "$T/chx" "$T/m.model" 8 "pass 1"; else pwant 0 3 4 pass > "$T/want.txt"; prun "$T/chx" "$T/m.model" "pass 1" 1; fi; r=$(pnear)
+  if [ -s "$T/perr.txt" ]; then echo "FAIL the mutant did not run: $1: $r"; fail=1; return; fi
   if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1; else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 100))"; fi
 }
 pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds.s QA${i}ds.s' 'resident QA${i}ds.s $W/a$i.zero_s.f32 $F32'
@@ -85,6 +86,15 @@ pmutant "a pass's attention reads the keys for its values" model 'window QA${i}a
 CHOOSING=1
 pmutant "a pass's indexer queries not rotated" model 'link QA${i}ir.y -> QA${i}is.q' 'link QA${i}in.y -> QA${i}is.q'
 CHOOSING=
+# the same passes with their experts grouped (GROUP=1, section 26.6); tests/qwen4_group.sh holds the kernels where more than 8 tokens take one expert, which a pass of 4 never does
+GROUP=1
+pwant 0 3 4 pass > "$T/want.txt"; prun "$CHX" "$MODEL" "pass 1" 1; r=$(pnear)
+if [ "$r" = ok ]; then echo "ok   grouped experts: a pass of 4 tokens then a step answer what the steps do"; else echo "FAIL a grouped pass then a step: $r"; fail=1; fi
+pwant 8 11 7 step > "$T/want.txt"; prun "$CHX" "$MODEL" 8 "pass 1"; r=$(pnear)
+if [ "$r" = ok ]; then echo "ok   grouped experts: 8 steps then a pass of tokens 8 to 11"; else echo "FAIL 8 steps then a grouped pass: $r"; fail=1; fi
+pmutant "a grouped pass's experts from layer 0's files" model 'resident QM${i}eg.q $W/m$i.ex.gu.q4' 'resident QM${i}eg.q $W/m0.ex.gu.q4'
+pmutant "a grouped pass's chunks all expert 0's" model 'link QM${i}gx.ex -> QM${i}ed.ex' 'link QM${i}gc.ch -> QM${i}ed.ex'
+GROUP=0
 cp "$T/want.keep" "$T/want.txt"
 # mutants: a kernel or the model file changed by sed, run on the same files; each must be found in the text, must still answer numbers, and must not give the reference's answer
 mkdir -p "$T/chx"

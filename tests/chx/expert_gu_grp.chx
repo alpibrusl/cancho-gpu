@@ -1,0 +1,32 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 6: the gate and up products and the activation of 8 rows that chose the same expert, silu(x ge^T) * (x ue^T), NVFP4 weights as
+// expert8_gu_fp4_b.chx has them. Chunk j is rows 8 j .. 8 j + 7 of x and its expert is ex[j]: the expert's weights are decoded once for the 8.
+algo expert_gu_grp(c, n, k, ne)
+  in  x:  f32[c * 8, k]
+  in  q:  i8[ne * 2 * n, k / 2]
+  in  s:  i8[ne * 2 * n, k / 16]
+  in  g:  f32[ne * 2 * n]
+  in  ex: f32[c]
+  out y:  f32[c * 8, n]
+  tile bn
+{
+  grid i over n / bn, j over c
+  pick e under ne from ex[j]
+  let xt = load x[j * 8, 0 ; 8, k]
+  let a = load q[e * 2 * n + i * bn, 0 ; bn, k / 2]
+  let b = load s[e * 2 * n + i * bn, 0 ; bn, k / 16]
+  let o = load g[e * 2 * n + i * bn ; bn]
+  let d = load q[e * 2 * n + n + i * bn, 0 ; bn, k / 2]
+  let f = load s[e * 2 * n + n + i * bn, 0 ; bn, k / 16]
+  let h = load g[e * 2 * n + n + i * bn ; bn]
+  let w = dequant_fp4 a b o 16
+  let v = dequant_fp4 d f h 16
+  let gt = matmul_nt &xt w
+  let ut = matmul_nt xt v
+  let sg = sigmoid &gt
+  let z = gt * sg
+  store z * ut -> y[j * 8, i * bn]
+}
+
+schedule expert_gu_grp for apple-m-series { threads 256 bn 32 frag 4 }
+schedule expert_gu_grp for nvidia-ada     { threads 256 bn 32 }
+schedule expert_gu_grp for amd-cdna3      { threads 256 bn 32 }

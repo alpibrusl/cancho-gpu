@@ -63,6 +63,9 @@ const PBM = 4
 # section 26.4)
 const PBX = PBM
 text PMX = matmul_mx8_pass
+# GROUP=1: a pass's experts read once for the tokens that chose them, 8 rows a chunk (docs/qwen4.md section 26.6); GC chunks of 8, the most PB tokens' choices can fill, a multiple of 32
+const GROUP = 0
+const GC = (PB + 7 * NE / 8 + 31) / 32 * 32
 const KC = 64
 const CB = 8
 const GB = 8
@@ -584,39 +587,77 @@ block pmlp(i)
     link QM${i}rt.y -> QM${i}pk.lg
     resident QM${i}pk.ar $W/m$i.ar.f32 $F32
     resident QM${i}pk.sl $W/m$i.sl.f32 $F32
-    # a token's K experts, two programs a token (section 17.2): its row of the router's choice picks them
-    repeat b in 0 .. PB
-        program QM${i}eg$b $CHX/expert${K}_gu_fp4_b.chx r=$PB b=$b n=$EH k=$D ne=$NE
-        link QH${2 * i + 1}m.y -> QM${i}eg$b.x
-        resident QM${i}eg$b.q $W/m$i.ex.gu.q4 $I8
-        resident QM${i}eg$b.s $W/m$i.ex.gu.s $I8
-        resident QM${i}eg$b.g $W/m$i.ex.gu.g $F32
-        link QM${i}pk.idx -> QM${i}eg$b.sel
-        program QM${i}ed$b $CHX/expert${K}_down_fp4_b.chx r=$PB b=$b n=$D k=$EH ne=$NE
-        link QM${i}eg$b.y -> QM${i}ed$b.a
-        resident QM${i}ed$b.q $W/m$i.ex.down.q4 $I8
-        resident QM${i}ed$b.s $W/m$i.ex.down.s $I8
-        resident QM${i}ed$b.g $W/m$i.ex.down.g $F32
-        link QM${i}pk.wt -> QM${i}ed$b.wt
-        resident QM${i}ed$b.m $W/m$i.zero_d.f32 $F32
-        link QM${i}pk.idx -> QM${i}ed$b.sel
-    end
-    # the tokens' rows as one matrix; past 16 tokens in two steps, 16 rows a block and then the blocks (section 22.2: Metal binds 31 buffers to a launch), PB a multiple of 16
-    if PB > 16
-        repeat h in 0 .. PB / 16
-            program QM${i}ec$h $CHX/rows_cat16.chx n=$D bn=$BN
-        end
-        repeat b in 0 .. PB
-            link QM${i}ed$b.mo -> QM${i}ec${b / 16}.y${b - b / 16 * 16}
-        end
-        program QM${i}ec $CHX/rows_cat${PB / 16}.chx n=${16 * D} bn=$BN
-        repeat h in 0 .. PB / 16
-            link QM${i}ec$h.o -> QM${i}ec.y$h
-        end
+    if GROUP
+        # the rows arranged by expert, the two products a chunk, and each token's 8 rows weighed and summed
+        program QM${i}gc $CHX/moe_group_chunks.chx r=$PB n=$NE
+        link QM${i}rk.cnt -> QM${i}gc.cnt
+        resident QM${i}gc.ar $W/m$i.ar.f32 $F32
+        program QM${i}gf $CHX/moe_group_first.chx n=$NE
+        link QM${i}gc.ch -> QM${i}gf.ch
+        resident QM${i}gf.ar $W/m$i.ar.f32 $F32
+        program QM${i}gx $CHX/moe_group_expert.chx c16=${GC / 16} n=$NE
+        link QM${i}gf.end -> QM${i}gx.end
+        resident QM${i}gx.ar $W/m$i.ar.f32 $F32
+        resident QM${i}gx.ac $W/m$i.ar.f32 $F32
+        program QM${i}gp $CHX/moe_group_place.chx r=$PB n=$NE
+        link QM${i}pk.idx -> QM${i}gp.sel
+        link QM${i}rk.cnt -> QM${i}gp.cnt
+        link QM${i}gf.fst -> QM${i}gp.fst
+        resident QM${i}gp.ar $W/m$i.ar.f32 $F32
+        program QM${i}gr $CHX/moe_group_rows.chx r=$PB c=$GC n=$D
+        link QM${i}gp.pl -> QM${i}gr.pl
+        link QH${2 * i + 1}m.y -> QM${i}gr.x
+        program QM${i}eg $CHX/expert_gu_grp.chx c=$GC n=$EH k=$D ne=$NE
+        link QM${i}gr.y -> QM${i}eg.x
+        resident QM${i}eg.q $W/m$i.ex.gu.q4 $I8
+        resident QM${i}eg.s $W/m$i.ex.gu.s $I8
+        resident QM${i}eg.g $W/m$i.ex.gu.g $F32
+        link QM${i}gx.ex -> QM${i}eg.ex
+        program QM${i}ed $CHX/expert_down_grp.chx c=$GC n=$D k=$EH ne=$NE
+        link QM${i}eg.y -> QM${i}ed.x
+        resident QM${i}ed.q $W/m$i.ex.down.q4 $I8
+        resident QM${i}ed.s $W/m$i.ex.down.s $I8
+        resident QM${i}ed.g $W/m$i.ex.down.g $F32
+        link QM${i}gx.ex -> QM${i}ed.ex
+        program QM${i}ec $CHX/moe_ungroup.chx r=$PB c=$GC n=$D bn=$BN
+        link QM${i}gp.pl -> QM${i}ec.pl
+        link QM${i}pk.wt -> QM${i}ec.wt
+        link QM${i}ed.y -> QM${i}ec.y
     else
-        program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
+        # a token's K experts, two programs a token (section 17.2): its row of the router's choice picks them
         repeat b in 0 .. PB
-            link QM${i}ed$b.mo -> QM${i}ec.y$b
+            program QM${i}eg$b $CHX/expert${K}_gu_fp4_b.chx r=$PB b=$b n=$EH k=$D ne=$NE
+            link QH${2 * i + 1}m.y -> QM${i}eg$b.x
+            resident QM${i}eg$b.q $W/m$i.ex.gu.q4 $I8
+            resident QM${i}eg$b.s $W/m$i.ex.gu.s $I8
+            resident QM${i}eg$b.g $W/m$i.ex.gu.g $F32
+            link QM${i}pk.idx -> QM${i}eg$b.sel
+            program QM${i}ed$b $CHX/expert${K}_down_fp4_b.chx r=$PB b=$b n=$D k=$EH ne=$NE
+            link QM${i}eg$b.y -> QM${i}ed$b.a
+            resident QM${i}ed$b.q $W/m$i.ex.down.q4 $I8
+            resident QM${i}ed$b.s $W/m$i.ex.down.s $I8
+            resident QM${i}ed$b.g $W/m$i.ex.down.g $F32
+            link QM${i}pk.wt -> QM${i}ed$b.wt
+            resident QM${i}ed$b.m $W/m$i.zero_d.f32 $F32
+            link QM${i}pk.idx -> QM${i}ed$b.sel
+        end
+        # the tokens' rows as one matrix; past 16 tokens in two steps, 16 rows a block and then the blocks (section 22.2: Metal binds 31 buffers to a launch), PB a multiple of 16
+        if PB > 16
+            repeat h in 0 .. PB / 16
+                program QM${i}ec$h $CHX/rows_cat16.chx n=$D bn=$BN
+            end
+            repeat b in 0 .. PB
+                link QM${i}ed$b.mo -> QM${i}ec${b / 16}.y${b - b / 16 * 16}
+            end
+            program QM${i}ec $CHX/rows_cat${PB / 16}.chx n=${16 * D} bn=$BN
+            repeat h in 0 .. PB / 16
+                link QM${i}ec$h.o -> QM${i}ec.y$h
+            end
+        else
+            program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
+            repeat b in 0 .. PB
+                link QM${i}ed$b.mo -> QM${i}ec.y$b
+            end
         end
     end
     program QM${i}sg $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX

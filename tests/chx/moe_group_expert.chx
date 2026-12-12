@@ -1,0 +1,25 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 3: the expert of each chunk, the number of experts that end at it or before. The 16 c16 chunks are numbered 16 ar[b] + ar[0 .. 15].
+// A chunk past the last expert's end names n, which a kernel's `pick` holds to n - 1: its rows are read by nobody.
+algo moe_group_expert(c16, n)
+  in  end: f32[1, n]
+  in  ar:  f32[1, n]
+  in  ac:  f32[n, 1]
+  out ex:  f32[c16 * 16]
+{
+  grid b over c16
+  let hi = load ar[0, b ; 1, 1]
+  let h  = hi * 16.0
+  let lo = load ac[0, 0 ; 16, 1]
+  let j  = lo + h
+  let jh = j + 0.5
+  let z  = zeros f32[16, n]
+  let jb = z + jh
+  let e  = load end
+  let d  = jb - e
+  let s  = step d
+  store rowsum s -> ex[b * 16]
+}
+
+schedule moe_group_expert for apple-m-series { threads 256 }
+schedule moe_group_expert for nvidia-ada     { threads 256 }
+schedule moe_group_expert for amd-cdna3      { threads 256 }
