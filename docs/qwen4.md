@@ -773,6 +773,8 @@ The main thread, in samples of the second run (about 1 ms each):
 
 ## 22. P8: a pass's tokens grouped by expert (design, 2026-12-10, written before the code)
 
+**Corrected by section 26 (2026-12-12):** this section takes passes of 256 to be what makes grouping pay, and Ollama to read 875 tokens a second. Measured since: grouping pays at passes of 128 (26.3), 256 is no faster than 128 (25.5), and Ollama reads about 1,400 (26.1). The slices are 26.4's.
+
 What it is for: a prompt is read at about 125 tokens a second (21.6) and Ollama reads 875 (section 16). Section 20 found a pass's GPU time at 5.4 to 6 ms a token, about half of it the experts, which a pass does not share: each token runs its own two expert launches (`expert8_gu_fp4_b`, `expert8_down_fp4_b`), 2 `PB` launches a layer. 17.5 proposed reading an expert once for all the tokens that chose it. This section measures what that would save before designing it, and finds the saving in the decoding, not the reading.
 
 ### 22.1 What bounds the experts now **[measured, 2026-12-10, M4 Max, layer 0's real expert weights, `CANCHOGPU_PROFILE=2` (each launch alone, the command buffer's clock), the median of 15 to 35 requests; scratch session files, not committed]**
@@ -1250,5 +1252,90 @@ As 25.3 says. `src/names.cho` is the index of the programs' names. `session.open
   | 128 | 9.7 s | 170.3 s | 179.9 s |
   | 256 | 10.4 s | 172.7 s | 183.1 s |
 
-  **256 is not under 128: it is about 3 s slower, in the request.** With the setup the same at both sizes, what is left is the request. 24.5 measured 256's request at 171 s against 128's 170.7, one run each. Here, two runs each, 256's is 2.4 to 4.1 s longer. The setup was what made 256 the slower whole (24.5), and it is gone. Passes of 256 still do not make the prompt faster than passes of 128. `scripts/qwen4-serve` is not changed: it passes 16 tokens a pass.
+  **256 is not under 128: it is about 3 s slower, in the request.** With the setup the same at both sizes, what is left is the request. 24.5 measured 256's request at 171 s (three runs) against 128's 170.7 (one). Here, two runs each, 256's is 2.4 to 4.1 s longer. The setup was what made 256 the slower whole (24.5), and it is gone. Passes of 256 still do not make the prompt faster than passes of 128. `scripts/qwen4-serve` is not changed: it passes 16 tokens a pass.
 * **"Done when", item by item:** the time to "listening" no longer grows from 128 to 256 (held), and is under 10 s at 256 in three runs of four (one is 10.4 s). The 24k prompt's wall is not 256's under 128's (not held): it is 2 to 3 % longer.
+
+## 26. P8b: where a pass of 128 goes, the dense products on the matrix unit, and the experts grouped at 128 (2026-12-12; 26.1 to 26.3 measured before the code)
+
+What it is for: 22 designed the experts' grouping for passes of 256. 25.5 found that 256 does not beat 128. This section measures Ollama and this server again on the same prompts, says where the GPU's time in a pass of 128 goes, and finds two savings: one that 22 did not see, in the dense products, and the grouping, which pays at 128 already.
+
+### 26.1 Beside Ollama **[measured, 2026-12-12, M4 Max with 64 GiB]**
+
+Raw greedy prompts, each with a first line of its own so that nothing is cached, timed by the client. One server at a time; Ollama 0.40.21 (`qwen4:35b-a3b-nvfp4`, 32,768 positions) first and last. Generating is 257 new tokens less 1, after a prompt of 50.
+
+| | passes of 16 (`scripts/qwen4-serve`) | passes of 128 | Ollama |
+|---|---|---|---|
+| generating, tokens a second | 46 | 44 | 88 to 105 (78 to 84 in the busier first round) |
+| a prompt of 2,592 | 17.9 s, 145 a second | 16.2 s, 160 | 1.84 s, 1,410 |
+| a prompt of 24,511 | 183.9 s, 133 a second | 164.3 s, 149 | 16.9 s, 1,450 |
+| a prompt of 50, one new token | 0.38 s | 1.17 s | 0.14 s |
+
+* The load average was 5 to 7.5 in Ollama's first round and in most of the runs at 128, and under 3 after. Ollama's first run of each long prompt (7.2 s and 38.5 s) is left out: its repeats took a quarter and under a half of that.
+* **Passes of 128 answer a short prompt later**: what does not fill a pass is read a token a step, up to 127 steps.
+* Section 16's 875 tokens a second was a prompt of 1,890 on a busy machine. The number to compare with is about 1,400.
+
+### 26.2 Where a pass of 128 goes **[measured]**
+
+`CANCHOGPU_PROFILE=1` on the server: a command buffer holds four layers, 1,201 launches, and the GPU runs it in about 62 ms. `CANCHOGPU_PROFILE=2` (each launch alone) over 2,816 tokens of 23.8's run names two families that take most of it:
+
+| | each launch alone, a token |
+|---|---|
+| the experts (`expert8_gu_fp4_b`, `expert8_down_fp4_b`) | 3.3 ms |
+| the dense MXFP8 products (`matmul_mx8_pass`) | 2.1 ms |
+| the dense f32 products (`matmul_rows_pass`) | 0.25 ms |
+
+**Launches timed alone overstate both**, since in a pass many run side by side. The 256 expert launches of one layer, for 128 tokens on layer 0's weights, take 14.9 ms alone and added up, and **8.0 ms** in one command buffer. So the experts are about 32 of a buffer's 62 ms.
+
+### 26.3 Two savings **[measured, scratch kernels, not committed]**
+
+**The dense products do not use the matrix unit.** `matmul_mx8_pass` takes 4 rows of x a threadgroup and multiplies them in scalar code, which is what 17.2a found best for 16 rows. With 128 rows there is enough to do better: a threadgroup decodes a tile of weights once into its memory and the matrix unit multiplies it by 64 rows (`mma`). Layer 0's largest, 8,192 x 2,048, alone:
+
+| rows | today | on the matrix unit |
+|---|---|---|
+| 128 | 3.54 ms | **1.24 ms** (64 rows by 32 outputs a threadgroup, 32 columns a tile, the weights staged as f32; 1.25 to 2.3 ms for the other shapes tried) |
+| 16 | 0.44 ms | 0.32 ms |
+
+The answers differ by 3.3e-7 of a largest value of 0.56. In the server at passes of 128, with both families of dense products so, MXFP8 and f32 (new, today's, new again):
+
+| | new | today's | new |
+|---|---|---|---|
+| the prompt of 2,593, three runs | 15.1 to 15.2 s | 16.7 to 16.8 s | 14.9 to 15.1 s |
+| the prompt of 24,512, two runs | 157.2, 155.1 s | 170.2, 168.0 s | 153.3, 151.5 s |
+
+**About 9 to 10 % less.** Less than the launches alone promised, for the reason in 26.2. A buffer of four layers then takes about 55.6 ms, a pass about 565 ms on the GPU, 4.4 ms a token, and the host adds about 1.2 ms a token.
+
+**The f32 products are left as they are.** What was found after both kernels were written:
+
+* **They add no speed.** The prompt of 2,594, six runs each: 14.9 to 15.4 s with the MXFP8 products alone on the matrix unit, 15.1 to 15.3 s with both.
+* **With them, a token chose another expert.** After 700 ids at passes of 128, the largest logit difference from the steps was 0.96 with both, 0.96 with the f32 products alone, and 1.9e-5 with the MXFP8 products alone (2.0e-5 for today's kernels). The first token to part is 29, at layer 19: its 8th and 9th experts' scores are 4.8e-6 apart, the two runs' scores there differ by up to 1.3e-5, and the order turns. That is a tie at the size of f32 rounding, not a wrong product: the layers before differ by 1.8e-5 at most. The first token answered was the same in every run.
+* **So a comparison of logits is not a proof of a kernel on this model**: any change in rounding can turn such a tie, the MXFP8 products' too on another prompt. The kernel's own comparison (26.4) is what holds it.
+
+**The experts' grouping pays at 128.** 22.1 expected it to need 256, for 8 rows an expert. But a chunk of 8 rows costs the same however many of them are real, and **at 128 tokens the choices fill at most `PB` + 224 = 352 chunks** (the sum over experts of `ceil(c / 8)` is at most `(8 PB + 7 x 256) / 8`). Layer 0's weights, each launch alone, the median of 8:
+
+| chunks | gate and up, with the activation | down |
+|---|---|---|
+| 256 | 1.57 ms | 0.78 ms |
+| 352 (`PB` 128) | 1.53 ms | 1.07 ms |
+| 512 | 2.67 ms | 1.55 ms |
+
+* **2.6 ms for the two at 128, against 8.0 ms today**, before the small kernels that arrange the rows. The form is `matvec_fp4_pass_h`'s (register fragments, `frag` 4, 32 outputs a threadgroup). One row was checked against `expert8_gu_fp4_b`: within 1.4e-9 of a largest value of 6.9e-3.
+* **[reckoned]** With the arranging at 0.3 ms a layer, a pass falls by about 200 ms, 1.6 ms a token: the prompt of 24,512 in about 113 s, **about 215 tokens a second**. That is still 6 to 7 times behind Ollama.
+
+### 26.4 The design, in slices
+
+* **P8b1. The MXFP8 products on the matrix unit** (this change). **`matmul_mx8_mma`**, with the parameters of `matmul_mx8_pass` (`m`, `n`, `k`, `bm`), so that a model file takes either; `bm` rows a threadgroup, 64. Metal only, as every product with an f32 operand on the matrix unit is (rule `lowering` on CUDA, `docs/diffusion.md` V3c). `models/qwen4_step.model` names the pass's kernel `PMX` and its rows a threadgroup `PBX`, by default today's: a pass of 16 and the toy (`PB` 4) expand to the same session as before, and a pass of a multiple of 64 may be given `PMX=matmul_mx8_mma PBX=64`.
+  * **How it is held:** cases and goldens; `tests/qwen4_dense.sh`: it answers what the scalar form answers to 1e-5 of the largest value, over every E4M3 code that is a number, at two sizes, on the interpreter (in the gate) and on the Metal device (by hand), with five mutants on the interpreter; the real model's logits after 700 ids at 128.
+  * **Done when** those hold and the long prompt is read at least 7 % faster than with today's kernels, in alternating runs.
+* **P8b2. The experts grouped at 128**: 22.3's kernels, with the grid `PB` + 224 chunks instead of `PB` + 256. Its "done when" replaces 22.5's: faster than 200 tokens a second at passes of 128.
+* **P8b3. Two pass sizes in one session**, 128 and then 16 for what is left, so that a short prompt does not pay for long ones (26.1). Until then `scripts/qwen4-serve` stays at 16, and gains nothing from P8b1. A design of its own: it needs a second pass phase over the same caches and states.
+
+### 26.5 P8b1, built **[measured, 2026-12-12]**
+
+The server at passes of 128, `PMX=matmul_mx8_mma PBX=64` and the model file's defaults in turn, twice each, the load average 3 to 6.5:
+
+| | matrix unit | today's |
+|---|---|---|
+| the prompt of 2,594, six runs | 14.9 to 15.1 s | 16.3 to 16.8 s |
+| the prompt of 24,513, four runs | 152.5 to 155.4 s, 159 tokens a second | 167.1 to 169.0 s, 146 a second |
+
+**"Done when" holds:** the long prompt takes 8.4 % less time (153.9 s against 168.1 s, the means), and the slowest run with the matrix unit is faster than the fastest without. The logits after 700 ids are within 1.9e-5 of the steps', and the kernel answers what the scalar one does on the interpreter and on the Metal device.

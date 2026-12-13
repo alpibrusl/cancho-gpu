@@ -1,0 +1,26 @@
+// y = x w^T for m rows with MXFP8 weights on the matrix unit (docs/qwen4.md section 26.4): matmul_mx8_pass.chx for passes of 64 tokens and more. A threadgroup takes bm rows of x and bn
+// outputs; a tile of the weights is decoded once into its memory, as f32, for all the rows. The same parameters as matmul_mx8_pass.chx, so a model file takes either. Metal only: CUDA's
+// `wmma` multiplies f16 tiles, and the lowering refuses an f32 operand there (`lowering`), as gemm_mma_f.chx's.
+algo matmul_mx8_mma(m, n, k, bm)
+  in  x:  f32[m, k]
+  in  wq: i8[n, k]
+  in  ws: f32[n, k / 32]
+  in  wg: f32[n]
+  out y:  f32[m, n]
+  tile bn, bk, bs
+{
+  grid i over n / bn, j over m / bm
+  let acc = zeros f32[bm, bn] @frag
+  let acc = for p in 0 .. k / bk with acc {
+    let at = load x[j * bm, p * bk ; bm, bk] @shared
+    let q  = load wq[i * bn, p * bk ; bn, bk]
+    let s  = load ws[i * bn, p * bs ; bn, bs]
+    let g  = load wg[i * bn ; bn]
+    let w  = dequant_mx8 q s g 32
+    let wt = stage f32 w
+    yield mma acc at wt
+  }
+  store acc -> y[j * bm, i * bn]
+}
+
+schedule matmul_mx8_mma for apple-m-series { threads 256 warps 4 2 bn 32 bk 32 bs 1 }
