@@ -36,7 +36,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd cancho
-          cargo build --release -p cancho
+          sh scripts/build-standalone.sh --seed --rev "$(git rev-parse HEAD)" --out target/release
           mkdir -p ~/cancho-bin
           cp target/release/cancho ~/cancho-bin/
 
