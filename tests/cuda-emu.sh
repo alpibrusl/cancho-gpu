@@ -66,6 +66,7 @@ if [ $((passed + failed)) -ne "$total" ]; then
 fi
 known_bug=0
 known_noref=0
+known_distinct=0
 while IFS='|' read -r name kind _; do
   case "$name" in ''|'#'*) continue ;; esac
   line=$(grep "^FAIL $name " "$OUT/results.txt" || true)
@@ -73,6 +74,8 @@ while IFS='|' read -r name kind _; do
     echo "$name: listed in tests/cuda-emu-known.txt as $kind but it does not fail -- remove the line"; fail=1
   elif [ "$kind" = noref ]; then
     case "$line" in *'error[interp]'*) known_noref=$((known_noref + 1)) ;; *) echo "$name: listed as noref but failed otherwise: $line"; fail=1 ;; esac
+  elif [ "$kind" = distinct ]; then
+    case "$line" in *emu-race*) known_distinct=$((known_distinct + 1)) ;; *) echo "$name: listed as distinct but failed otherwise: $line"; fail=1 ;; esac
   else
     known_bug=$((known_bug + 1))
   fi
@@ -83,5 +86,5 @@ grep '^FAIL ' "$OUT/results.txt" | while read -r _ name rest; do
   fi
 done >"$OUT/unexpected.txt"
 if [ -s "$OUT/unexpected.txt" ]; then cat "$OUT/unexpected.txt"; fail=1; fi
-echo "$total emitting cases through the emulator: $passed passed, $failed failed ($known_bug real bugs in the emitted CUDA, $known_noref without a reference: the interpreter cannot hold them)"
+echo "$total emitting cases through the emulator: $passed passed, $failed failed ($known_bug real bugs in the emitted CUDA, $known_noref without a reference: the interpreter cannot hold them; $known_distinct that need distinct places: tests/given_emu.sh)"
 exit $fail

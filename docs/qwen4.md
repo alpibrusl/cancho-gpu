@@ -1359,6 +1359,7 @@ The server at passes of 128, `PMX=matmul_mx8_mma PBX=64` and the model file's de
 **Right:**
 
 * `tests/qwen4_group.sh`, in the gate: for 32 tokens and 64 experts, the places and the chunks' experts are awk's own arrangement exactly, and each token's row is the per-token kernels' within 1e-5; with experts taken by 8, 9, 16, 24 and 32 tokens; nine mutants killed. By hand the same two comparisons hold on the Metal session.
+* **`moe_group_rows` needs distinct places**, which `moe_group_place` gives (the first bullet). The emulators' random inputs are not distinct, and the gate's first run found the race they make. `tests/given_emu.sh` runs the kernel on both emulators with distinct places: the interpreter's answer, no race; with one place given twice, the race is found. The random cases are listed in `tests/cuda-emu-known.txt` under a kind of their own, `distinct`, and must keep failing as a race.
 * `tests/qwen4_step.sh`: the toy's grouped passes answer what its steps do, with two mutants of the model file.
 * The real model after 700 ids at passes of 128: the logits are within 2.1e-5 of the steps'. 26.3's warning about near ties holds here too.
 
