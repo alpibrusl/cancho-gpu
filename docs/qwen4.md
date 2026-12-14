@@ -1271,7 +1271,7 @@ Raw greedy prompts, each with a first line of its own so that nothing is cached,
 | a prompt of 50, one new token | 0.38 s | 1.17 s | 0.14 s |
 
 * The load average was 5 to 7.5 in Ollama's first round and in most of the runs at 128, and under 3 after. Ollama's first run of each long prompt (7.2 s and 38.5 s) is left out: its repeats took a quarter and under a half of that.
-* **Passes of 128 answer a short prompt later**: what does not fill a pass is read a token a step, up to 127 steps.
+* **Passes of 128 answer a short prompt later**: what does not fill a pass is read a token a step, up to 127 steps. Section 27 is about that, and about why generating was slower at 128 (27.3).
 * Section 16's 875 tokens a second was a prompt of 1,890 on a busy machine. The number to compare with is about 1,400.
 
 ### 26.2 Where a pass of 128 goes **[measured]**
@@ -1327,7 +1327,7 @@ The answers differ by 3.3e-7 of a largest value of 0.56. In the server at passes
   * **How it is held:** cases and goldens; `tests/qwen4_dense.sh`: it answers what the scalar form answers to 1e-5 of the largest value, over every E4M3 code that is a number, at two sizes, on the interpreter (in the gate) and on the Metal device (by hand), with five mutants on the interpreter; the real model's logits after 700 ids at 128.
   * **Done when** those hold and the long prompt is read at least 7 % faster than with today's kernels, in alternating runs.
 * **P8b2. The experts grouped at 128**: 22.3's kernels, with the grid `PB` + 224 chunks instead of `PB` + 256. Its "done when" replaces 22.5's: faster than 200 tokens a second at passes of 128.
-* **P8b3. Two pass sizes in one session**, 128 and then 16 for what is left, so that a short prompt does not pay for long ones (26.1). Until then `scripts/qwen4-serve` stays at 16, and gains nothing from P8b1. A design of its own: it needs a second pass phase over the same caches and states.
+* **P8b3. Two pass sizes in one session**, 128 and then 16 for what is left, so that a short prompt does not pay for long ones (26.1). Until then `scripts/qwen4-serve` stays at 16, and gains nothing from P8b1. A design of its own: it needs a second pass phase over the same caches and states. **Designed in section 27.**
 
 ### 26.5 P8b1, built **[measured, 2026-12-12]**
 
@@ -1371,3 +1371,88 @@ The server at passes of 128, `PMX=matmul_mx8_mma PBX=64` and the model file's de
 | the prompt of 24,513, four runs | 108.0, 109.5, 114.5, 122.3 s: 216 tokens a second at the mean | 150.7 to 159.9 s, 157 |
 
 **"Done when" holds:** 216 tokens a second at the mean against the 200 asked; the slowest run, the first long prompt of a fresh server, is just over it (200.5). With P8b1 the long prompt goes from 168 s to 114 s. Ollama's 16.9 s (26.1) is still 6.7 times faster.
+
+## 27. P8b3: two pass sizes in one session (design, 2026-12-14, written before the code; 27.1 to 27.3 measured on a prototype)
+
+What it is for: passes of 128 read a long prompt 1.7 times as fast as passes of 16, and answer a prompt of 50 tokens almost three times later (26.1), because what does not fill a pass is read a token a step. So `scripts/qwen4-serve` still reads 16 tokens a pass, and gained nothing from P8b1 and P8b2. This section puts both sizes in one session: passes of 128 while one fits, then passes of 16, then steps.
+
+The prototype is a scratch copy, not committed: the model file with its pass phase written out a second time under other names, and the server choosing between the two. Every figure is the Metal server at 32,768 positions, M4 Max with 64 GiB, the `step2` weights; a raw greedy prompt with a first line of its own, timed by the client; the load average 4 to 11.
+
+### 27.1 The prompts **[measured, 2026-12-14]**
+
+One new token. Each cell is the range of its runs: two servers at 16, one at 128 and two at 128 then 16, each prompt three times a server (the prompt of 2,594 twice, the longest once, and at 16 on one server only):
+
+| a prompt of about | passes of 16 (shipped) | 128 (P8b2) | **128, then 16** |
+|---|---|---|---|
+| 52 | 0.43 to 0.50 s | 1.22 to 1.33 s | **0.45 to 0.46 s** |
+| 143 | 1.02 to 1.23 s | 0.81 to 0.85 s | **0.83 to 0.85 s** |
+| 232 | 1.72 to 1.77 s | 2.98 to 3.04 s | **1.32 to 1.34 s** |
+| 428 | 3.11 to 3.18 s | 2.42 to 2.77 s | **1.85 to 1.89 s** |
+| 816 | 5.64 to 5.89 s | 3.77 to 3.88 s | **3.25 to 3.33 s** |
+| 2,594 | 18.2 to 18.3 s | 9.9 to 10.1 s | **9.4 to 9.7 s**, 270 tokens a second |
+| 24,513 | 191.8 s, 128 a second | 111.0 s | **108.3, 107.0 s**, 228 a second |
+
+* **Two sizes are as fast as 16 at the shortest prompt and faster at every other.** Against 128 alone they lose nothing beyond the runs' spread.
+* **The other size tried for the rest, 32, is no better**: 0.75 to 0.77 s at 54 tokens, and 2 to 8 % slower from 145 tokens to 818, the same at 234 and at 2,596.
+* `matmul_mx8_mma` in the small pass was tried with `bm` 16 and is refused (`lowering`: its tile of 32 outputs does not split at 16 rows). 26.3 saw 0.32 ms for 0.44 at 16 rows with other tiles; the small pass keeps `matmul_mx8_pass`.
+* Ollama's 1.84 s and 16.9 s (26.1, not run again) are still 5 and 6.4 times faster.
+
+### 27.2 What holding both costs **[measured]**
+
+| | 16 | 128 | 128 and 16 |
+|---|---|---|---|
+| the session file, expanded | 21,484 lines, 4,267 programs | 13,204 lines, 3,267 programs | 28,445 lines, 6,008 programs |
+| to "listening" | 7.6, 7.8 s | 7.6 s | 6.3 to 9.6 s, seven runs |
+| the server's footprint | 24 GB | 28 GB | 29 GB |
+| after 700 ids, the largest logit difference from the steps' | 1.6e-3 | 2.1e-5 | 2.1e-5 |
+
+* **The second size costs 1 GB**: the weights, the tables, the caches and the states are found by their file, their roll or their `share`, whatever the number of phases. **Against the shipped server the cost is 5 GB**, nearly all the pass of 128's own buffers. A machine with 32 GB that runs the shipped server may not run this one, so the small form stays to be asked for (27.4).
+* The session of the last row read its 700 ids in 5 passes of 128, 3 of 16 and 12 steps. The new id is 11, as in every other form.
+* **Nothing in `src/session.cho` or `src/phase.cho` has to change**: a session may have several phases already (`docs/resident.md` section 35), a parameter may be shared by one of each, and a roll is stored once in each.
+
+### 27.3 A generated token was slower with a large pass loaded, and why **[measured]**
+
+26.1 had 44 generated tokens a second at 128 against 46 at 16 and did not say why; no pass runs while an answer is generated. Two answers of 257 tokens a server, the prompt's time taken off, ms a token:
+
+| | 16 | 128 in the session (alone, or with 16 or 32) |
+|---|---|---|
+| as it is | 22.3 to 22.7 (two servers) | **23.8 to 25.2** (seven servers) |
+| with the change below | 22.1, 22.2 (one server) | **22.1 to 22.5** (two servers) |
+
+**Before each request, `on_device` (`device/msession.cho`) encodes the inputs of every phase, and only then asks whether the phase is the request's.** So a step encoded the pass's 128 rows of 2,048 n-gram numbers, 262,144 numbers that it did not send: about 2 ms a token. Asking first removes it. The runs alternated: with the change, without, with.
+
+### 27.4 The design
+
+* **`device/msession.cho`**: an input is encoded only when its phase runs. The answers do not change, since what was encoded was dropped.
+* **`models/qwen4_step.model`**: the pass's blocks take their size and its settings as arguments, `(PB, PBM, PBX, PMX, GROUP)`, which shadow the file's constants, so the bodies stay as they are and are written once. The programs carry the size in their names, `Q128A3op` and `Q16A3op` for `QA3op`. (A text argument cannot be put before a letter, `${q}A`: the model language refuses a text in an expression. The number can, and needs no change to the language.) `GC` is computed in the block.
+  * **`TB`**, the tokens of the second phase `tail`, by default 0: none. Its products are the scalar ones at `PBM` 4 and its experts are not grouped: at 16 tokens, grouping would run 256 chunks for 128 choices.
+  * With `TB=0` the session is today's under the new names.
+* **`qwen4/qserve.cho`**: one function says how many of a prompt's tokens the next line reads: `PB` while that leaves one more, else `TB` while that leaves one more, else 1. The three places that now each test for a pass (the ranges to read ahead, the line, the answer taken) ask it. The line starts with `pass 1` or `tail 1`. **The prototype shows why it must be one function:** two of the three had the new rule and the line the old one, and the server answered correctly, only slowly.
+  * Refused (`qwen4-session`): a `tail` with no `pass`, a `tail` of one token, and a `tail` not smaller than the `pass`.
+  * What the server says when it starts names both sizes.
+* **`tests/qwen4_gpu.cho`**: `drive-pass` takes `PB` or `PB,TB`.
+* **`scripts/qwen4-serve`**: passes of 128, grouped, on the matrix unit, then of 16, by default. **`--pass 16`** asks for today's session, for a machine without the 5 GB; any other number is a usage mistake.
+
+### 27.5 How it is held
+
+* **In the gate:**
+  * `tests/qwen4_step.sh`: the toy with passes of 8 and then 4 (8 grouped and not), through a prompt that takes both and steps: every step's id and logits are the steps'. Mutants: a state of the `tail` not shared (each of the three), and the `tail`'s keys stored from the first phase's program.
+  * `tests/qwen4_serve.sh`: the server's lines are `drive-pass 8,4`'s byte for byte, with prompts that end on each edge: one more than a pass, one more than a tail, exactly a pass, exactly a pass and a tail, and an end token inside a tail. The number of lines of each kind is checked, since a server that never uses the `tail` answers correctly. Mutants: a `tail` that counts in a state of its own, and each of the two choices off by one. The three refusals. A conversation that goes on from the last request.
+  * `tests/phase.sh`: three phases in one session, two of them sharing one state with the session's own.
+  * The expansions at `PB` 4, 16 and 128 without a `tail` are today's once the names are put back.
+* **By hand, on the Metal device:** the same session tests, and the logits after 700 ids.
+* **Done when**, on the server that `scripts/qwen4-serve` starts, against main's, two servers each in alternation:
+  * a prompt of 24,500 tokens is read at 200 tokens a second or more;
+  * no prompt of 27.1's lengths takes longer than main's by more than 5 %;
+  * a generated token takes no longer than main's by more than 2 %;
+  * the footprint is under 30 GB.
+
+### 27.6 Slices
+
+One change, in two commits that each pass alone: the inputs encoded for the request's phase only (27.3), then the rest.
+
+### 27.7 What it will not be
+
+* **A pass partly filled.** A prompt of 128 and 120 more still takes 7 passes of 16 and 8 steps for the rest, about 1 s **[reckoned from 27.1's rows]**, where a pass of 128 takes about 0.45 s. Reading the rest in a pass padded to 128 would halve that. But the recurrences would have to stop at the last real token and the caches and the count go up by fewer than the stride: a change to phases themselves, for at most half a second a prompt.
+* **Faster experts or products**: a pass of 128 is P8b2's.
+* **Nearer Ollama on long prompts than 6 times.** Where the rest of a pass goes was last measured in 26.2, before P8b1 and P8b2, and should be measured again before another design.
