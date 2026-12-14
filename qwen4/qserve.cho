@@ -2,7 +2,7 @@ edition 5;
 module qserve;
 
 // `qserve` -- the server of Qwen4-35B-A3B without its engine (docs/qwen4.md section 14): a request of Ollama's API or OpenAI's becomes a job, and a job is a machine that says the
-// next line for the session and takes the id it answers. The two programs that run it (qwen4/serve-cpu-main.cho, qwen4/serve-metal-main.cho) own the socket and the session; the
+// next request for the session (its numbers as f32 bytes, docs/qwen4.md section 29.3) and takes the id it answers. The two programs that run it (qwen4/serve-cpu-main.cho, qwen4/serve-metal-main.cho) own the socket and the session; the
 // HTTP is kolibri/kserve.cho's, used by its name.
 //
 //     POST /api/generate           {"prompt": "...", "system": "...", "raw": false, "think": false, "options": {"num_predict": 256}}
@@ -15,7 +15,7 @@ module qserve;
 //
 // When the session file has the phase `pass` (PASS=1, docs/qwen4.md section 17), of stride PB, a prompt is read PB tokens a request while a pass leaves one more of it: the
 // request `pass 1 ID0 ... ID(PB-1)` and the PB tokens' rows, token by token, whose answer is not used. The prompt's last token is always a step, which chooses.
-// With a phase `tail` too (TB, section 27), what is left when a pass no longer fits is read TB tokens a request in the same way, the line starting `tail 1`.
+// With a phase `tail` too (TB, section 27), what is left when a pass no longer fits is read TB tokens a request in the same way, a request of that phase.
 //
 // The server remembers the ids its session ran. A request whose ids begin with all of them goes on from there, so a conversation that grows by a turn reads only the new turn.
 // Any other request starts the session again: the line `restart`, which is the engine's and no request of the session (the carried states as their files have them, and
@@ -43,7 +43,7 @@ import phase;
 
 // The configuration: 0 the port, 1 the model's name, 2 the key or -1, 3 the positions, 4 trace, 5 the store's directory, 6 the manifest, 7 the session file, 8 its definitions,
 // 9 loopback, 10 the requests so far, 11 the most new tokens of a request that names none, 12 the tokenizer, 13 the ids the session ran, 14 how many, 15 the store, 16 the PLE's
-// table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a line is written, 22 to 24 the sampler's,
+// table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a request is written, 22 to 24 the sampler's,
 // 25 the tokens of a pass (0: the session has no phase `pass`), 26 of a tail (0: no phase `tail`).
 pub fn c_port() -> [] int {
     return 0;
@@ -168,8 +168,8 @@ pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] in
     return pb;
 }
 
-// How many tokens of a prompt of `np` ids the next line reads from position `k` (section 27): a pass's while that leaves one more of it, else a tail's while that does, else 1, a
-// step. The one place that chooses: the ranges to read ahead (`spans`), the line (`next`) and what is done with its answer (`took`) all ask it.
+// How many tokens of a prompt of `np` ids the next request reads from position `k` (section 27): a pass's while that leaves one more of it, else a tail's while that does, else 1, a
+// step. The one place that chooses: the ranges to read ahead (`spans`), the request (`next`) and what is done with its answer (`took`) all ask it.
 fn reads[&m](m: &m [int], cfg: int, k: int, np: int) -> [] int {
     let pb = m[cfg + c_pass()];
     if pb > 0 && k + pb < np {
@@ -900,8 +900,8 @@ pub fn said[&m, &t](m: &m [int], t: &!t [byte], cfg: int, data: int) -> [] int {
     return text.handle(line, at - line);
 }
 
-// The n-gram table's ranges that the line `next` is about to make will read, in the order of its reads (docs/qwen4.md section 21): a list of `(blob, offset in its file,
-// length)` three words each, empty for a line of no rows; or -1 with a refusal, the one the reads would give. The tokens and their ids are `next`'s own.
+// The n-gram table's ranges that the request `next` is about to make will read, in the order of its reads (docs/qwen4.md section 21): a list of `(blob, offset in its file,
+// length)` three words each, empty for a request of no rows; or -1 with a refusal, the one the reads would give. The tokens and their ids are `next`'s own.
 pub fn spans[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, j: int) -> [] int {
     let out = mem.list(m);
     if m[j + 8] != 0 || m[j + 9] == 1 {
@@ -1043,7 +1043,7 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
     return text.handle(data, at - data);
 }
 
-// The answer of the line `next` gave. 0, or -1 with a refusal: the session answered what it cannot have.
+// The answer of the request `next` gave. 0, or -1 with a refusal: the session answered what it cannot have.
 pub fn took[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, j: int, sess: int, v: float) -> [] int {
     if m[j + 4] == 1 {
         if v != 0.0 {
@@ -1057,7 +1057,7 @@ pub fn took[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, 
     let k = m[j + 3];
     let np = mem.size(m, m[j + 1]);
     if m[j + 4] == 3 {
-        // a pass or a tail: its tokens are now the session's, and its answer chooses nothing; `k` is as it was when the line was made, so this is the line's count
+        // a pass or a tail: its tokens are now the session's, and its answer chooses nothing; `k` is as it was when the request was made, so this is its count
         let pb = reads(m, cfg, k, np);
         var b = 0;
         while b < pb {
