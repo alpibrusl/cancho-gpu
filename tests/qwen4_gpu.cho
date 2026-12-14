@@ -1374,19 +1374,34 @@ fn row[&m, &t, &i, &f](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), s
     return 0;
 }
 
+// The tokens of the next request when `left` ids of those given are not run yet: a pass while it leaves one more, else a tail while it does (section 27), else 0, a step.
+fn fits(pb: int, tb: int, left: int) -> [] int {
+    if pb > 0 && pb < left {
+        return pb;
+    }
+    if tb > 0 && tb < left {
+        return tb;
+    }
+    return 0;
+}
+
 // `drive <store> <manifest> <new> <out> <id> ...` (docs/qwen4.md section 13): the host between the tokens of a session of models/qwen4_step.model with GEN=1, which reads this
 // program's standard output and whose answers are its standard input. A request a step, `1 ID` and the PE values of the id's n-gram rows: first the ids given, then each id the
 // session answered (the first number of its line), until `new` ids were answered or one is the end token. Those new ids go to the file `out`, a line.
-// `drive-pass <store> <manifest> <pb> <new> <out> <id> ...` (section 17, P4c), for a session with PASS=1 of stride `pb`: while a pass of `pb` of the ids given leaves one more,
+// `drive-pass <store> <manifest> <pb>[,<tb>] <new> <out> <id> ...` (section 17, P4c), for a session with PASS=1 of stride `pb`: while a pass of `pb` of the ids given leaves one more,
 // one request `pass 1 ID0 ... ID(pb-1)` and the pb tokens' PE values, token by token; its answer's line is read and not used. The rest of the ids given are steps, as `drive`.
-fn drive[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args, o: int, pb: int) -> [io_read, io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
+// `<pb>` may be `PB,TB`, for a session with TB too (section 27): what a pass no longer fits is read in requests `tail 1 ID0 ... ID(tb-1)` while one of them leaves one more.
+fn drive[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""), args: &a Args, o: int, pb: int, tb: int) -> [io_read, io_write, fs_read(""), file_read, fs_write(""), file_write, args] int {
     let n = arg_count(args) - o - 2;
     let new = qstore.count_of(t, text.from_bytes(m, t, arg(args, o)));
-    if new < 0 || n < 1 || pb < 0 {
+    if new < 0 || n < 1 || pb < 0 || tb < 0 {
         return 0 - 2;
     }
     if pb == 1 || pb > 4096 {
         return err.fail(m, t, "qwen4-drive", text.lit(m, t, "a pass is 2 to 4096 tokens"));
+    }
+    if tb == 1 || tb > 0 && tb >= pb {
+        return err.fail(m, t, "qwen4-drive", text.lit(m, t, "a tail is 2 tokens or more, and fewer than a pass"));
     }
     let ids = mem.grab(m, n + new);
     var i = 0;
@@ -1438,17 +1453,23 @@ fn drive[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
     var count = n;
     var step = 0;
     var start = 0;
-    while pb > 0 && step + pb <= n - 1 {
-        io.write_all(io, "pass 1");
+    // the tokens of the request being written: a pass's, and once that no longer fits a tail's
+    var size = fits(pb, tb, n);
+    while size > 0 {
+        if size == pb {
+            io.write_all(io, "pass 1");
+        } else {
+            io.write_all(io, "tail 1");
+        }
         var b = 0;
-        while b < pb {
+        while b < size {
             let w = qstore.put_int(t, scratch, m[ids + step + b]);
             io.write_all(io, " ");
             io.write_all(io, t[scratch..scratch + w]);
             b = b + 1;
         }
         b = 0;
-        while b < pb {
+        while b < size {
             if row(m, t, io, fs, store, pr, ids, step + b, start, eos, pe, out, scratch) < 0 {
                 return 0 - 1;
             }
@@ -1466,7 +1487,8 @@ fn drive[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
         if ch < 0 {
             return err.fail(m, t, "qwen4-session", text.n1(m, t, "the session did not answer the pass from step $", step));
         }
-        step = step + pb;
+        step = step + size;
+        size = fits(pb, tb, n - step);
     }
     while step < count {
         let w = qstore.put_int(t, scratch, m[ids + step]);
@@ -1588,15 +1610,25 @@ fn run[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(""
     } else if arg_count(args) >= 7 && is_word(arg(args, 1), "run") {
         status = run_tables(m, t, io, fs, args);
     } else if arg_count(args) >= 7 && is_word(arg(args, 1), "drive") {
-        status = drive(m, t, io, fs, args, 4, 0);
+        status = drive(m, t, io, fs, args, 4, 0, 0);
     } else if arg_count(args) >= 8 && is_word(arg(args, 1), "drive-pass") {
-        let pb = qstore.count_of(t, text.from_bytes(m, t, arg(args, 4)));
-        if pb >= 0 {
-            status = drive(m, t, io, fs, args, 5, pb);
+        // `PB`, or `PB,TB`
+        let given = text.from_bytes(m, t, arg(args, 4));
+        var comma = 0;
+        while comma < text.size(given) && text.at(t, given, comma) != ',' {
+            comma = comma + 1;
+        }
+        let pb = qstore.count_of(t, text.sub(given, 0, comma));
+        var tb = 0;
+        if comma < text.size(given) {
+            tb = qstore.count_of(t, text.sub(given, comma + 1, text.size(given)));
+        }
+        if pb >= 0 && tb >= 0 {
+            status = drive(m, t, io, fs, args, 5, pb, tb);
         }
     }
     if status == 0 - 2 {
-        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest> | mlp <store> <manifest> <layer> <dir> | attn <store> <manifest> <layer> <dir> | tables <store> <manifest> <steps> <positions> <dir> | layers <store> <manifest> <dir> | indexer <store> <manifest> <dir> | run <store> <manifest> <positions> <dir> <id> ... | drive <store> <manifest> <new> <out> <id> ... | drive-pass <store> <manifest> <pb> <new> <out> <id> ...\n");
+        io.error_all(io, "error[qwen4-usage]: qwen4_gpu tensor <store> <manifest> <name> <out> | expert <store> <manifest> <name> <index> <out> | scan <store> <manifest> | mlp <store> <manifest> <layer> <dir> | attn <store> <manifest> <layer> <dir> | tables <store> <manifest> <steps> <positions> <dir> | layers <store> <manifest> <dir> | indexer <store> <manifest> <dir> | run <store> <manifest> <positions> <dir> <id> ... | drive <store> <manifest> <new> <out> <id> ... | drive-pass <store> <manifest> <pb>[,<tb>] <new> <out> <id> ...\n");
         return 2;
     }
     if status < 0 || err.failed(m) {

@@ -1,10 +1,11 @@
 #!/bin/sh
 # Qwen4-35B-A3B on the Metal GPU as a server (docs/qwen4.md sections 14 and 18): Ollama's /api/generate and /api/chat and OpenAI's /v1/chat/completions, the model loaded once.
 #
-#     scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--ctx N] [--loopback]
+#     scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--ctx N] [--pass 16] [--loopback]
 #
-# It writes the session's tables of positions (a few MB in a temporary directory), starts build/cancho-gpu-qwen4 and stays until that ends. A prompt is read 16 tokens a pass while a pass
-# leaves one more of it, the rest a token a step (docs/qwen4.md section 17), and answered a token a step. A request's `temperature`, `top_p`, `top_k` (64 at most) and `seed` are taken; what it does not give is the model's own (temperature 1, the 20 largest, top-p 0.95), and a temperature of 0 is the arg max. A conversation is at most `--ctx` positions (32,768; a multiple of 64 to 65,536): past 2,051 each full-attention layer's indexer chooses the 2,048 it attends to. A
+# It writes the session's tables of positions (a few MB in a temporary directory), starts build/cancho-gpu-qwen4 and stays until that ends. A prompt is read 128 tokens a pass while a
+# pass leaves one more of it, then 16 a pass while that does, the rest a token a step (docs/qwen4.md section 27), and answered a token a step. The process takes 29 GB; with
+# `--pass 16` the passes are of 16 alone and it takes 24, and a long prompt is read almost half as fast. A request's `temperature`, `top_p`, `top_k` (64 at most) and `seed` are taken; what it does not give is the model's own (temperature 1, the 20 largest, top-p 0.95), and a temperature of 0 is the arg max. A conversation is at most `--ctx` positions (32,768; a multiple of 64 to 65,536): past 2,051 each full-attention layer's indexer chooses the 2,048 it attends to. A
 # request that begins with all the session has run goes on from there; any other starts the session again. It listens on every address of the host (`--api-key` on a
 # network), or with `--loopback` on 127.0.0.1 only.
 # The model is Ollama's `qwen4:35b-a3b-nvfp4`: $QWEN4_STORE is the directory that holds its `blobs/` (~/.ollama/models) and $QWEN4_MANIFEST its manifest. Its weights as the
@@ -18,13 +19,16 @@ W=${QWEN4_WEIGHTS:-$CACHE/qwen4-w/step}
 SERVER=${QWEN4_SERVER:-$HERE/build/cancho-gpu-qwen4}
 Q=$HERE/build/qwen4_gpu
 CTX=32768
-usage() { echo "qwen4-serve: $1" >&2; echo "usage: scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--ctx N] [--loopback]" >&2; exit 2; }
+# the sizes a prompt is read in: 128 with the experts grouped and the products on the matrix unit (section 26), then 16
+READ="PB=128 PBM=4 PMX=matmul_mx8_mma PBX=64 GROUP=1 TB=16"
+usage() { echo "qwen4-serve: $1" >&2; echo "usage: scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--ctx N] [--pass 16] [--loopback]" >&2; exit 2; }
 pass=""; port=11434
 while [ $# -gt 0 ]; do
   case "$1" in
     --loopback) pass="$pass --loopback"; shift ;;
     --port) [ $# -ge 2 ] || usage "--port takes a port"; port=$2; pass="$pass --port $2"; shift 2 ;;
     --ctx) [ $# -ge 2 ] || usage "--ctx takes the positions"; CTX=$2; shift 2 ;;
+    --pass) [ $# -ge 2 ] && [ "$2" = 16 ] || usage "--pass takes 16: passes of 16 alone, in 5 GB less"; READ="PB=16 PBM=4"; shift 2 ;;
     --api-key|--name|--max-new) [ $# -ge 2 ] || usage "$1 takes a value"; case "$2" in ''|*[!A-Za-z0-9._:-]*) usage "$1 takes letters, digits and . _ : -" ;; esac; pass="$pass $1 $2"; shift 2 ;;
     *) usage "no option $1" ;;
   esac
@@ -58,4 +62,4 @@ if [ -e "$LOCK" ]; then
 fi
 echo $$ > "$LOCK"; locked=1
 # shellcheck disable=SC2086
-"$SERVER" "$M" "$MAN" "$HERE/models/qwen4_step.model" --ctx "$CTX" $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" NS="$CTX" T="$CTX" GEN=1 CAND=1 PASS=1 PB=16 PBM=4
+"$SERVER" "$M" "$MAN" "$HERE/models/qwen4_step.model" --ctx "$CTX" $pass CHX="$HERE/tests/chx" W="$W" X="$D/x" NS="$CTX" T="$CTX" GEN=1 CAND=1 PASS=1 $READ

@@ -509,10 +509,12 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
     while k < mem.size(m, inputs) {
         let rec = mem.get(m, inputs, k);
         let g = mem.get(m, m[mem.get(m, progs, m[rec]) + 2], m[rec + 1]);
-        let at = devcodec.encode(m, t, fm, g);
         // the inputs of the phase the request runs (docs/resident.md section 35): the others' buffers stay as they are
-        if session.runs(m, sess, m[rec]) && metal.cgpu_upload(ffi, buffer_of(m, bufs, m[rec], m[rec + 1]), t[at..at + m[g + 3] * kinds.size_bytes(m[g])]) < 0 {
-            return device_fail(m, t, ffi, "uploading an input");
+        if session.runs(m, sess, m[rec]) {
+            let at = devcodec.encode(m, t, fm, g);
+            if metal.cgpu_upload(ffi, buffer_of(m, bufs, m[rec], m[rec + 1]), t[at..at + m[g + 3] * kinds.size_bytes(m[g])]) < 0 {
+                return device_fail(m, t, ffi, "uploading an input");
+            }
         }
         k = k + 1;
     }

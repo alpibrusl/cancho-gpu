@@ -1327,7 +1327,7 @@ The answers differ by 3.3e-7 of a largest value of 0.56. In the server at passes
   * **How it is held:** cases and goldens; `tests/qwen4_dense.sh`: it answers what the scalar form answers to 1e-5 of the largest value, over every E4M3 code that is a number, at two sizes, on the interpreter (in the gate) and on the Metal device (by hand), with five mutants on the interpreter; the real model's logits after 700 ids at 128.
   * **Done when** those hold and the long prompt is read at least 7 % faster than with today's kernels, in alternating runs.
 * **P8b2. The experts grouped at 128**: 22.3's kernels, with the grid `PB` + 224 chunks instead of `PB` + 256. Its "done when" replaces 22.5's: faster than 200 tokens a second at passes of 128.
-* **P8b3. Two pass sizes in one session**, 128 and then 16 for what is left, so that a short prompt does not pay for long ones (26.1). Until then `scripts/qwen4-serve` stays at 16, and gains nothing from P8b1. A design of its own: it needs a second pass phase over the same caches and states. **Designed in section 27.**
+* **P8b3. Two pass sizes in one session**, 128 and then 16 for what is left, so that a short prompt does not pay for long ones (26.1). Until then `scripts/qwen4-serve` stays at 16, and gains nothing from P8b1. A design of its own: it needs a second pass phase over the same caches and states. **Designed and built in section 27: the server now reads 128 and then 16.**
 
 ### 26.5 P8b1, built **[measured, 2026-12-12]**
 
@@ -1372,7 +1372,7 @@ The server at passes of 128, `PMX=matmul_mx8_mma PBX=64` and the model file's de
 
 **"Done when" holds:** 216 tokens a second at the mean against the 200 asked; the slowest run, the first long prompt of a fresh server, is just over it (200.5). With P8b1 the long prompt goes from 168 s to 114 s. Ollama's 16.9 s (26.1) is still 6.7 times faster.
 
-## 27. P8b3: two pass sizes in one session (design, 2026-12-14, written before the code; 27.1 to 27.3 measured on a prototype)
+## 27. P8b3: two pass sizes in one session (design, 2026-12-14, written before the code; 27.1 to 27.3 measured on a prototype; built 2026-12-14, 27.8)
 
 What it is for: passes of 128 read a long prompt 1.7 times as fast as passes of 16, and answer a prompt of 50 tokens almost three times later (26.1), because what does not fill a pass is read a token a step. So `scripts/qwen4-serve` still reads 16 tokens a pass, and gained nothing from P8b1 and P8b2. This section puts both sizes in one session: passes of 128 while one fits, then passes of 16, then steps.
 
@@ -1436,8 +1436,8 @@ One new token. Each cell is the range of its runs: two servers at 16, one at 128
 ### 27.5 How it is held
 
 * **In the gate:**
-  * `tests/qwen4_step.sh`: the toy with passes of 8 and then 4 (8 grouped and not), through a prompt that takes both and steps: every step's id and logits are the steps'. Mutants: a state of the `tail` not shared (each of the three), and the `tail`'s keys stored from the first phase's program.
-  * `tests/qwen4_serve.sh`: the server's lines are `drive-pass 8,4`'s byte for byte, with prompts that end on each edge: one more than a pass, one more than a tail, exactly a pass, exactly a pass and a tail, and an end token inside a tail. The number of lines of each kind is checked, since a server that never uses the `tail` answers correctly. Mutants: a `tail` that counts in a state of its own, and each of the two choices off by one. The three refusals. A conversation that goes on from the last request.
+  * `tests/qwen4_step.sh`: the toy with passes of 8 and then 4 (8 grouped and not), through a prompt that takes both and steps: every step's id and logits are the steps'. Mutants, each in the `tail` alone: a state not shared (each of the three), and its keys rotated by the wrong angles. (This said "its keys stored from the first phase's program": the session refuses such a file, a roll stored twice in a phase, so it is no mutant.)
+  * `tests/qwen4_serve.sh`: the server's lines are `drive-pass 8,4`'s byte for byte, with prompts that end on each edge: one more than a pass, one more than a tail, exactly a pass, exactly a pass and a tail, and an end token inside a tail. The number of lines of each kind is checked, since a server that never uses the `tail` answers correctly. A mutant: a `tail` that counts in a state of its own. The three refusals. (The server's own mutants, each of the two choices off by one among them, need a build each and are run by hand, as the test's head says of the others: 27.8.) A conversation that goes on from the last request.
   * `tests/phase.sh`: three phases in one session, two of them sharing one state with the session's own.
   * The expansions at `PB` 4, 16 and 128 without a `tail` are today's once the names are put back.
 * **By hand, on the Metal device:** the same session tests, and the logits after 700 ids.
@@ -1456,3 +1456,28 @@ One change, in two commits that each pass alone: the inputs encoded for the requ
 * **A pass partly filled.** A prompt of 128 and 120 more still takes 7 passes of 16 and 8 steps for the rest, about 1 s **[reckoned from 27.1's rows]**, where a pass of 128 takes about 0.45 s. Reading the rest in a pass padded to 128 would halve that. But the recurrences would have to stop at the last real token and the caches and the count go up by fewer than the stride: a change to phases themselves, for at most half a second a prompt.
 * **Faster experts or products**: a pass of 128 is P8b2's.
 * **Nearer Ollama on long prompts than 6 times.** Where the rest of a pass goes was last measured in 26.2, before P8b1 and P8b2, and should be measured again before another design.
+
+### 27.8 Built **[measured, 2026-12-14]**
+
+As 27.4 has it; `src/session.cho` and `src/phase.cho` are unchanged. `scripts/qwen4-serve` against main's (f1667c8), each from its own launcher, two servers of each in alternation, the load average 5 to 8. Seconds for one new token, the range of all the runs of both servers (three a server; the prompt of 2,594 twice, the longest once):
+
+| a prompt of | main, 16 | **now, 128 then 16** | |
+|---|---|---|---|
+| 52 | 0.439 to 0.451 | **0.444 to 0.471** | 2 % more on average |
+| 143 | 1.22 to 1.25 | **0.80 to 0.83** | 1.5 times as fast |
+| 232 | 1.71 to 1.75 | **1.30 to 1.32** | 1.3 |
+| 428 | 3.12 to 3.16 | **1.83 to 1.88** | 1.7 |
+| 816 | 5.83 to 5.91 | **3.24 to 3.29** | 1.8 |
+| 2,594 | 18.2 to 18.3 | **9.5 to 9.8** | 1.9 |
+| 24,513 | 191.5, 191.6 | **108.4, 106.5**, 226 and 230 tokens a second | 1.8 |
+| an answer of 257 tokens to 52 | 6.25 to 6.28 | **6.19 to 6.24** | about 22.5 ms a token, main 22.7 |
+| the footprint | 24 GB | **29 GB** | |
+
+* **27.5's four conditions hold**: 200 tokens a second or more, no length more than 5 % slower, a generated token no slower, under 30 GB.
+* **The compiler.** The table's servers, both sides, were built by a49ea779. Built by 0.1.2 (431f7628), which main pins, and run again two hours later, two servers of each in alternation, an answer of 257 tokens took 6.41 to 6.45 s on main's and 6.37 to 6.42 here, about 23.4 and 23.3 ms a token. Main's server built by a49ea779 was then as slow (6.40 to 6.46 s), so the 0.7 ms is the machine's, not the compiler's. The prompt of 24,500 tokens: 103.3 s, one run.
+* **`--pass 16`** is main's server: 24 GB, and its times but at 816 tokens, 5.63 to 5.64 s.
+* **The logits after 700 ids** (5 passes of 128, 3 of 16, 12 steps): 2.11e-5 at most from the steps', the new id 11 in both, as the prototype had.
+* **The session files.** With no `tail`, the expansions at `PB` 4, 16 and 128 (grouped and not, with the logits and without) are line for line what main's model file gives, the names put back; with one, the `tail`'s 15,239 lines are those of a pass of 16.
+* **The session tests on the Metal device**: `tests/phase.sh` and `tests/qwen4_step.sh` pass there as on the CPU.
+* **Seven mutants of the server, by hand, all killed** by `tests/qwen4_serve.sh`: each of the two choices one token early and one late, a `tail` never used, a `tail` sent as `pass`, and its answer taken for a pass's.
+* **Ollama** (26.1's figures, not run again) is still about 5 times faster at 2,594 tokens and 6.3 at 24,513.
