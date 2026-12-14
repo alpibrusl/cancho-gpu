@@ -1,4 +1,4 @@
-edition 5;
+edition 9;
 module devcodec;
 
 // A tensor's bytes as a device holds them, and a staging area for them in the text pool: shared by the Metal device programs
@@ -17,6 +17,32 @@ pub fn reserve[&m](m: &!m [int], n: int) -> [] int {
     return at;
 }
 
+// `n` f32 at t[from ..] as numbers at fm[at ..], by the language's own conversions (docs/qwen4.md section 29.1): `f32.from_bits32` of each, which tests/devcodec_test.cho holds.
+pub fn numbers[&t, &x](t: &t [byte], fm: &!x [float], from: int, at: int, n: int) -> [] int {
+    var i = 0;
+    while i < n {
+        let p = from + 4 * i;
+        fm[at + i] = float_of32(f32_of_bits(int_of(t[p]) | int_of(t[p + 1]) << 8 | int_of(t[p + 2]) << 16 | int_of(t[p + 3]) << 24));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `n` numbers at fm[at ..], each the value of an f32, as f32 bytes at t[to ..]: `f32.bits32` of each.
+pub fn bytes_of[&t, &x](t: &!t [byte], fm: &x [float], to: int, at: int, n: int) -> [] int {
+    var i = 0;
+    while i < n {
+        let w = bits_of32(f32_of(fm[at + i]));
+        let p = to + 4 * i;
+        t[p] = byte_of(w & 255);
+        t[p + 1] = byte_of(w >> 8 & 255);
+        t[p + 2] = byte_of(w >> 16 & 255);
+        t[p + 3] = byte_of(w >> 24 & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
 // A tensor's bytes as the device holds them: f32 and f16 as IEEE words,
 // I8 as two's-complement bytes, little-endian. Answers where they start.
 pub fn encode[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], g: int) -> [] int {
@@ -24,13 +50,15 @@ pub fn encode[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], g: int) 
     let size = kinds.size_bytes(dt);
     let (at, n) = (m[g + 2], m[g + 3]);
     let out = reserve(m, n * size);
+    if dt == kinds.f32() {
+        bytes_of(t, fm, out, at, n);
+        return out;
+    }
     var i = 0;
     while i < n {
         let v = fm[at + i];
         var word = 0;
-        if dt == kinds.f32() {
-            word = f32.bits32(v);
-        } else if dt == kinds.f16() {
+        if dt == kinds.f16() {
             word = f32.bits16(v);
         } else {
             word = truncate(v) & 255;
@@ -49,6 +77,9 @@ pub fn decode[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], g: int, 
     let dt = m[g];
     let size = kinds.size_bytes(dt);
     let (at, n) = (m[g + 2], m[g + 3]);
+    if dt == kinds.f32() {
+        return numbers(t, fm, from, at, n);
+    }
     var i = 0;
     while i < n {
         var word = 0;
@@ -57,9 +88,7 @@ pub fn decode[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], g: int, 
             word = word << 8 | int_of(t[from + i * size + b]);
             b = b - 1;
         }
-        if dt == kinds.f32() {
-            fm[at + i] = f32.from_bits32(word);
-        } else if dt == kinds.f16() {
+        if dt == kinds.f16() {
             fm[at + i] = f32.from_bits16(word);
         } else {
             var v = word;

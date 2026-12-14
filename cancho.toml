@@ -12,3 +12,8 @@ out = "build/cancho-gpu"
 name = "unit"
 sources = ["tests/unit_test.cho", "src/mem.cho", "src/text.cho", "src/err.cho", "src/f32.cho"]
 std = true
+
+[[test]]
+name = "choice"
+sources = ["tests/choose_test.cho", "src/choose.cho", "src/devcodec.cho", "src/mem.cho", "src/text.cho", "src/err.cho", "src/f32.cho", "src/kinds.cho"]
+std = true

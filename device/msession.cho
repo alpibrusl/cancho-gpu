@@ -15,6 +15,8 @@ import ir;
 import cli;
 import devcodec;
 import given;
+import choose;
+import chosen;
 import fileio;
 import session;
 import phase;
@@ -539,6 +541,56 @@ fn send_bytes[&m, &t, &f](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmetalgpu"
     return 0;
 }
 
+// A chosen mask, or a list of entries (docs/resident.md section 34): the scores read back from the buffer `from` when the choice depends on them, the choice made on the
+// interpreter's numbers (`sg` the scores' record, `g` the mask's), and sent to the buffer `to`. 0, or -1 with a refusal.
+fn send_mask[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, tb: int, from: int, sg: int, to: int, g: int) -> [ffi("libmetalgpu")] int {
+    let (j, rows) = (m[sess + session.s_count()], m[tb + session.t_span()]);
+    if chosen.reads(m, j, rows, tb) {
+        let bytes = m[sg + 3] * 4;
+        let at = devcodec.reserve(m, bytes);
+        if metal.cgpu_download(ffi, from, t[at..at + bytes]) < 0 {
+            return device_fail(m, t, ffi, "reading the scores of a choice back");
+        }
+        devcodec.decode(m, t, fm, sg, at);
+    }
+    if chosen.mask(m, t, fm, m[sess + session.s_progs()], j, rows, tb) < 0 {
+        return 0 - 1;
+    }
+    let out = devcodec.encode(m, t, fm, g);
+    if metal.cgpu_upload(ffi, to, t[out..out + m[g + 3] * 4]) < 0 {
+        return device_fail(m, t, ffi, "sending a chosen mask");
+    }
+    return 0;
+}
+
+// A list of the entries of chosen groups (docs/qwen4.md section 29.4): from the `scores` numbers' bytes to the list's, `room` entries over the phase's rows, and no number between.
+fn send_list[&m, &t, &f](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmetalgpu"), sess: int, tb: int, from: int, scores: int, to: int, room: int) -> [ffi("libmetalgpu")] int {
+    let (j, rows, ng, g) = (m[sess + session.s_count()], m[tb + session.t_span()], m[tb + 14], m[tb + 6]);
+    if chosen.fits(m, t, j, rows, tb) < 0 {
+        return 0 - 1;
+    }
+    let at = devcodec.reserve(m, 4 * scores);
+    let out = devcodec.reserve(m, 4 * room);
+    let reads = chosen.reads(m, j, rows, tb);
+    if reads && metal.cgpu_download(ffi, from, t[at..at + 4 * scores]) < 0 {
+        return device_fail(m, t, ffi, "reading the scores of a choice back");
+    }
+    var b = 0;
+    while b < rows {
+        if reads {
+            choose.keys_of_bytes(m, t, m[tb + 2], at + 4 * b * ng, (j + b + 1) / g);
+        }
+        if choose.list_groups(m, t, m[tb + 2], out + 4 * b * (room / rows), j + b, m[tb + 3], m[tb + 12], m[tb + 13], room / rows, g) < 0 {
+            return err.fail(m, t, "session", text.lit(m, t, "a chosen list has no room for the entries chosen"));
+        }
+        b = b + 1;
+    }
+    if metal.cgpu_upload(ffi, to, t[out..out + 4 * room]) < 0 {
+        return device_fail(m, t, ffi, "sending a chosen mask");
+    }
+    return 0;
+}
+
 // `reps` repetitions of the request's phase on the device, its inputs sent before (`send_inputs`, `send_bytes`), and the answers read back.
 pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, reps: int) -> [ffi("libmetalgpu")] int {
     let progs = m[sess + session.s_progs()];
@@ -582,20 +634,12 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
                             m[wr] = 0;
                             let sg = mem.get(m, m[mem.get(m, progs, m[tb + 10]) + 2], m[tb + 11]);
                             let mark4 = m[mem.text_slot()];
-                            if session.choose_reads(m, sess, tb) {
-                                let sbytes = m[sg + 3] * 4;
-                                let sat = devcodec.reserve(m, sbytes);
-                                if metal.cgpu_download(ffi, buffer_of(m, bufs, m[tb + 10], m[tb + 11]), t[sat..sat + sbytes]) < 0 {
-                                    return device_fail(m, t, ffi, "reading the scores of a choice back");
+                            if m[tb + 6] > 1 {
+                                if send_list(m, t, ffi, sess, tb, buffer_of(m, bufs, m[tb + 10], m[tb + 11]), m[sg + 3], mem.get(m, mine, i), m[g + 3]) < 0 {
+                                    return 0 - 1;
                                 }
-                                devcodec.decode(m, t, fm, sg, sat);
-                            }
-                            if session.choose_mask(m, t, fm, sess, tb) < 0 {
+                            } else if send_mask(m, t, fm, ffi, sess, tb, buffer_of(m, bufs, m[tb + 10], m[tb + 11]), sg, mem.get(m, mine, i), g) < 0 {
                                 return 0 - 1;
-                            }
-                            let mat = devcodec.encode(m, t, fm, g);
-                            if metal.cgpu_upload(ffi, mem.get(m, mine, i), t[mat..mat + m[g + 3] * 4]) < 0 {
-                                return device_fail(m, t, ffi, "sending a chosen mask");
                             }
                             m[mem.text_slot()] = mark4;
                         }
