@@ -585,7 +585,7 @@ So a pass of 16 tokens stops the GPU 10 times, and moves about 1.3 million numbe
 
 ### 19.2 P6a: the measure first
 
-`CANCHOGPU_PROFILE=1` makes `msession` add up, over a run, the wall time in four places: the wait in `cgpu_sync` at a choice, the read-back and decode, `choose_mask` itself, and the encode and upload. It prints the four, the number of choices, and the run's wall time at the end. The session's behaviour is unchanged (the toy's and the step's tests the same with and without it). Run on the needle prompt of 18.7 cut to 391, 4,096, 12,288 and 24,172 tokens, the machine otherwise idle as far as it can be (the load is printed with the table).
+`CANCHOGPU_PROFILE=1` makes `msession` add up, over a run, the wall time in four places: the wait in `cgpu_sync` at a choice, the read-back and decode, `choose_mask` itself, and the encode and upload. **[Measured otherwise, 2026-12-14, for passes of 128: 28.3.]** It prints the four, the number of choices, and the run's wall time at the end. The session's behaviour is unchanged (the toy's and the step's tests the same with and without it). Run on the needle prompt of 18.7 cut to 391, 4,096, 12,288 and 24,172 tokens, the machine otherwise idle as far as it can be (the load is printed with the table).
 
 **Decision, stated now:** if the last three of the four (the host's own work: read-back, choice, send) are 30 % of the pass or more at 24,172 tokens, P6b follows. If not, this section is corrected in place with the table, and the next design looks at the GPU's time per program in a pass instead (Metal's GPU timestamps a program, as llm.asm's `PROFILE_QMD` does a kernel). The wait itself is not counted for the decision: P6b removes it as well, but it is time the GPU spends working, not the host.
 
@@ -766,7 +766,7 @@ The main thread, in samples of the second run (about 1 ms each):
 | all | 17,433 | 17,069 |
 
 * **The reads are gone from the step.** What was 11.5 % of it is 0.1 %, and the advice that replaced them costs 0.7 %.
-* **The opens are 0.9 % of a step, about 0.2 ms [reckoned].** P7b (21.5) is not worth a design for the step. Whether it is for a pass is not measured here; at 512 opens a pass, 21.1 reckons it larger.
+* **The opens are 0.9 % of a step, about 0.2 ms [reckoned].** P7b (21.5) is not worth a design for the step. Whether it is for a pass is not measured here; at 512 opens a pass, 21.1 reckons it larger. **[Measured in 28.3: about 32 ms a pass of 128, 6 %.]**
 * **The host is now about a fifth of the step, outside the waits.** Most of that fifth is the program's own code. The binary has no symbols for cancho's functions (`lexs_N`), so it cannot be named from this sample.
 * **A small find: `getenv` in every launch.** `cgpu_launch_async` and `cgpu_sync` call `getenv` for `CANCHOGPU_SKIP`, `CANCHOGPU_NOOP` and `CANCHOGPU_PROFILE` each time. That is 251 samples at the top of the stack in `__findenv_locked` (1.5 %, about 0.36 ms a step **[reckoned]**). Reading them once removes it. **[Built, 2026-12-10: the shim reads them at its first launch, wait or overlap (not at `cgpu_open`, which a session may not call first). `__findenv_locked` is gone from the sample (0 samples). Steps were 22.8 and 23.1 ms a token, against 23.6 and 22.9 for `main` in alternate runs (load average 5 to 7 at the start): a 0.3 ms gain, which matches the reckoning but is within the noise. With `CANCHOGPU_PROFILE=1` the server still writes its `sync:` lines, and the 683-token greedy answer is the same bytes.]**
 * **What is left is the GPU's time.** Nearly four fifths of the step is waiting on the GPU: per-token kernels, the experts, the head, and the syncs at the indexer's choices. Further gains on the step come from there (the indirect command buffer and the expert work of 20.4), not from the host.
@@ -1302,7 +1302,7 @@ The answers differ by 3.3e-7 of a largest value of 0.56. In the server at passes
 | the prompt of 2,593, three runs | 15.1 to 15.2 s | 16.7 to 16.8 s | 14.9 to 15.1 s |
 | the prompt of 24,512, two runs | 157.2, 155.1 s | 170.2, 168.0 s | 153.3, 151.5 s |
 
-**About 9 to 10 % less.** Less than the launches alone promised, for the reason in 26.2. A buffer of four layers then takes about 55.6 ms, a pass about 565 ms on the GPU, 4.4 ms a token, and the host adds about 1.2 ms a token.
+**About 9 to 10 % less.** Less than the launches alone promised, for the reason in 26.2. A buffer of four layers then takes about 55.6 ms, a pass about 565 ms on the GPU, 4.4 ms a token, and the host adds about 1.2 ms a token. **[Corrected by 28.2, for passes as they are now: the host adds 1.8.]**
 
 **The f32 products are left as they are.** What was found after both kernels were written:
 
@@ -1455,7 +1455,7 @@ One change, in two commits that each pass alone: the inputs encoded for the requ
 
 * **A pass partly filled.** A prompt of 128 and 120 more still takes 7 passes of 16 and 8 steps for the rest, about 1 s **[reckoned from 27.1's rows]**, where a pass of 128 takes about 0.45 s. Reading the rest in a pass padded to 128 would halve that. But the recurrences would have to stop at the last real token and the caches and the count go up by fewer than the stride: a change to phases themselves, for at most half a second a prompt.
 * **Faster experts or products**: a pass of 128 is P8b2's.
-* **Nearer Ollama on long prompts than 6 times.** Where the rest of a pass goes was last measured in 26.2, before P8b1 and P8b2, and should be measured again before another design.
+* **Nearer Ollama on long prompts than 6 times.** Where the rest of a pass goes was last measured in 26.2, before P8b1 and P8b2, and should be measured again before another design. **[Done: section 28.]**
 
 ### 27.8 Built **[measured, 2026-12-14]**
 
@@ -1481,3 +1481,113 @@ As 27.4 has it; `src/session.cho` and `src/phase.cho` are unchanged. `scripts/qw
 * **The session tests on the Metal device**: `tests/phase.sh` and `tests/qwen4_step.sh` pass there as on the CPU.
 * **Seven mutants of the server, by hand, all killed** by `tests/qwen4_serve.sh`: each of the two choices one token early and one late, a `tail` never used, a `tail` sent as `pass`, and its answer taken for a pass's.
 * **Ollama** (26.1's figures, not run again) is still about 5 times faster at 2,594 tokens and 6.3 at 24,513.
+
+## 28. Where a pass of 128 goes now (measured 2026-12-14, after P8b1 to P8b3; no code changed)
+
+What it is for: 27.7 asked for this before another design. The server of 27.8 (main at f52603b, M4 Max with 64 GiB, `scripts/qwen4-serve`, 32,768 positions), the load average 2.4 to 5.6.
+
+**The answer: of the 550 ms a pass takes in a prompt of 24,512 tokens, the GPU works 313 and waits for the host for the rest.** The host's share is 42 %, and it grows along the prompt. On the GPU, one product takes 19 %, and most of that is the way it is cut up.
+
+### 28.1 How it was measured
+
+* **The waits.** A scratch copy of the shim writes, for each `cgpu_sync`, the clock at the first launch, at the wait's start and at its end, and the buffer's GPU time.
+* **The GPU, by what really runs together.** `CANCHOGPU_PROFILE=2` runs each launch alone and so overstates what runs side by side (26.2). The scratch shim instead ends the command buffer at each barrier, commits it without waiting and reads all their times at the next wait: a time for each set of launches between two barriers. The kernels keep their order and their company. The prompts took 3 % longer than without it (109.2 s against 105.7 and 106.6; 9.8 to 9.9 s against 9.4 to 9.6), and a pass's GPU time reads 329 ms where the plain buffers say 313. So its figures are about 5 % high.
+* **The host.** `sample` of the server for 15 s, twice in the long prompt. The binary has no names for cancho's functions (21.7); they were found by their signatures and calls in `cancho build --emit ll`'s text.
+
+The instruments are not committed.
+
+### 28.2 A pass **[measured: the prompt of 24,512, 191 passes, 105.9 s]**
+
+A pass waits eleven times: at each of its ten choices and at its end.
+
+| passes | wall | the GPU | the host before the first launch | the host at the choices |
+|---|---|---|---|---|
+| 2 to 32 | 483 ms | 313 | about 107 | 63 |
+| 33 to 64 | 551 | 313 | 110 | 122 |
+| 65 to 96 | 557 | 313 | 107 | 131 |
+| 97 to 128 | 569 | 313 | 110 | 139 |
+| 129 to 160 | 568 | 313 | 106 | 143 |
+| 161 to 191 | 576 | 313 | 105 | 152 |
+
+(The first row's third figure is the wall less the others: the first pass has no pass before it to measure from.) Encoding a buffer's launches takes 0.16 ms and the wait ends about 0.3 ms after the GPU does: neither matters.
+
+**26.3 put the host at about 1.2 ms a token; it is 1.8.**
+
+### 28.3 The host **[measured: two samples of 15 s, about a third and two thirds into the prompt; the milliseconds are the share of a pass of 551 and 570]**
+
+| | first | second | ms a pass |
+|---|---|---|---|
+| waiting for the GPU | 59.2 % | 55.5 % | 326, 316 |
+| **before a pass: the n-gram rows** | | | |
+| opening, reading and closing the table's files | 6.8 % | 8.0 % | 37, 46 |
+| telling the kernel of the reads (21) | 2.1 % | 1.8 % | 12, 10 |
+| decoding the rows | 1.1 % | 1.0 % | 6, 6 |
+| **writing them as decimal text** | 4.9 % | 4.6 % | 27, 26 |
+| **reading that text back as numbers** | 4.1 % | 4.1 % | 23, 23 |
+| **at the choices** | | | |
+| **decoding the scores read back** | 13.2 % | 11.0 % | 73, 63 |
+| choosing (`src/choose.cho`) | 5.8 % | 11.2 % | 32, 64 |
+| encoding the lists, and the inputs | 2.1 % | 2.1 % | 12, 12 |
+
+* **The server writes 262,144 numbers as text for itself.** `qserve.next` makes a request line, as a client of the session would, and `session.fill_inputs` in the same process parses it: about 50 ms a pass, 9 %.
+* **The scores are decoded whole.** Each choice reads back 128 rows of 8,192 scores, a place for every group of the 32,768 positions, however few the prompt has reached: 10.5 million numbers a pass, a byte at a time. Only the choosing grows with the position.
+* **The opens are most of the reads' cost.** Of the first line's 1,824 samples, 1,409 are in `open`, 226 in `pread` and 56 in `close`. 21.7 left open whether P7b (files held open) would pay for a pass: it is worth about 32 ms, 6 %.
+* **P6a's question (19.2) has its table.** The read-back, the choice and the sending are 21 and 24 % of the time. That is under the 30 % at which section 19 said P6b, the choice on the device, follows; 20.3 put all the host's work but the table's reads at 14 %. But 19.2 counted only the host's work. While it lasts the GPU has nothing to do, and it is now the largest single thing left.
+
+### 28.4 The GPU **[measured: the same prompt, 191 passes, 1,297 sets of launches a pass, 329 ms]**
+
+| | ms a pass | |
+|---|---|---|
+| **the hyper-connections** (80 a pass) | **94** | 29 % |
+| their product down, 8,192 to 256 | **62.4** | 19 % |
+| the mixing, with its f16 products | 18.7 | |
+| their product up, 256 to 8,192 | 6.9 | |
+| **the experts and the shared MLP** (40) | **91** | 28 % |
+| the grouped products | 68.3 | 21 % |
+| the shared MLP | 16.8 | |
+| the router and the arranging | 5.6 | |
+| **the gated-delta layers** (30) | **80** | 24 % |
+| the state, `delta_step1_r`, one token after another | 34.5 | 10 % |
+| the products in and out | 42.2 | |
+| **the full-attention layers** (10) | **63** | 19 % |
+| the attention and its scores | 29.9 | |
+| the f32 product in (`matmul_rows_pass`, 8,192 outputs) | 17.0 | |
+| the indexer's scores | 6.5 | |
+
+It is the same at 2,594 tokens (328 ms): nothing on the GPU grows with the prompt.
+
+**The product down takes 0.78 ms and the product up 0.086, with as many weights and as many sums.** `matmul_mx8_mma` gives a threadgroup 64 rows and 32 outputs, so 256 outputs are 16 threadgroups, on a GPU of 40 cores, and each goes through 8,192 columns one tile after another. Two ways to cut it, tried in scratch kernels in the server, a prompt of 2,594 to 2,598 tokens twice, 40 passes, timed as in 28.1:
+
+| | threadgroups | ms each | ms a pass |
+|---|---|---|---|
+| as it is: 64 rows, 32 outputs | 16 | 0.780 | 62.4 |
+| 32 rows, 32 outputs | 32 | 0.505 | 40.4 |
+| 32 rows, 16 outputs | 64 | 0.695 | 55.6 |
+| 16 rows, 16 outputs | 128 | 0.465 | 37.2 |
+| 16 rows, 8 outputs | 256 | 0.662 | 52.9 |
+| **the columns in 8 parts**, 64 rows, 32 outputs, then a sum | 128 | 0.115 and 0.006 | **9.7** |
+| the columns in 8 parts, 32 rows | 256 | 0.136 and 0.006 | 11.4 |
+| the columns in 4 parts, 64 rows | 64 | 0.206 and 0.004 | 16.8 |
+
+(Two schedules with tiles of 64 columns were slower than the same with 32.)
+
+* **Smaller threadgroups are not enough; shorter ones are.** The number of threadgroups alone does not explain it: 64 and 256 of them are slower than 32. Cutting the columns, so that a threadgroup goes through 1,024 and not 8,192, takes the product to about a sixth.
+* **That prompt then takes 8.8 to 9.0 s** (8 parts, at 32 and 64 rows, two runs each) against 9.8 to 9.9, both with the instrument on: about 10 %.
+* **It is the same product.** On the Metal device, 32 rows by 64 outputs by 8,192 columns, the parts' sum is within 2.3e-4 of the scalar kernel's answer, of a largest value of 432; today's kernel is within 8.6e-4. With one part's columns read from the wrong place the difference is 590.
+* **Not settled: the logits move more than before.** After 700 ids the largest difference from the steps' is 1.6e-3 (8 parts) and 1.4e-3 (4), where today's passes have 2.1e-5; the next id is the same. And the greedy answer to the prompt of `p40.txt` parts from today's at its first token, both being sensible text. 26.3 found that a change in rounding can turn a near tie between two experts, which would do this, but that is not shown here. A design has to show it before it changes the kernel.
+
+### 28.5 What follows **[reckoned from the tables]**
+
+| | a pass | tokens a second |
+|---|---|---|
+| now | 550 ms | 230 |
+| the rows handed over as numbers and not text | 500 | 255 |
+| and the product down in 8 parts | 450 | 285 |
+| and the scores not decoded on the host one number at a time | 380 | 335 |
+| the host's work all gone or done while the GPU runs, and the product down | 265 | 480 |
+| Ollama (26.1) | 88 | 1,450 |
+
+* **First the host, and first what is only waste**: the text (50 ms) and the decoding of scores no group has (most of 63 to 73 ms early in a prompt, less later). Neither needs a new kernel. Then the opens (P7b, about 32 ms).
+* **Then the choice on the device** (19.3). It is the only one of these that also lets a pass run as one submission.
+* **The product down** is a small change with a large share, once 28.4's last point is settled.
+* **All of it together leaves Ollama about 3 times faster.** The rest is the GPU's own 260 ms: the experts, the delta rule's tokens one after another, and the dense products.
