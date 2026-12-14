@@ -1587,7 +1587,107 @@ It is the same at 2,594 tokens (328 ms): nothing on the GPU grows with the promp
 | the host's work all gone or done while the GPU runs, and the product down | 265 | 480 |
 | Ollama (26.1) | 88 | 1,450 |
 
-* **First the host, and first what is only waste**: the text (50 ms) and the decoding of scores no group has (most of 63 to 73 ms early in a prompt, less later). Neither needs a new kernel. Then the opens (P7b, about 32 ms).
-* **Then the choice on the device** (19.3). It is the only one of these that also lets a pass run as one submission.
+* **First the host, and first what is only waste**: the text (50 ms) and the decoding of scores no group has (most of 63 to 73 ms early in a prompt, less later). Neither needs a new kernel. **[Designed, and measured on a prototype: section 29. The two are worth 172 ms a pass, with the choice itself made faster.]** Then the opens (P7b, about 32 ms).
+* **Then the choice on the device** (19.3). It is the only one of these that also lets a pass run as one submission. **[Corrected, 29.6: after section 29 it saves about 25 ms, and is not next.]**
 * **The product down** is a small change with a large share, once 28.4's last point is settled.
 * **All of it together leaves Ollama about 3 times faster.** The rest is the GPU's own 260 ms: the experts, the delta rule's tokens one after another, and the dense products.
+
+## 29. The host's waste in a pass: the rows as bytes, and the choice made from the scores' bytes (design, 2026-12-14, written before the code; 29.2 measured on a prototype)
+
+What it is for: 28.5's first step, the two costs of a pass that need no new kernel: numbers written as text and read back in the same process, and scores decoded that nothing reads.
+
+**The answer of the prototype: the prompt of 24,488 tokens goes from 108.5 s to 75.6, and every answer is the same to the byte.**
+
+### 29.1 What is wasted **[read]**
+
+* **The rows.** `qstore.ple_row` leaves a token's 2,048 numbers as f32 bytes, which is what the device takes. `qserve.next` writes them as decimal text; `session.fill_inputs` parses it (for each number two pieces of text and a JSON parse) and rounds; `devcodec.encode` makes the bytes again.
+* **The scores.** At each choice `devcodec.decode` makes 128 x 8,192 bit patterns into numbers by arithmetic (`f32.from_bits32`: a `ldexp` each), though row `b` of a pass at position `j` can only choose among its `(j + b + 1) / 4` complete groups, and none is read while they are 512 or fewer.
+* **The choice.** `choose.index_groups` finds the 512th largest by a quickselect over a copy of the row, then writes a mask of all 8,192 groups and reads it to write the list as numbers, which `devcodec.encode` turns into bytes, again by arithmetic.
+* **The language has had the conversions since these were written:** `f32_of_bits`, `bits_of32`, `float_of32` and `f32_of` are built in from edition 9, an instruction each. `src/f32.cho`, `src/devcodec.cho` and `src/choose.cho` are edition 5.
+
+### 29.2 The prototype **[measured 2026-12-14, M4 Max, the load average 4 to 8: another job was running]**
+
+A scratch copy of main at 5b57bf8 with both changes, its server started by `scripts/qwen4-serve` (32,768 positions) after today's on the same weights. One run of each line but where two figures are given.
+
+| `/api/generate`, raw, temperature 0 | today | the rows alone | both |
+|---|---|---|---|
+| 2,570 tokens, 1 new | 10.2, 9.9 s | 8.5, 8.4 | 8.1, 7.9 |
+| **24,488 tokens, 1 new** | **108.5 s** | **96.0** | **75.6** |
+| 24,488 tokens, 33 new | 107.2 s | | 75.2 |
+| the prompt's tokens a second, the long one | 226 | 255 | **324** |
+| 27 tokens, 256 new | 6.16 s | | 6.07 |
+
+* **A pass of the long prompt: 568 ms, then 502, then 396.** The rows are 65 ms of it and the choice 107.
+* **The answers are the same bytes**, today's and the prototype's, in the six requests compared (two prompts of 33 new tokens and one of 256 among them). They should be: nothing the GPU is given changes.
+* **A step gains nothing to speak of.** It has one row and, at the lengths tried, no choice to make.
+
+Apart from the server, over the scores and lists of one pass (10 choices of 128 rows, made-up scores), three runs:
+
+| ms a pass | at 8,192 positions | at 14,336 | at 26,624 |
+|---|---|---|---|
+| today: the decoding | 86 to 92 | the same | the same |
+| the choice | 44 to 47 | 59 to 61 | 89 to 90 |
+| the lists encoded | 10 to 12 | 9 to 10 | 9 to 11 |
+| **from the scores' bytes to the lists'** | **17 to 18** | **23 to 24** | **32 to 34** |
+
+The decoding alone, with the built-in conversions and nothing else changed, is 8 ms.
+
+* **The lists are the same.** 300,000 rows of 1 to 90 groups, with ties, zeros of both signs, infinities and numbers that are none (191,837 of them with a choice to make) gave the lists of `choose.index_groups`, byte for byte, **once the scores under -3.4e38 were left out. With them 1,772 differ, and it is today's code that is wrong:** `choose.seen` puts a number that is none at -3.4e38, so above minus infinity, where its comment says it is below every number. The indexer's scores are sums of `relu` and are never negative, so no answer has been touched by it.
+* **Five mutants of the new choice** (a NaN ranked by its bits, a negative score's sign dropped, a tie taken past 512, two wrong bounds of a bucket): the 300,000 rows showed all five, two of them by stopping the program.
+
+### 29.3 H1: the rows handed over as bytes
+
+**A request of numbers.** The session gains a second way to be asked, beside its line: a phase, a count of steps, and the inputs of that phase, in the session file's order, as little-endian f32 one after another in the byte pool.
+
+* **`msession.ask_bytes`** uploads each input's slice as it is: no decode, no encode. **`session.ask_bytes`** (the CPU server, which the gate runs) decodes them into the interpreter's numbers.
+* **Refused, with the rule `session`:** a length that is not four times `input_count`; a phase the file does not have; an input that is not f32. The servers ask the last once, when the session is opened.
+* **`qserve.next`** writes the ids and the rows there, for a pass, a tail and a step alike, so there is one way and not two. `restart` and `seek` stay lines.
+* **The line's room goes from 7.3 MB to 1.05** (128 tokens of 2,049 numbers).
+* **The trace.** `--trace` prints each line asked, and `tests/qwen4_serve.sh` reads the ids and the rows from it. It stays, byte for byte, and is written **from the bytes the session is given**, only when it is asked for: the tests then read what was sent, and not a text made beside it.
+* **The stdin session and Kolibri's server keep their lines.** A request of theirs is a few numbers.
+
+### 29.4 H2: the choice from the scores' bytes
+
+**One selection for both sessions**, in `src/choose.cho`, over whole numbers that are in the order of the scores: an f32's bits, less the sign, negative when it has one; -0 is 0; what is no number is below all of them, minus infinity too (the comment's rule, now kept).
+
+For a row of `C` complete groups, more than `TOP + FIRST + LAST` (under that every group is taken and no score is read):
+
+1. each group's key, and a count of the keys by their upper 11 bits (a bucket for the negative ones);
+2. from the top, the bucket the `TOP`-th largest is in; its keys alone, and the edge among them by the same counting on what bits are left;
+3. the groups above the edge and the earliest of those at it, written at once as the list's f32 bytes; then the tail, then -1.
+
+Three passes over a row and no sort; only the `C` groups are looked at, not the 8,192.
+
+* **The Metal session** gives it the bytes it downloaded and uploads the bytes it wrote. **The CPU session** gives it the same keys from its numbers and reads the list into them. So the selection the gate tests is the one the device uses.
+* **`FIRST` and `LAST`** are taken as now: groups outside the competition. The prototype had them at 0 only, as Qwen4 does.
+* **`choose.mask` and the plain `index`** (Kolibri's) stay as they are. They could use the same selection; that is a change to Kolibri, with its own model to run, and not part of this.
+* **`devcodec.encode` and `decode`** use the built-in conversions for f32. Every device program gains it; the bits are the same, which a test holds (29.5).
+* The download stays whole, 4 MiB a choice: it is a copy in memory.
+
+### 29.5 How it is held
+
+* **The codec:** a new test program, each f32 whose lower 16 bits are one of 8 patterns (524,288 of them) both ways against `f32.from_bits32` and `f32.bits32`, which stay as the reference.
+* **The choice:** the 300,000 rows of 29.2, with `FIRST` and `LAST` too, against a plain statement of the rule in the test (sort, then take), not against the code it replaces; minus infinity beside a number that is none, as a case by name. The five mutants. `tests/choose.sh`, whose lists awk makes, unchanged.
+* **The requests:** `tests/qwen4_serve.sh` unchanged and passing is the test that the trace is the same. New: each refusal of 29.3; and a mutant that swaps two rows of a pass, which the toy's answers must show.
+* **The device's side** is not run by the gate (`tests/overlap.sh` runs the Metal session against a mock that computes nothing). By hand: the toy and the step on the Metal session, and the model as below. Whether the mock can show at least the bytes uploaded is **[open]**, and is looked at in the build.
+* **The model:** the six requests of 29.2, the same bytes as main's answers; the needle of 18.7 at 24,172 tokens.
+
+**Done when** those hold, the gate passes, and the 24,488-token prompt takes 80 s or less, three times, the load printed.
+
+### 29.6 What is left, and the order after it
+
+| of a pass of 396 ms **[reckoned from 28.2, 28.3 and 29.2]** | ms |
+|---|---|
+| the GPU | 313 |
+| the n-gram table's files opened, read and closed, and the kernel told | 47 to 56 |
+| the choice from the bytes | 17 to 34 |
+| the rows decoded | 6 |
+
+* **The choice on the device (P6b, 19.3) loses most of its case:** it would save about 25 ms of 396 and the ten waits, not the 110 to 130 of 28.3. It is not next.
+* **Next for the host is P7b**, the files held open: about 32 ms.
+* **Then the GPU's product down** (28.4): 53 ms of 313, once the moved logits are explained. It is now the largest single saving known.
+* **Both together would make a pass about 310 ms, 410 tokens a second.** Ollama's is 1,450 (26.1).
+
+### 29.7 Slices
+
+* **H1**, the rows as bytes. **H2**, the codec and the choice. Each with its tests, its mutants and the times of 29.2 again; a pull request each. Neither needs the other.
