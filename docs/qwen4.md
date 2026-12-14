@@ -1474,6 +1474,7 @@ As 27.4 has it; `src/session.cho` and `src/phase.cho` are unchanged. `scripts/qw
 | the footprint | 24 GB | **29 GB** | |
 
 * **27.5's four conditions hold**: 200 tokens a second or more, no length more than 5 % slower, a generated token no slower, under 30 GB.
+* **The compiler.** The table's servers, both sides, were built by a49ea779. Built by 0.1.2 (431f7628), which main pins, and run again two hours later, two servers of each in alternation, an answer of 257 tokens took 6.41 to 6.45 s on main's and 6.37 to 6.42 here, about 23.4 and 23.3 ms a token. Main's server built by a49ea779 was then as slow (6.40 to 6.46 s), so the 0.7 ms is the machine's, not the compiler's. The prompt of 24,500 tokens: 103.3 s, one run.
 * **`--pass 16`** is main's server: 24 GB, and its times but at 816 tokens, 5.63 to 5.64 s.
 * **The logits after 700 ids** (5 passes of 128, 3 of 16, 12 steps): 2.11e-5 at most from the steps', the new id 11 in both, as the prototype had.
 * **The session files.** With no `tail`, the expansions at `PB` 4, 16 and 128 (grouped and not, with the logits and without) are line for line what main's model file gives, the names put back; with one, the `tail`'s 15,239 lines are those of a pass of 16.
