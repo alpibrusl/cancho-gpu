@@ -1,0 +1,54 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 8: token t's row, its 8 choices' rows from their places, each times the router's weight, summed in slot order as
+// expert8_down_fp4_b.chx sums them.
+algo moe_ungroup(r, c, n, bn)
+  in  pl: f32[r * 8]
+  in  wt: f32[r * 8, 1]
+  in  y:  f32[c * 8, n]
+  out o:  f32[r, n]
+{
+  grid i over n / bn, t over r
+  pick p0 under c * 8 from pl[t * 8 + 0]
+  pick p1 under c * 8 from pl[t * 8 + 1]
+  pick p2 under c * 8 from pl[t * 8 + 2]
+  pick p3 under c * 8 from pl[t * 8 + 3]
+  pick p4 under c * 8 from pl[t * 8 + 4]
+  pick p5 under c * 8 from pl[t * 8 + 5]
+  pick p6 under c * 8 from pl[t * 8 + 6]
+  pick p7 under c * 8 from pl[t * 8 + 7]
+  let y0 = load y[p0, i * bn ; 1, bn]
+  let w0 = load wt[t * 8 + 0, 0 ; 1, 1]
+  let r0 = y0 * w0
+  let y1 = load y[p1, i * bn ; 1, bn]
+  let w1 = load wt[t * 8 + 1, 0 ; 1, 1]
+  let r1 = y1 * w1
+  let a1 = r0 + r1
+  let y2 = load y[p2, i * bn ; 1, bn]
+  let w2 = load wt[t * 8 + 2, 0 ; 1, 1]
+  let r2 = y2 * w2
+  let a2 = a1 + r2
+  let y3 = load y[p3, i * bn ; 1, bn]
+  let w3 = load wt[t * 8 + 3, 0 ; 1, 1]
+  let r3 = y3 * w3
+  let a3 = a2 + r3
+  let y4 = load y[p4, i * bn ; 1, bn]
+  let w4 = load wt[t * 8 + 4, 0 ; 1, 1]
+  let r4 = y4 * w4
+  let a4 = a3 + r4
+  let y5 = load y[p5, i * bn ; 1, bn]
+  let w5 = load wt[t * 8 + 5, 0 ; 1, 1]
+  let r5 = y5 * w5
+  let a5 = a4 + r5
+  let y6 = load y[p6, i * bn ; 1, bn]
+  let w6 = load wt[t * 8 + 6, 0 ; 1, 1]
+  let r6 = y6 * w6
+  let a6 = a5 + r6
+  let y7 = load y[p7, i * bn ; 1, bn]
+  let w7 = load wt[t * 8 + 7, 0 ; 1, 1]
+  let r7 = y7 * w7
+  let a7 = a6 + r7
+  store a7 -> o[t, i * bn]
+}
+
+schedule moe_ungroup for apple-m-series { threads 256 }
+schedule moe_ungroup for nvidia-ada     { threads 256 }
+schedule moe_ungroup for amd-cdna3      { threads 256 }

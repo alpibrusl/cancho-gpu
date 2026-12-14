@@ -1,0 +1,28 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 1: how many chunks of 8 rows expert e needs. cnt[t, e] is the place of expert e among token t's router logits (moe_rank_b.chx):
+// t chose e when it is under 8. With ct tokens choosing e, the chunks are the j with ct > 8 j, which is ct / 8 rounded up without a division. ar is 0, 1, 2, ...
+algo moe_group_chunks(r, n)
+  in  cnt: f32[r, n]
+  in  ar:  f32[1, n]
+  out ch:  f32[n]
+{
+  grid e over n
+  let c  = load cnt[0, e ; r, 1]
+  let zr = zeros f32[r, 1]
+  let nc = zr - c
+  let d  = nc + 7.5
+  let m  = step d
+  let o  = zeros f32[1, r]
+  let on = o + 1.0
+  let ct = matmul on m
+  let j  = load ar[0, 0 ; 1, r]
+  let j8 = j * 8.0
+  let z  = zeros f32[1, r]
+  let cb = z + ct
+  let l  = cb - j8
+  let s  = step l
+  store rowsum s -> ch[e]
+}
+
+schedule moe_group_chunks for apple-m-series { threads 256 }
+schedule moe_group_chunks for nvidia-ada     { threads 256 }
+schedule moe_group_chunks for amd-cdna3      { threads 256 }

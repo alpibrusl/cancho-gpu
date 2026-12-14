@@ -8,6 +8,7 @@
 #  3. expert2_gu.chx, expert2_down.chx, expert2_down41.chx: a token's experts picked out of tables whose every expert is other numbers.
 #  4. expert8_gu_fp4.chx, expert8_down_fp4.chx (docs/qwen4.md section 16, P1): Qwen4's eight experts picked out of twelve NVFP4 experts, every one other codes, scales and row scales.
 #  5. matvec_mx8_rows.chx (docs/qwen4.md section 16, P2) and matmul_mx8_pass.chx (section 17, P4a): MXFP8, every E4M3 code that is a number twice, block scales from 2^-5 to 2^-17, against the interpreter and awk's own decode.
+#  6. moe_group_rows.chx (docs/qwen4.md section 26.6): rows stored at places the kernel reads, which must be distinct; two tokens at one place are a race the emulator names.
 # CUDA's emulator, then HIP's. Needs scripts/build-emu.sh and scripts/build-device.sh.
 set -u
 cd "$(dirname "$0")/.."
@@ -126,6 +127,15 @@ for be in cuda hip; do
   awk 'BEGIN { for (r = 0; r < 4; r++) for (c = 0; c < 64; c++) printf "%s ", ((c * 11 + r * 5 + 3) % 17 - 8) / 8; print "" }' > "$T/mx4.txt"
   dev $be tests/chx/matmul_mx8_pass.chx m=4 n=8 k=64 bm=2 --in x "$T/mx4.txt" --in wq "$T/mq.txt" --in ws "$T/ms.txt" --in wg "$T/wg.txt" --out y
   agrees "$be: matmul_mx8_pass over 4 rows, 2 a threadgroup, with every E4M3 code is the interpreter's" 0.00001
+  # --- 6. moe_group_rows: 4 tokens' rows at 32 distinct places of 64; a place given twice is a race, which the emulator must see
+  awk 'BEGIN { for (i = 0; i < 32; i++) printf "%d ", (i * 23 + 5) % 64; print "" }' > "$T/pl.txt"
+  awk 'BEGIN { for (i = 0; i < 128; i++) printf "%s ", 1 + i / 8; print "" }' > "$T/gx.txt"
+  dev $be tests/chx/moe_group_rows.chx r=4 c=8 n=32 --in pl "$T/pl.txt" --in x "$T/gx.txt" --out y
+  agrees "$be: moe_group_rows with distinct places is the interpreter's, and no race" 0
+  if tail -1 "$T/out.txt" | awk '{ n = NF; for (i = 1; i <= NF; i++) a[i - 1] = $i } END { if (n != 2048) exit 1; for (c = 0; c < 32; c++) for (j = 0; j < 32; j++) if (a[((c * 23 + 5) % 64) * 32 + j] + 0 != 1 + (int(c / 8) * 32 + j) / 8) exit 1 }'; then echo "ok   $be: and each choice's place holds its token's row"; else echo "FAIL $be: moe_group_rows put a row elsewhere: $(tail -1 "$T/out.txt" | cut -c1-200)"; fail=1; fi
+  awk 'BEGIN { for (i = 0; i < 32; i++) printf "%d ", (i == 31 ? 5 : (i * 23 + 5) % 64); print "" }' > "$T/pl.txt"
+  dev $be tests/chx/moe_group_rows.chx r=4 c=8 n=32 --in pl "$T/pl.txt" --in x "$T/gx.txt" --out y
+  if grep -q 'emu-race' "$T/out.txt"; then echo "ok   $be: and one place given to two tokens is found as a race"; else echo "FAIL $be: two tokens at one place were not found: $(head -c 300 "$T/out.txt")"; fail=1; fi
 done
 if [ $fail -ne 0 ]; then echo "FAIL given_emu"; exit 1; fi
 echo "given_emu: ok"

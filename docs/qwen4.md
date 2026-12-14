@@ -1339,3 +1339,35 @@ The server at passes of 128, `PMX=matmul_mx8_mma PBX=64` and the model file's de
 | the prompt of 24,513, four runs | 152.5 to 155.4 s, 159 tokens a second | 167.1 to 169.0 s, 146 a second |
 
 **"Done when" holds:** the long prompt takes 8.4 % less time (153.9 s against 168.1 s, the means), and the slowest run with the matrix unit is faster than the fastest without. The logits after 700 ids are within 1.9e-5 of the steps', and the kernel answers what the scalar one does on the interpreter and on the Metal device.
+
+### 26.6 P8b2, built **[measured, 2026-12-13]**
+
+**Eight kernels, not 22.3's seven.** The router's `cnt[t, e]` is the place of expert e among token t's logits, so "t chose e" is `cnt[t, e] < 8`, and no choice has to be compared with every other. A store takes a `pick`ed index, so a token's row is written straight to its place and no table of tokens is needed.
+
+| kernel | what it writes |
+|---|---|
+| `moe_group_chunks` | for each expert, its chunks of 8 rows: the j with count > 8 j |
+| `moe_group_first` | for each expert, its first chunk and the one after its last |
+| `moe_group_expert` | for each chunk, its expert: how many experts end at it or before |
+| `moe_group_place` | for each choice, its row: 8 times its expert's first chunk, and how many tokens before took that expert |
+| `moe_group_rows` | each token's row of x at its 8 places |
+| `expert_gu_grp`, `expert_down_grp` | a chunk's products, its expert decoded once for 8 rows |
+| `moe_ungroup` | each token's 8 rows weighed and summed in slot order |
+
+`models/qwen4_step.model` takes them with `GROUP=1` (default 0, which expands to the session it was). The chunks are `GC`, `PB` + 224 rounded up to 32. The session at passes of 128 falls from 89,310 lines to 13,190. The rows that fill an expert's last chunk are never written, and nothing after the products reads what comes of them.
+
+**Right:**
+
+* `tests/qwen4_group.sh`, in the gate: for 32 tokens and 64 experts, the places and the chunks' experts are awk's own arrangement exactly, and each token's row is the per-token kernels' within 1e-5; with experts taken by 8, 9, 16, 24 and 32 tokens; nine mutants killed. By hand the same two comparisons hold on the Metal session.
+* **`moe_group_rows` needs distinct places**, which `moe_group_place` gives (the first bullet). The emulators' random inputs are not distinct, and the gate's first run found the race they make. `tests/given_emu.sh` runs the kernel on both emulators with distinct places: the interpreter's answer, no race; with one place given twice, the race is found. The random cases are listed in `tests/cuda-emu-known.txt` under a kind of their own, `distinct`, and must keep failing as a race.
+* `tests/qwen4_step.sh`: the toy's grouped passes answer what its steps do, with two mutants of the model file.
+* The real model after 700 ids at passes of 128: the logits are within 2.1e-5 of the steps'. 26.3's warning about near ties holds here too.
+
+**Fast:** the server at passes of 128 with P8b1's products, grouped and not in turn, twice each, the load average 3 to 6.7:
+
+| | grouped | not grouped |
+|---|---|---|
+| the prompt of 2,594, six runs | 10.3 to 10.5 s, 250 tokens a second | 15.1 to 15.4 s, 171 |
+| the prompt of 24,513, four runs | 108.0, 109.5, 114.5, 122.3 s: 216 tokens a second at the mean | 150.7 to 159.9 s, 157 |
+
+**"Done when" holds:** 216 tokens a second at the mean against the 200 asked; the slowest run, the first long prompt of a fresh server, is just over it (200.5). With P8b1 the long prompt goes from 168 s to 114 s. Ollama's 16.9 s (26.1) is still 6.7 times faster.

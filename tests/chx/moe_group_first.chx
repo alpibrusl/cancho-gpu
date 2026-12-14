@@ -1,0 +1,26 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 2: expert e's first chunk, the chunks of the experts before it (fst), and the chunk after its last (end).
+algo moe_group_first(n)
+  in  ch:  f32[1, n]
+  in  ar:  f32[1, n]
+  out fst: f32[n]
+  out end: f32[n]
+{
+  grid e over n
+  let c  = load ch
+  let a  = load ar
+  let v  = load ar[0, e ; 1, 1]
+  let z  = zeros f32[1, n]
+  let vb = z + v
+  let d  = vb - a
+  let l  = &d + 0.5
+  let le = step l
+  let lt = step d
+  let b  = lt * &c
+  let u  = le * c
+  store rowsum b -> fst[e]
+  store rowsum u -> end[e]
+}
+
+schedule moe_group_first for apple-m-series { threads 256 }
+schedule moe_group_first for nvidia-ada     { threads 256 }
+schedule moe_group_first for amd-cdna3      { threads 256 }

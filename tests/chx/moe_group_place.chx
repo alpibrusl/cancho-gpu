@@ -1,0 +1,32 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 4: the row of each choice among the grouped rows: 8 times its expert's first chunk, and the tokens before this one that chose
+// the same expert (cnt under 8, as in moe_group_chunks.chx). sel is the router's choice, 8 experts a token.
+algo moe_group_place(r, n)
+  in  sel: f32[r * 8]
+  in  cnt: f32[r, n]
+  in  fst: f32[n]
+  in  ar:  f32[1, n]
+  out pl:  f32[r * 8]
+{
+  grid t over r, s over 8
+  pick e under n from sel[t * 8 + s]
+  let c  = load cnt[0, e ; r, 1]
+  let zr = zeros f32[r, 1]
+  let nc = zr - c
+  let d  = nc + 7.5
+  let m  = step d
+  let a  = load ar[0, 0 ; 1, r]
+  let v  = load ar[0, t ; 1, 1]
+  let z  = zeros f32[1, r]
+  let vb = z + v
+  let b  = vb - a
+  let bf = step b
+  let k  = matmul bf m
+  let f  = load fst[e ; 1]
+  let f8 = f * 8.0
+  let p  = k + f8
+  store rowsum p -> pl[t * 8 + s]
+}
+
+schedule moe_group_place for apple-m-series { threads 256 }
+schedule moe_group_place for nvidia-ada     { threads 256 }
+schedule moe_group_place for amd-cdna3      { threads 256 }

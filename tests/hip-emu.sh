@@ -108,15 +108,17 @@ if [ $((passed + failed)) -ne "$total" ]; then
 fi
 # A case the interpreter cannot hold has no reference under either emulator:
 # the `noref` lines of tests/cuda-emu-known.txt are the list, and such a case
-# must fail that way here too. Nothing else may fail.
+# must fail that way here too; so must a `distinct` one, as a race. Nothing else may fail.
 grep '^FAIL ' "$OUT/results.txt" | while read -r _ name rest; do
   if grep -q "^$name|noref|" "$ROOT/tests/cuda-emu-known.txt"; then
     case "$rest" in *'error[interp]'*) ;; *) echo "FAIL $name $rest (listed noref, failed otherwise)" ;; esac
+  elif grep -q "^$name|distinct|" "$ROOT/tests/cuda-emu-known.txt"; then
+    case "$rest" in *emu-race*) ;; *) echo "FAIL $name $rest (listed distinct, failed otherwise)" ;; esac
   else
     echo "FAIL $name $rest"
   fi
 done >"$OUT/unexpected.txt"
 if [ -s "$OUT/unexpected.txt" ]; then cat "$OUT/unexpected.txt"; fail=1; fi
 noref=$((failed - $(wc -l <"$OUT/unexpected.txt" | tr -d ' ')))
-echo "$total $what: $passed passed, $failed failed ($noref without a reference: the interpreter cannot hold them)"
+echo "$total $what: $passed passed, $failed failed ($noref without a reference, which the interpreter cannot hold, or in need of distinct places)"
 exit $fail

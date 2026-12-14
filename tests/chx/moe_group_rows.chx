@@ -1,0 +1,16 @@
+// The experts of a pass grouped (docs/qwen4.md section 26.6), 5: token t's row of x written to the places of its 8 choices. No two choices have one place (moe_group_place.chx). The rows that
+// fill an expert's last chunk, and the chunks past the last expert, are not written: what they hold is read by the products and by nothing after them.
+algo moe_group_rows(r, c, n)
+  in  pl: f32[r * 8]
+  in  x:  f32[r, n]
+  out y:  f32[c * 8, n]
+{
+  grid t over r, s over 8
+  pick p under c * 8 from pl[t * 8 + s]
+  let a = load x[t, 0 ; 1, n]
+  store a -> y[p, 0]
+}
+
+schedule moe_group_rows for apple-m-series { threads 256 }
+schedule moe_group_rows for nvidia-ada     { threads 256 }
+schedule moe_group_rows for amd-cdna3      { threads 256 }

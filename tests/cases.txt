@@ -986,3 +986,20 @@ tests/chx/emb_pick_rows.chx r=3 nv=5 n=64 s=4 --run
 # P8b1 (docs/qwen4.md section 26.4): the MXFP8 products of a pass of 128 on the matrix unit, Metal only: the largest of a gated-delta layer, and a small one run.
 tests/chx/matmul_mx8_mma.chx m=128 n=8192 k=2048 bm=64
 tests/chx/matmul_mx8_mma.chx m=64 n=64 k=64 bm=32 --run
+# P8b2 (docs/qwen4.md section 26.6): a pass's experts grouped, 8 rows a chunk: the eight kernels at a pass of 128 of Qwen4's layer, and small ones run.
+tests/chx/moe_group_chunks.chx r=128 n=256
+tests/chx/moe_group_chunks.chx r=8 n=16 --run
+tests/chx/moe_group_first.chx n=256
+tests/chx/moe_group_first.chx n=16 --run
+tests/chx/moe_group_expert.chx c16=22 n=256
+tests/chx/moe_group_expert.chx c16=2 n=16 --run
+tests/chx/moe_group_place.chx r=128 n=256
+tests/chx/moe_group_place.chx r=8 n=16 --run
+tests/chx/moe_group_rows.chx r=128 c=352 n=2048
+tests/chx/moe_group_rows.chx r=4 c=8 n=32 --run
+tests/chx/expert_gu_grp.chx c=352 n=512 k=2048 ne=256
+tests/chx/expert_gu_grp.chx c=2 n=32 k=64 ne=4 --run
+tests/chx/expert_down_grp.chx c=352 n=2048 k=512 ne=256
+tests/chx/expert_down_grp.chx c=2 n=64 k=32 ne=4 --run
+tests/chx/moe_ungroup.chx r=128 c=352 n=2048 bn=256
+tests/chx/moe_ungroup.chx r=4 c=8 n=32 bn=32 --run

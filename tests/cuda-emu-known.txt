@@ -1,6 +1,8 @@
 # <case>|<kind>|<note>   (tests/cuda-emu.sh)
 #   noref: the case cannot be compared, because the interpreter cannot hold its tensors (error[interp]).
 #          tests/cuda_emu_big.py runs these on the emulator at full size without a reference.
+#   distinct: a correct kernel that stores at places it reads, which must be distinct; the runner's random inputs are not, so it must fail here as `emu-race`.
+#          tests/given_emu.sh runs it on both emulators with distinct places.
 #   bug:   a real bug in the emitted CUDA the emulator found; it must keep failing until the emitter is fixed (docs/device.md 5b).
 gemm_fp4_res_m=512_n=5120_k=17408|noref|the interpreter's memory cannot hold the tensors
 matvec_fp4_batch_m=1_n=17408_k=5120|noref|the interpreter's memory cannot hold the tensors
@@ -83,3 +85,7 @@ matvec_q4f_rows_n=8192_k=6144|noref|the interpreter's memory cannot hold the ten
 emb_pick_rows_r=256_nv=248320_n=2048_s=4|noref|the interpreter's memory cannot hold the tensors (Qwen4's embedding of 248,320 rows, docs/qwen4.md section 22.2)
 attention_scores_pxs_r=256_nkv=2_g=8_t=32768_n=2112_ts=16_d=256_scale=0.0625|noref|the interpreter's memory cannot hold the tiles (Qwen4's cache of 32,768 positions read whole by each threadgroup's gather, docs/qwen4.md section 23.3)
 attention_pvl_pxg_r=256_nkv=2_g=8_t=32768_n=2112_cs=64_dw=16_d=256|noref|the interpreter's memory cannot hold the tiles (Qwen4's cache of 32,768 positions read whole by each threadgroup's gather, docs/qwen4.md section 23.3)
+expert_gu_grp_c=352_n=512_k=2048_ne=256|noref|the interpreter's memory cannot hold the tensors (all 256 experts of a layer, a pass of 128 grouped)
+expert_down_grp_c=352_n=2048_k=512_ne=256|noref|the interpreter's memory cannot hold the tensors (all 256 experts of a layer, a pass of 128 grouped)
+moe_group_rows_r=128_c=352_n=2048|distinct|the places are moe_group_place.chx's, one a choice (docs/qwen4.md section 26.6)
+moe_group_rows_r=4_c=8_n=32_--run|distinct|the same, small
