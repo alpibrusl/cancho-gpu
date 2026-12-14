@@ -94,6 +94,7 @@ tests/seek.sh build/cancho-gpu-session
 tests/roll.sh build/cancho-gpu-session
 tests/choose.sh build/cancho-gpu-session
 tests/phase.sh build/cancho-gpu-session
+CANCHO="$CANCHO" tests/given.sh build/cancho-gpu-session
 tests/names.sh build/cancho-gpu-session
 tests/qwen4_dense.sh
 tests/qwen4_group.sh

@@ -25,6 +25,7 @@ import cli;
 import fileio;
 import chat;
 import session;
+import given;
 import kserve;
 import qserve;
 import metal;
@@ -50,15 +51,16 @@ fn usage[&i](io: &!i Io) -> [err_write] int {
     return 2;
 }
 
-// A line of the server's machine, answered: `restart` is this program's (the carried states as their files have them, then `seek 0`), any other the session's.
-fn ask[&m, &t, &x, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f Fs(""), ffi: &g Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, line: int) -> [ffi("libmetalgpu"), fs_read(""), file_read] (int, float) {
-    if text.is(t, line, "restart") {
+// A request of the server's machine, answered: `again` is this program's (the carried states as their files have them, then `seek 0`), any other the session's, the numbers `data`
+// for its phase `k` (docs/qwen4.md section 29.3).
+fn ask[&m, &t, &x, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f Fs(""), ffi: &g Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, again: bool, k: int, data: int) -> [ffi("libmetalgpu"), fs_read(""), file_read] (int, float) {
+    if again {
         if msession.recarry(m, t, ffi, fs, sess, bufs) < 0 {
             return (0 - 1, 0.0);
         }
         return msession.ask(m, t, fm, ffi, sess, funcs, bufs, ptabs, text.lit(m, t, "seek 0"));
     }
-    return msession.ask(m, t, fm, ffi, sess, funcs, bufs, ptabs, line);
+    return msession.ask_bytes(m, t, fm, ffi, sess, funcs, bufs, ptabs, k, data);
 }
 
 // The n-gram table's ranges that the next line will read, told to the kernel a file at a time before it is made (docs/qwen4.md section 21), so that the disk reads them
@@ -152,10 +154,14 @@ fn handle[&m, &t, &x, &i, &k, &c, &g, &f](m: &!m [int], t: &!t [byte], fm: &!x [
     while line >= 0 && !failed {
         if m[cfg + qserve.c_trace()] == 1 {
             io.error_all(io, "ask ");
-            io.error_all(io, text.bytes(t, line));
+            var says = line;
+            if !qserve.restarts(m, what) {
+                says = qserve.said(m, t, cfg, line);
+            }
+            io.error_all(io, text.bytes(t, says));
             io.error_all(io, "\n");
         }
-        let (st, v) = ask(m, t, fm, fs, ffi, sess, funcs, bufs, ptabs, line);
+        let (st, v) = ask(m, t, fm, fs, ffi, sess, funcs, bufs, ptabs, qserve.restarts(m, what), m[cfg + qserve.c_phase()], line);
         if st < 0 || qserve.took(m, t, fm, cfg, what, sess, v) < 0 {
             failed = true;
         } else {
@@ -250,7 +256,7 @@ fn run[&m, &t, &x, &i, &f, &k, &l, &g](m: &!m [int], t: &!t [byte], fm: &!x [flo
     if qserve.sampler(m, t, fm, fs, cfg, sess) < 0 {
         return cli.report(m, t, io);
     }
-    if qserve.passes(m, t, cfg, sess) < 0 {
+    if given.ready(m, t, sess) < 0 || qserve.passes(m, t, cfg, sess) < 0 {
         return cli.report(m, t, io);
     }
     io.error_all(io, text.bytes(t, qserve.sampler_line(m, t, cfg)));

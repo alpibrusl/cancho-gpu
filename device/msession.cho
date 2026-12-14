@@ -14,6 +14,7 @@ import f32;
 import ir;
 import cli;
 import devcodec;
+import given;
 import fileio;
 import session;
 import phase;
@@ -501,15 +502,13 @@ fn overlaps[&m](m: &!m [int], prog: int, mine: int, rd: int, wr: int) -> [] bool
     return ok;
 }
 
-pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, reps: int) -> [ffi("libmetalgpu")] int {
-    let progs = m[sess + session.s_progs()];
+// The inputs of the phase the request runs, sent from the interpreter's numbers (docs/resident.md section 35: the others' buffers stay as they are). 0, or -1 with a refusal.
+pub fn send_inputs[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, bufs: int) -> [ffi("libmetalgpu")] int {
     let inputs = m[sess + session.s_inputs()];
-    let answers = m[sess + session.s_answers()];
     var k = 0;
     while k < mem.size(m, inputs) {
         let rec = mem.get(m, inputs, k);
-        let g = mem.get(m, m[mem.get(m, progs, m[rec]) + 2], m[rec + 1]);
-        // the inputs of the phase the request runs (docs/resident.md section 35): the others' buffers stay as they are
+        let g = given.tensor(m, sess, rec);
         if session.runs(m, sess, m[rec]) {
             let at = devcodec.encode(m, t, fm, g);
             if metal.cgpu_upload(ffi, buffer_of(m, bufs, m[rec], m[rec + 1]), t[at..at + m[g + 3] * kinds.size_bytes(m[g])]) < 0 {
@@ -518,6 +517,33 @@ pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], f
         }
         k = k + 1;
     }
+    return 0;
+}
+
+// The same from a request given as bytes (docs/qwen4.md section 29.3), which are the device's own: each input's are sent as they are. After `given.take`.
+fn send_bytes[&m, &t, &f](m: &!m [int], t: &!t [byte], ffi: &f Ffi("libmetalgpu"), sess: int, bufs: int, data: int) -> [ffi("libmetalgpu")] int {
+    let inputs = m[sess + session.s_inputs()];
+    var at = text.start(data);
+    var k = 0;
+    while k < mem.size(m, inputs) {
+        let rec = mem.get(m, inputs, k);
+        if session.runs(m, sess, m[rec]) {
+            let n = 4 * m[given.tensor(m, sess, rec) + 3];
+            if metal.cgpu_upload(ffi, buffer_of(m, bufs, m[rec], m[rec + 1]), t[at..at + n]) < 0 {
+                return device_fail(m, t, ffi, "uploading an input");
+            }
+            at = at + n;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// `reps` repetitions of the request's phase on the device, its inputs sent before (`send_inputs`, `send_bytes`), and the answers read back.
+pub fn on_device[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, reps: int) -> [ffi("libmetalgpu")] int {
+    let progs = m[sess + session.s_progs()];
+    let answers = m[sess + session.s_answers()];
+    var k = 0;
     // the buffers read and written since the last barrier (docs/qwen4.md section 16, P3): a launch that touches none of them in a way that conflicts runs beside them
     let (rd, wr) = (mem.list(m), mem.list(m));
     var rep = 0;
@@ -675,7 +701,15 @@ pub fn ask[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f
         return (0, float_of(m[sess + session.s_count()]));
     }
     let (reps, rest) = session.take_steps(m, t, sess, line);
-    if reps < 0 || session.fill_inputs(m, t, fm, sess, rest) < 0 || on_device(m, t, fm, ffi, sess, funcs, bufs, ptabs, reps) < 0 {
+    if reps < 0 || session.fill_inputs(m, t, fm, sess, rest) < 0 || send_inputs(m, t, fm, ffi, sess, bufs) < 0 || on_device(m, t, fm, ffi, sess, funcs, bufs, ptabs, reps) < 0 {
+        return (0 - 1, 0.0);
+    }
+    return (0, session.first_answer(m, fm, sess));
+}
+
+// One repetition of the phase `k` on the numbers `data`, given as bytes (docs/qwen4.md section 29.3): `ask` without its line. `(0, the first answer)`, or `(-1, 0)` with a refusal.
+pub fn ask_bytes[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], ffi: &f Ffi("libmetalgpu"), sess: int, funcs: int, bufs: int, ptabs: int, k: int, data: int) -> [ffi("libmetalgpu")] (int, float) {
+    if given.take(m, t, sess, k, data) < 0 || send_bytes(m, t, ffi, sess, bufs, data) < 0 || on_device(m, t, fm, ffi, sess, funcs, bufs, ptabs, 1) < 0 {
         return (0 - 1, 0.0);
     }
     return (0, session.first_answer(m, fm, sess));

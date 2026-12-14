@@ -101,14 +101,34 @@ pub fn c_tail() -> [] int {
     return 26;
 }
 
-// The longest pass line the server writes. The servers hand the session their lines in the process (`msession.ask`); it is the stdin session's cap too
-// (device/msession.cho's `line_cap`): it is 16 MiB, a pass of 256 tokens of the real model's id and 2,048 PLE numbers each (64 + 256 x 28 x 2,049 bytes, 14.7 MB) and a
-// margin (docs/qwen4.md section 22.2). The line is held in its own part of the text pool, which `passes` sets aside.
-fn line_cap() -> [] int {
+// The session's phases `pass` and `tail`, as it numbers them (0 is a step's), and the one the request `next` last made is for (docs/qwen4.md section 29.3).
+fn c_pass_phase() -> [] int {
+    return 27;
+}
+
+fn c_tail_phase() -> [] int {
+    return 28;
+}
+
+pub fn c_phase() -> [] int {
+    return 29;
+}
+
+// The longest request the server makes: an id and a PLE row a token, four bytes a number. 16 MiB is a pass of 2,046 tokens of the real model's. It is held in its own part of the
+// text pool, which `passes` sets aside, and the trace's line after it.
+fn request_cap() -> [] int {
     return 16777216;
 }
 
-// The pass's part of the server, when the session is open: the stride of its phase `pass`, and a line long enough for one. The stride (0 for none), or -1 with a refusal.
+// The room for a request of `n` numbers: its bytes, and when the server traces, the line that says them, each number at most 26 bytes, a space and a margin.
+fn request_room[&m](m: &m [int], cfg: int, n: int) -> [] int {
+    if m[cfg + c_trace()] == 1 {
+        return 4 * n + 64 + 28 * n;
+    }
+    return 4 * n;
+}
+
+// The pass's part of the server, when the session is open: the stride of its phase `pass`, and room for its request. The stride (0 for none), or -1 with a refusal.
 pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] int {
     let phases = m[sess + session.s_phases()];
     let k = phase.named(m, t, phases, text.lit(m, t, "pass"));
@@ -122,11 +142,12 @@ pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] in
         return 0;
     }
     let pb = m[mem.get(m, phases, k) + 1];
-    // `pass 1`, and for each token an id and its row, each number of at most 26 bytes and a space
-    let bytes = 64 + pb * 28 * (1 + m[cfg + c_row()]);
-    if pb < 2 || bytes > line_cap() {
-        return err.fail(m, t, "qwen4-session", text.n2(m, t, "the session's phase `pass` is $ tokens: a pass is 2 or more, and its line at most $ bytes", pb, line_cap()));
+    // for each token an id and its row
+    let count = pb * (1 + m[cfg + c_row()]);
+    if pb < 2 || 4 * count > request_cap() {
+        return err.fail(m, t, "qwen4-session", text.n2(m, t, "the session's phase `pass` is $ tokens: a pass is 2 or more, and its numbers at most $ bytes", pb, request_cap()));
     }
+    let bytes = request_room(m, cfg, count);
     var tb = 0;
     if kt != 0 {
         tb = m[mem.get(m, phases, kt) + 1];
@@ -134,14 +155,16 @@ pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] in
             return err.fail(m, t, "qwen4-session", text.n2(m, t, "the session's phase `tail` is $ tokens: it is 2 or more, and fewer than the $ of its phase `pass`", tb, pb));
         }
     }
-    // a tail's line is shorter than a pass's, and is written in the same place
+    // a tail's request is shorter than a pass's, and is written in the same place
     if len(t) - m[mem.text_slot()] < bytes {
-        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the text pool cannot hold a pass's line"));
+        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the text pool cannot hold a pass's numbers"));
     }
     m[cfg + 21] = m[mem.text_slot()];
     m[mem.text_slot()] = m[cfg + 21] + bytes;
     m[cfg + c_pass()] = pb;
     m[cfg + c_tail()] = tb;
+    m[cfg + c_pass_phase()] = k;
+    m[cfg + c_tail_phase()] = kt;
     return pb;
 }
 
@@ -192,7 +215,7 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
     if arg_count(args) < 4 {
         return 0 - 1;
     }
-    let cfg = mem.grab(m, 27);
+    let cfg = mem.grab(m, 30);
     m[cfg + c_pass()] = 0;
     m[cfg + c_tail()] = 0;
     m[cfg + c_chunks()] = 0;
@@ -301,9 +324,9 @@ pub fn load[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int) ->
     m[cfg + 18] = ends;
     m[cfg + 19] = vocab;
     m[cfg + c_row()] = pe;
-    // a line: `1`, an id, and a number of at most 26 bytes for each of the row's values
+    // a step's request: an id and the row's values
     m[cfg + 21] = m[mem.text_slot()];
-    m[mem.text_slot()] = m[cfg + 21] + 64 + 28 * pe;
+    m[mem.text_slot()] = m[cfg + 21] + request_room(m, cfg, 1 + pe);
     return 0;
 }
 
@@ -812,7 +835,7 @@ pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, r
     return j;
 }
 
-// The PLE row of the prompt's token p, written at `at` a value after a space: where the line goes on, or -1 with a refusal. The n-grams start after an end token.
+// The PLE row of the prompt's token p, its f32 bytes copied to `at`: where the request goes on, or -1 with a refusal. The n-grams start after an end token.
 fn row_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, ids: int, p: int, at: int) -> [fs_read(""), file_read] int {
     let eos = m[cfg + 17];
     var id1 = eos;
@@ -826,15 +849,55 @@ fn row_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, id
     if qstore.ple_row(m, t, fs, m[cfg + 15], m[cfg + 16], mem.get(m, ids, p), id1, id2) < 0 {
         return 0 - 1;
     }
+    return row_copied(m, t, cfg, at);
+}
+
+// The PLE row the store last decoded (`qstore.ple_row`), copied to `at`: where it ends.
+fn row_copied[&m, &t](m: &m [int], t: &!t [byte], cfg: int, at: int) -> [] int {
     let row = m[m[cfg + 15] + 4] + 2 * qstore.in_cap();
-    var w = at;
+    let n = 4 * m[cfg + c_row()];
     var c = 0;
-    while c < m[cfg + c_row()] {
-        t[w] = byte_of(32);
-        w = w + 1 + fmt.float_into(t[w + 1..w + 28], f32.from_bits32(qstore.get32(t, row + 4 * c)));
+    while c < n {
+        t[at + c] = t[row + c];
         c = c + 1;
     }
-    return w;
+    return at + n;
+}
+
+// The request `data` that `next` made, as the line of a session read from standard input would say it (`1` and an id, or the phase's name, `1` and the ids, then the rows), for
+// `--trace`. It is read from the bytes the session is given, so it says what was sent; it is written after them, in the room `request_room` counts.
+pub fn said[&m, &t](m: &m [int], t: &!t [byte], cfg: int, data: int) -> [] int {
+    let from = text.start(data);
+    let n = text.size(data) / 4;
+    let line = from + text.size(data);
+    var ids = 1;
+    var head = "1";
+    if m[cfg + c_phase()] != 0 {
+        ids = n / (1 + m[cfg + c_row()]);
+        head = "pass 1";
+        if m[cfg + c_phase()] != m[cfg + c_pass_phase()] {
+            head = "tail 1";
+        }
+    }
+    var at = line;
+    var c = 0;
+    while c < len(head) {
+        t[at] = head[c];
+        at = at + 1;
+        c = c + 1;
+    }
+    c = 0;
+    while c < n {
+        let v = f32.from_bits32(qstore.get32(t, from + 4 * c));
+        t[at] = byte_of(32);
+        if c < ids {
+            at = at + 1 + qstore.put_int(t, at + 1, truncate(v));
+        } else {
+            at = at + 1 + fmt.float_into(t[at + 1..at + 28], v);
+        }
+        c = c + 1;
+    }
+    return text.handle(line, at - line);
 }
 
 // The n-gram table's ranges that the line `next` is about to make will read, in the order of its reads (docs/qwen4.md section 21): a list of `(blob, offset in its file,
@@ -909,8 +972,13 @@ fn push_spans[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, out: int, id0: int,
     return 0;
 }
 
-// The next line for the session: -1 when the answer is whole, -2 with a refusal when the store could not be read. The line `restart` is the engine's own (the carried
-// states as their files have them, then `seek 0`), answered 0.
+// Whether the request `next` gave is the engine's own, `restart` (the carried states as their files have them, then `seek 0`), answered 0.
+pub fn restarts[&m](m: &m [int], j: int) -> [] bool {
+    return m[j + 4] == 1;
+}
+
+// The next request for the session: its numbers as f32 bytes, a step's, a pass's or a tail's (`c_phase` says which; docs/qwen4.md section 29.3), or the word `restart`
+// (`restarts`). -1 when the answer is whole, -2 with a refusal when the store could not be read.
 pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j: int) -> [fs_read(""), file_read] int {
     if m[j + 8] != 0 {
         return 0 - 1;
@@ -924,22 +992,16 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
     let pb = reads(m, cfg, k, np);
     if pb > 1 {
         // a pass, or a tail: its ids, then each token's row; the ids before a token are the prompt's (the session's own before k, which the prompt begins with)
-        let line = m[cfg + 21];
-        var at = line;
-        var head = "pass 1";
+        let data = m[cfg + 21];
+        var at = data;
+        m[cfg + c_phase()] = m[cfg + c_pass_phase()];
         if pb != m[cfg + c_pass()] {
-            head = "tail 1";
-        }
-        var c = 0;
-        while c < len(head) {
-            t[at] = head[c];
-            at = at + 1;
-            c = c + 1;
+            m[cfg + c_phase()] = m[cfg + c_tail_phase()];
         }
         var b = 0;
         while b < pb {
-            t[at] = byte_of(32);
-            at = at + 1 + qstore.put_int(t, at + 1, mem.get(m, m[j + 1], k + b));
+            qstore.put32(t, at, f32.bits32(float_of(mem.get(m, m[j + 1], k + b))));
+            at = at + 4;
             b = b + 1;
         }
         b = 0;
@@ -951,7 +1013,7 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
             b = b + 1;
         }
         m[j + 4] = 3;
-        return text.handle(line, at - line);
+        return text.handle(data, at - data);
     }
     var id = 0;
     if k < np {
@@ -973,19 +1035,12 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
     if qstore.ple_row(m, t, fs, m[cfg + 15], m[cfg + 16], id, id1, id2) < 0 {
         return 0 - 2;
     }
-    let row = m[m[cfg + 15] + 4] + 2 * qstore.in_cap();
-    let line = m[cfg + 21];
-    t[line] = byte_of(49);
-    t[line + 1] = byte_of(32);
-    var at = line + 2 + qstore.put_int(t, line + 2, id);
-    var c = 0;
-    while c < m[cfg + c_row()] {
-        t[at] = byte_of(32);
-        at = at + 1 + fmt.float_into(t[at + 1..at + 28], f32.from_bits32(qstore.get32(t, row + 4 * c)));
-        c = c + 1;
-    }
+    let data = m[cfg + 21];
+    m[cfg + c_phase()] = 0;
+    qstore.put32(t, data, f32.bits32(float_of(id)));
+    let at = row_copied(m, t, cfg, data + 4);
     m[j + 4] = 2;
-    return text.handle(line, at - line);
+    return text.handle(data, at - data);
 }
 
 // The answer of the line `next` gave. 0, or -1 with a refusal: the session answered what it cannot have.
