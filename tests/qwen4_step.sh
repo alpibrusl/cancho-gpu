@@ -52,7 +52,8 @@ if [ "$r" = ok ]; then echo "ok   the $NL layers over $NS steps from the host's 
 cp "$T/got.txt" "$T/steps.txt"
 prun() { # the kernels' directory, the model file, then the requests: the answers, a value a line, into $T/got.txt
   k=$1; mf=$2; shift 2
-  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 PB=4 PBM=2 GROUP=${GROUP:-0} 2> "$T/perr.txt" \
+  # shellcheck disable=SC2086
+  printf '%s\n' "$@" | "$B" "$mf" CHX="$k" W="$T/w" X="$T/x" D=$D MD=$MD NE=$NE EH=$EH K=$K NK=$NK NQ=$NQ NKV=$NKV QD=$QD SC=0.125 IXH=$IXH IXD=$IXD ITOP=$ITOP ITS=16 ISC=0.17677669529663687 NL=$NL PE=$PE PR=0.125 V=$V NS=$NS T=64 BN=16 ANS=1 PASS=1 ${PSIZE:-PB=4 PBM=2} GROUP=${GROUP:-0} 2> "$T/perr.txt" \
     | head -c 400000 | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt" || true
 }
 W1=$((4 * D + V))
@@ -77,14 +78,14 @@ pmutant() { # name, a kernel's file or `model`, the text, what replaces it: the 
   if [ -s "$T/perr.txt" ]; then echo "FAIL the mutant did not run: $1: $r"; fail=1; return; fi
   if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1; else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 100))"; fi
 }
-pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds.s QA${i}ds.s' 'resident QA${i}ds.s $W/a$i.zero_s.f32 $F32'
-pmutant "the pass's convolution window not shared" model 'share A${i}cv.cs QA${i}cv.cs' 'resident QA${i}cv.cs $W/a$i.zero_cs.f32 $F32'
-pmutant "the pass's PLE window not shared" model 'share Pc.cs QPc.cs' 'resident QPc.cs $W/ple.zero.f32 $F32'
+pmutant "the pass's delta state not shared with the step's" model 'share A${i}ds.s Q${PB}A${i}ds.s' 'resident Q${PB}A${i}ds.s $W/a$i.zero_s.f32 $F32'
+pmutant "the pass's convolution window not shared" model 'share A${i}cv.cs Q${PB}A${i}cv.cs' 'resident Q${PB}A${i}cv.cs $W/a$i.zero_cs.f32 $F32'
+pmutant "the pass's PLE window not shared" model 'share Pc.cs Q${PB}Pc.cs' 'resident Q${PB}Pc.cs $W/ple.zero.f32 $F32'
 pmutant "every token of a pass takes token 0's experts" expert8_gu_fp4_b.chx 'from sel\[b \* 8 + 3\]' 'from sel[3]'
-pmutant "a pass's attention reads the keys for its values" model 'window QA${i}ap.v V$i' 'window QA${i}ap.v K$i'
+pmutant "a pass's attention reads the keys for its values" model 'window Q${PB}A${i}ap.v V$i' 'window Q${PB}A${i}ap.v K$i'
 # the indexer's, on a pass whose rows choose (the scale is not among them: every score scaled alike chooses the same groups)
 CHOOSING=1
-pmutant "a pass's indexer queries not rotated" model 'link QA${i}ir.y -> QA${i}is.q' 'link QA${i}in.y -> QA${i}is.q'
+pmutant "a pass's indexer queries not rotated" model 'link Q${PB}A${i}ir.y -> Q${PB}A${i}is.q' 'link Q${PB}A${i}in.y -> Q${PB}A${i}is.q'
 CHOOSING=
 # the same passes with their experts grouped (GROUP=1, section 26.6); tests/qwen4_group.sh holds the kernels where more than 8 tokens take one expert, which a pass of 4 never does
 GROUP=1
@@ -92,9 +93,34 @@ pwant 0 3 4 pass > "$T/want.txt"; prun "$CHX" "$MODEL" "pass 1" 1; r=$(pnear)
 if [ "$r" = ok ]; then echo "ok   grouped experts: a pass of 4 tokens then a step answer what the steps do"; else echo "FAIL a grouped pass then a step: $r"; fail=1; fi
 pwant 8 11 7 step > "$T/want.txt"; prun "$CHX" "$MODEL" 8 "pass 1"; r=$(pnear)
 if [ "$r" = ok ]; then echo "ok   grouped experts: 8 steps then a pass of tokens 8 to 11"; else echo "FAIL 8 steps then a grouped pass: $r"; fail=1; fi
-pmutant "a grouped pass's experts from layer 0's files" model 'resident QM${i}eg.q $W/m$i.ex.gu.q4' 'resident QM${i}eg.q $W/m0.ex.gu.q4'
-pmutant "a grouped pass's chunks all expert 0's" model 'link QM${i}gx.ex -> QM${i}ed.ex' 'link QM${i}gc.ch -> QM${i}ed.ex'
+pmutant "a grouped pass's experts from layer 0's files" model 'resident Q${PB}M${i}eg.q $W/m$i.ex.gu.q4' 'resident Q${PB}M${i}eg.q $W/m0.ex.gu.q4'
+pmutant "a grouped pass's chunks all expert 0's" model 'link Q${PB}M${i}gx.ex -> Q${PB}M${i}ed.ex' 'link Q${PB}M${i}gc.ch -> Q${PB}M${i}ed.ex'
 GROUP=0
+# two sizes in one session (section 27): passes of 8 and, in the phase `tail`, of 4; the 13 tokens as a pass, a tail and a step, and as a tail, a pass and a step (no server asks in
+# that order: it holds what a pass starts from after a tail)
+PSIZE="PB=8 PBM=2 TB=4"
+for GROUP in 0 1; do
+  pwant 0 11 12 pass > "$T/want.txt"; prun "$CHX" "$MODEL" "pass 1" "tail 1" 1; r=$(pnear)
+  if [ "$r" = ok ]; then echo "ok   GROUP=$GROUP: a pass of 8 tokens, a tail of 4 and a step: the 12 tokens' streams, and the step's streams and logits, are the steps'"; else echo "FAIL GROUP=$GROUP: a pass, a tail and a step: $r"; fail=1; fi
+  prun "$CHX" "$MODEL" "tail 1" "pass 1" 1; r=$(pnear)
+  if [ "$r" = ok ]; then echo "ok   GROUP=$GROUP: a tail of 4 tokens, a pass of 8 and a step: the steps' too"; else echo "FAIL GROUP=$GROUP: a tail, a pass and a step: $r"; fail=1; fi
+done
+GROUP=0
+tmutant() { # name, a line of the model file, what stands for it in the tail alone (PB 4): a pass, a tail and a step must differ from the steps', and first in the tail
+  F="$2" R="$3" awk '{ s = $0; sub(/^ +/, "", s) } s == ENVIRON["F"] { print "if PB == 4"; print ENVIRON["R"]; print "else"; print; print "end"; next } { print }' "$MODEL" > "$T/m.model"
+  if cmp -s "$MODEL" "$T/m.model"; then echo "FAIL the mutant's text was not found in the model file: $1"; fail=1; return; fi
+  pwant 0 11 12 pass > "$T/want.txt"; prun "$CHX" "$T/m.model" "pass 1" "tail 1" 1; r=$(pnear)
+  if [ -s "$T/perr.txt" ]; then echo "FAIL the mutant did not run: $1: $r"; fail=1; return; fi
+  at=$(printf '%s' "$r" | sed -n 's/^value \([0-9]*\) .*/\1/p')
+  if [ "$r" = ok ]; then echo "FAIL the mutant survives: $1"; fail=1
+  elif [ "${at:-0}" -le $((8 * 4 * D)) ] || [ "$at" -gt $((12 * 4 * D)) ]; then echo "FAIL the mutant of the tail does not differ first in the tail: $1: $r"; fail=1
+  else echo "ok   the mutant is killed: $1 ($(printf '%s' "$r" | head -c 100))"; fi
+}
+tmutant "the tail's delta state not shared with the step's" 'share A${i}ds.s Q${PB}A${i}ds.s' 'resident Q${PB}A${i}ds.s $W/a$i.zero_s.f32 $F32'
+tmutant "the tail's convolution window not shared" 'share A${i}cv.cs Q${PB}A${i}cv.cs' 'resident Q${PB}A${i}cv.cs $W/a$i.zero_cs.f32 $F32'
+tmutant "the tail's PLE window not shared" 'share Pc.cs Q${PB}Pc.cs' 'resident Q${PB}Pc.cs $W/ple.zero.f32 $F32'
+tmutant "the tail's keys rotated by the cosines for the sines" 'table Q${PB}A${i}rk.sn $X/sin.f32 $NS $F32 span' 'table Q${PB}A${i}rk.sn $X/cos.f32 $NS $F32 span'
+PSIZE=""
 cp "$T/want.keep" "$T/want.txt"
 # mutants: a kernel or the model file changed by sed, run on the same files; each must be found in the text, must still answer numbers, and must not give the reference's answer
 mkdir -p "$T/chx"
@@ -204,22 +230,26 @@ gmutant "the id from the logits and not the ranks" model 'link cand.c -> smx2.l'
 gmutant "the ranks growing with the column" model 'resident cand.rk $W/rank.f32' 'resident cand.rk $W/m0.ar.f32'
 # a prompt through a pass (section 17, P4c): PASS=1 with PB=4 and a prompt of 6 ids, the end token inside the pass. `drive-pass 4` sends ids 0 to 3 as one request `pass 1`,
 # their ids and n-gram rows, then steps; `drive` the same session all steps. The new ids must be the same, and every step's answer after the pass the steps' within 1e-4.
-NP=6; PROMPT="60 2 $EOS 33 9 5"; GEXTRA="PASS=1 PB=4 PBM=2"
-pgen() { # the kernels' directory, the model file: ok, or what differs
+NP=6; PROMPT="60 2 $EOS 33 9 5"; GEXTRA="PASS=1 PB=4 PBM=2"; SIZES=4
+pgen() { # the kernels' directory, the model file: ok, or what differs. SIZES are the tokens of the requests before the steps, DPB (from SIZES) what drive-pass is told
   DRV=drive; DPB=""; gen "$CHX" "$MODEL"; cp "$T/ans.txt" "$T/pans_s.txt"; cp "$T/new.txt" "$T/pnew_s.txt" 2> /dev/null || : > "$T/pnew_s.txt"
   if [ -s "$T/serr.txt" ] || [ -f "$T/drc" ]; then echo "the steps: $(head -c 200 "$T/serr.txt") $(head -c 200 "$T/derr.txt")"; return; fi
-  DRV=drive-pass; DPB=4; gen "$1" "$2"; DRV=drive; DPB=""
+  DRV=drive-pass; DPB=$(echo "$SIZES" | tr " " ","); gen "$1" "$2"; DRV=drive; DPB=""
   if [ -s "$T/serr.txt" ] || [ -f "$T/drc" ]; then echo "the pass: $(head -c 200 "$T/serr.txt") $(head -c 200 "$T/derr.txt")"; return; fi
-  if [ "$(head -1 "$T/ans.txt" | wc -w | tr -d ' ')" != $((16 * D)) ]; then echo "the pass answered $(head -1 "$T/ans.txt" | wc -w | tr -d ' ') numbers, not its 4 tokens' streams"; return; fi
+  lines=0; ran=0
+  for s in $SIZES; do
+    lines=$((lines + 1)); ran=$((ran + s)); nums=$(sed -n "${lines}p" "$T/ans.txt" | wc -w | tr -d ' ')
+    if [ "$nums" != $((s * 4 * D)) ]; then echo "request $lines answered $nums numbers, not its $s tokens' streams"; return; fi
+  done
   if [ "$(cat "$T/new.txt" 2> /dev/null)" != "$(cat "$T/pnew_s.txt")" ]; then echo "the new ids \`$(cat "$T/new.txt" 2> /dev/null)\`, the steps' \`$(cat "$T/pnew_s.txt")\`"; return; fi
-  tail -n +2 "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt"; tail -n +5 "$T/pans_s.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/pw.txt"
+  tail -n +$((lines + 1)) "$T/ans.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/got.txt"; tail -n +$((ran + 1)) "$T/pans_s.txt" | tr -s ' \n' '\n\n' | grep -v '^$' > "$T/pw.txt"
   paste "$T/got.txt" "$T/pw.txt" | awk -v n="$(wc -l < "$T/pw.txt")" 'NF != 2 { bad = "a line of " NF " fields"; exit } { d = $1 - $2; if (d < 0) d = -d; s = ($2 < 0 ? -$2 : $2); if (s < 1) s = 1; if (d > 1e-4 * s) { bad = "value " NR ": " $1 ", wanted " $2; exit } } END { if (bad != "") print bad; else if (NR != n || n == 0) print NR " values, wanted " n; else print "ok" }'
 }
 r=$(pgen "$CHX" "$MODEL")
 if [ "$r" = ok ]; then echo "ok   a prompt of $NP ids through a pass of 4 and two steps: the new ids $(cat "$T/new.txt") and every step's id and logits are the steps'"; else echo "FAIL a prompt through a pass: $r"; fail=1; fi
 # the embedding's rows picked in one launch (section 22.2, P8a): a mutant of the kernel or of the model file, each `name|file or model|text|what replaces it`
 for mu in "every token of a pass takes token 0's embedding row|emb_pick_rows.chx|from ids\[b\]|from ids[0]" "a token's four streams all stored in its first row|emb_pick_rows.chx|y\[s \* b + i, 0\]|y[s * b, 0]" \
-  "the pass's PLE value from the embedding rows and not the request's rows|model|link Qpe.y -> QPv.x|link Qcur.y -> QPv.x"; do
+  "the pass's PLE value from the embedding rows and not the request's rows|model|link Q\${PB}pe.y -> Q\${PB}Pv.x|link Q\${PB}cur.y -> Q\${PB}Pv.x"; do
   name=${mu%%|*}; rest=${mu#*|}; file=${rest%%|*}; rest=${rest#*|}; from=${rest%%|*}; to=${rest#*|}
   mkdir -p "$T/chx"; cp tests/chx/*.chx "$T/chx/"; cp "$MODEL" "$T/m.model"
   if [ "$file" = model ]; then sed "s|$from|$to|" "$MODEL" > "$T/m.model"; was=$MODEL; now=$T/m.model; else sed "s|$from|$to|" "tests/chx/$file" > "$T/chx/$file"; was=tests/chx/$file; now=$T/chx/$file; fi
@@ -227,7 +257,13 @@ for mu in "every token of a pass takes token 0's embedding row|emb_pick_rows.chx
   r=$(pgen "$T/chx" "$T/m.model")
   if [ "$r" = ok ]; then echo "FAIL the mutant survives: $name"; fail=1; else echo "ok   the mutant is killed: $name ($(printf '%s' "$r" | head -c 100))"; fi
 done
-NP=4; PROMPT="60 2 $EOS 33"; GEXTRA=""
+# and through both sizes (section 27): `drive-pass 8,4` on 14 ids, an end token inside the pass and one inside the tail, then two steps
+NP=14; PROMPT="60 2 $EOS 33 9 5 17 42 23 $EOS 31 7 50 12"; SIZES="8 4"
+for GROUP in 0 1; do
+  GEXTRA="PASS=1 PB=8 PBM=2 TB=4 GROUP=$GROUP"; r=$(pgen "$CHX" "$MODEL")
+  if [ "$r" = ok ]; then echo "ok   GROUP=$GROUP: a prompt of $NP ids through a pass of 8, a tail of 4 and two steps: the new ids $(cat "$T/new.txt") and every step's id and logits are the steps'"; else echo "FAIL GROUP=$GROUP: a prompt through a pass and a tail: $r"; fail=1; fi
+done
+GROUP=0; NP=4; PROMPT="60 2 $EOS 33"; GEXTRA=""
 # the refusals of `layers`, `run` and `drive`
 refuse() { # name, rule, status, the command
   name=$1; rule=$2; want=$3; shift 3
@@ -267,6 +303,11 @@ manifest c0 "layers.1.ple." "" "" > "$T/mb"
 refuse "drive on a store with no PLE" qwen4-store 1 "$H" drive "$T" "$T/mb" 3 "$T/r/new.txt" 9
 refuse "a pass of one token" qwen4-drive 1 "$H" drive-pass "$T" "$T/m" 1 3 "$T/r/new.txt" 9 5
 refuse "a pass size that is not a number" qwen4-usage 2 "$H" drive-pass "$T" "$T/m" x 3 "$T/r/new.txt" 9 5
+refuse "a tail size that is not a number" qwen4-usage 2 "$H" drive-pass "$T" "$T/m" 8,x 3 "$T/r/new.txt" 9 5
+refuse "a comma and no tail size" qwen4-usage 2 "$H" drive-pass "$T" "$T/m" 8, 3 "$T/r/new.txt" 9 5
+refuse "a tail of one token" qwen4-drive 1 "$H" drive-pass "$T" "$T/m" 8,1 3 "$T/r/new.txt" 9 5
+refuse "a tail as long as the pass" qwen4-drive 1 "$H" drive-pass "$T" "$T/m" 8,8 3 "$T/r/new.txt" 9 5
+refuse "a tail and no pass" qwen4-drive 1 "$H" drive-pass "$T" "$T/m" 0,4 3 "$T/r/new.txt" 9 5
 answered() { printf '%s' "$1" | "$H" drive "$T" "$T/m" 3 "$T/r/new.txt" 9; }
 refuse "a session that answers nothing" qwen4-session 1 answered ""
 refuse "a session that answers a word" qwen4-session 1 answered "x

@@ -13,7 +13,7 @@ trap 'st=$?; rm -rf "$T"; exit $st' EXIT
 fail=0
 CHX=$(pwd)/tests/chx
 i=1; while [ $i -le 12 ]; do echo "$i $i"; i=$((i + 1)); done > "$T/tab.txt"
-printf '0\n' > "$T/z1.txt"; printf '1\n' > "$T/one.txt"; printf '0 0\n' > "$T/z2.txt"; printf '0 0 0 0\n' > "$T/z4.txt"; printf '0 0 0 0 0 0\n' > "$T/z6.txt"
+printf '0\n' > "$T/z1.txt"; printf '1\n' > "$T/one.txt"; printf '0 0\n' > "$T/z2.txt"; printf '0 0 0 0\n' > "$T/z4.txt"; printf '0 0 0 0 0 0\n' > "$T/z6.txt"; printf '0 0 0 0 0 0 0 0\n' > "$T/z8.txt"
 OWN="program a $CHX/step_add.chx n=2
 resident a.w $T/z2.txt
 table a.d $T/tab.txt 12
@@ -142,6 +142,15 @@ refused "a chosen mask that is no whole number of the stride" "a chosen mask is 
 printf '%s\n' "program c $CHX/step_add.chx n=1" "resident c.w $T/z1.txt" "resident c.d $T/one.txt" "carry c.wo -> c.w" "phase two 2" "program pc $CHX/step_add.chx n=1" "share c.w pc.w" "resident pc.d $T/one.txt" "carry pc.wo -> pc.w" "steps" "answer c.wo" "answer pc.wo" > "$T/s.session"
 same "a shared count: a step, the phase, a step, two of the phase's repetitions; each adds to what the other left" "$(ask s.session 1 "two 1" 1 "two 2")" "1;2;3;5;"
 same "a shared count after seek: seek moves no buffer, so the count goes on" "$(ask s.session "two 1" "seek 7" 1 "two 1")" "1;7;2;3;"
+# three phases (docs/qwen4.md section 27): the session's own programs, one of stride 2 and one of 3, each of the two with its own share of the own programs' one count and its own
+# store of the one roll: a request reads what any of the others left
+printf '%s\n' "$OWN" "phase two 2" "program pa $CHX/step_add.chx n=4" "resident pa.w $T/z4.txt" "table pa.d $T/tab.txt 12 span" "store pa.wo R 12" "program pb $CHX/step_add.chx n=6" "resident pb.w $T/z6.txt" "window pb.d R" \
+  "program pc $CHX/step_add.chx n=1" "share c.w pc.w" "resident pc.d $T/one.txt" "carry pc.wo -> pc.w" \
+  "phase three 3" "program ta $CHX/step_add.chx n=6" "resident ta.w $T/z6.txt" "table ta.d $T/tab.txt 12 span" "store ta.wo R 12" "program tb $CHX/step_add.chx n=8" "resident tb.w $T/z8.txt" "window tb.d R" \
+  "program tc $CHX/step_add.chx n=1" "share c.w tc.w" "resident tc.d $T/one.txt" "carry tc.wo -> tc.w" steps "answer b.wo" "answer c.wo" "answer pb.wo" "answer pc.wo" "answer tb.wo" "answer tc.wo" > "$T/three.session"
+same "three phases in one session, one count shared by all and one roll stored by all: the phase of 3, the phase of 2, a step, each from what the others left" \
+  "$(ask three.session "three 1" "two 1" 1)" "1 1 2 2 3 3 0 0 1;3 3 4 4 5 5 2;5 5 6 6 3;"
+same "and the other way: a step, the phase of 2, the phase of 3 twice" "$(ask three.session 1 "two 1" "three 2")" "1 1 0 0 1;1 1 2 2 3 3 2;6 6 7 7 8 8 9 9 4;"
 S0="program c $CHX/step_add.chx n=1"; S1="resident c.w $T/z1.txt"; S2="resident c.d $T/one.txt"; S3="carry c.wo -> c.w"; P0="program pc $CHX/step_add.chx n=1"; P1="resident pc.d $T/one.txt"
 refused "share with one parameter" "share PROGRAM.PARAM PROGRAM.PARAM" "$S0" "$S1" "$S2" "phase two 2" "$P0" "$P1" "share c.w" steps "answer c.wo" "answer pc.wo"
 refused "share without a dot" "share takes PROGRAM.PARAM on both sides" "$S0" "$S1" "$S2" "phase two 2" "$P0" "$P1" "share c.w pc" steps "answer c.wo" "answer pc.wo"

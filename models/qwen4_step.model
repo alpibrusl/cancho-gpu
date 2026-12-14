@@ -63,9 +63,10 @@ const PBM = 4
 # section 26.4)
 const PBX = PBM
 text PMX = matmul_mx8_pass
-# GROUP=1: a pass's experts read once for the tokens that chose them, 8 rows a chunk (docs/qwen4.md section 26.6); GC chunks of 8, the most PB tokens' choices can fill, a multiple of 32
+# GROUP=1: a pass's experts read once for the tokens that chose them, 8 rows a chunk (docs/qwen4.md section 26.6)
 const GROUP = 0
-const GC = (PB + 7 * NE / 8 + 31) / 32 * 32
+# the tokens of the second phase, `tail` (section 27): 0, none; else fewer than PB, for what is left of a prompt when a pass no longer fits
+const TB = 0
 const KC = 64
 const CB = 8
 const GB = 8
@@ -356,339 +357,365 @@ block mlp(i)
     link H${2 * i + 1}v.y -> M${i}out.v
 end
 
-# PASS=1 (section 17, P4): the phase `pass` of stride PB, the step's layers for PB tokens of a prompt at once. Its programs are the step's with a Q in front and their pass forms
+# PASS=1 (section 17, P4): the phase `pass` of stride PB, the step's layers for PB tokens of a prompt at once. Its programs are the step's with Q and PB in front (`Q16A3op`) and their pass forms
 # (the products of PB rows, PBM a threadgroup; the small kernels' _b forms; a token's experts a program each; the recurrences over the tokens in one launch, whose states are the
 # step's by `share`); its tables are the step's, spanned. It writes the step's caches and states and stops after the last layer: a prompt's token before the last chooses nothing.
 # A request is `pass 1 ID0 .. ID<PB-1> E...`: the PB ids and their PB rows of PE n-gram numbers (GEN=1), or `pass 1` with the run's tables. It answers the streams after the last
 # layer with ANS=1, else the last layer's experts.
-block pstreams(dst, i)
+# The blocks take the pass's size and its settings as arguments, which stand for the file's constants of the same names in their bodies: TB > 0 (section 27) uses them again for the
+# phase `tail` of stride TB, its products the scalar ones and its experts a token at a time.
+block pstreams(dst, i, PB)
     if i == 0
         if GEN
-            link Qemb.y -> $dst
+            link Q${PB}emb.y -> $dst
         else
             table $dst $X/x0.f32 $NS $F32 span
         end
     else
         if i == PLE
-            link QPl.y -> $dst
+            link Q${PB}Pl.y -> $dst
         else
-            link QM${i - 1}out.ho -> $dst
+            link Q${PB}M${i - 1}out.ho -> $dst
         end
     end
 end
 
-block phyper(h, pre)
-    program QH${h}n $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
-    resident QH${h}n.w $W/$pre.hc.norm.f32 $F32
-    program QH${h}d $CHX/$PMX.chx m=$PB n=$MD k=${4 * D} bm=$PBX
-    link QH${h}n.y -> QH${h}d.x
-    resident QH${h}d.wq $W/$pre.hc.down.q8 $I8
-    resident QH${h}d.ws $W/$pre.hc.down.s $F32
-    resident QH${h}d.wg $W/$pre.hc.down.g $F32
-    program QH${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
-    link QH${h}d.y -> QH${h}a.x
-    program QH${h}u $CHX/$PMX.chx m=$PB n=${4 * D} k=$MD bm=$PBX
-    link QH${h}a.y -> QH${h}u.x
-    resident QH${h}u.wq $W/$pre.hc.up.q8 $I8
-    resident QH${h}u.ws $W/$pre.hc.up.s $F32
-    resident QH${h}u.wg $W/$pre.hc.up.g $F32
-    program QH${h}m $CHX/hc_mix4_b.chx r=$PB n=$D bn=$BN
-    link QH${h}u.y -> QH${h}m.u
-    link QH${h}n.y -> QH${h}m.x
-    program QH${h}v $CHX/matvec_few_f16_b.chx r=$PB n=4 k=${4 * D}
-    link QH${h}n.y -> QH${h}v.x
-    resident QH${h}v.w $W/$pre.hc.inject.f16 $F16
+block phyper(h, pre, PB, PBX, PMX)
+    program Q${PB}H${h}n $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    resident Q${PB}H${h}n.w $W/$pre.hc.norm.f32 $F32
+    program Q${PB}H${h}d $CHX/$PMX.chx m=$PB n=$MD k=${4 * D} bm=$PBX
+    link Q${PB}H${h}n.y -> Q${PB}H${h}d.x
+    resident Q${PB}H${h}d.wq $W/$pre.hc.down.q8 $I8
+    resident Q${PB}H${h}d.ws $W/$pre.hc.down.s $F32
+    resident Q${PB}H${h}d.wg $W/$pre.hc.down.g $F32
+    program Q${PB}H${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
+    link Q${PB}H${h}d.y -> Q${PB}H${h}a.x
+    program Q${PB}H${h}u $CHX/$PMX.chx m=$PB n=${4 * D} k=$MD bm=$PBX
+    link Q${PB}H${h}a.y -> Q${PB}H${h}u.x
+    resident Q${PB}H${h}u.wq $W/$pre.hc.up.q8 $I8
+    resident Q${PB}H${h}u.ws $W/$pre.hc.up.s $F32
+    resident Q${PB}H${h}u.wg $W/$pre.hc.up.g $F32
+    program Q${PB}H${h}m $CHX/hc_mix4_b.chx r=$PB n=$D bn=$BN
+    link Q${PB}H${h}u.y -> Q${PB}H${h}m.u
+    link Q${PB}H${h}n.y -> Q${PB}H${h}m.x
+    program Q${PB}H${h}v $CHX/matvec_few_f16_b.chx r=$PB n=4 k=${4 * D}
+    link Q${PB}H${h}n.y -> Q${PB}H${h}v.x
+    resident Q${PB}H${h}v.w $W/$pre.hc.inject.f16 $F16
 end
 
-block pple()
-    program QPk $CHX/$PMX.chx m=$PB n=${4 * D} k=$PE bm=$PBX
+block pple(PB, PBX, PMX)
+    program Q${PB}Pk $CHX/$PMX.chx m=$PB n=${4 * D} k=$PE bm=$PBX
     if GEN
-        link Qpe.y -> QPk.x
+        link Q${PB}pe.y -> Q${PB}Pk.x
     else
-        table QPk.x $X/ple.f32 $NS $F32 span
+        table Q${PB}Pk.x $X/ple.f32 $NS $F32 span
     end
-    resident QPk.wq $W/ple.key.q8 $I8
-    resident QPk.ws $W/ple.key.s $F32
-    resident QPk.wg $W/ple.key.g $F32
-    program QPkn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
-    link QPk.y -> QPkn.x
-    resident QPkn.w $W/ple.nk.f32 $F32
-    program QPv $CHX/$PMX.chx m=$PB n=$D k=$PE bm=$PBX
+    resident Q${PB}Pk.wq $W/ple.key.q8 $I8
+    resident Q${PB}Pk.ws $W/ple.key.s $F32
+    resident Q${PB}Pk.wg $W/ple.key.g $F32
+    program Q${PB}Pkn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link Q${PB}Pk.y -> Q${PB}Pkn.x
+    resident Q${PB}Pkn.w $W/ple.nk.f32 $F32
+    program Q${PB}Pv $CHX/$PMX.chx m=$PB n=$D k=$PE bm=$PBX
     if GEN
-        link Qpe.y -> QPv.x
+        link Q${PB}pe.y -> Q${PB}Pv.x
     else
-        table QPv.x $X/ple.f32 $NS $F32 span
+        table Q${PB}Pv.x $X/ple.f32 $NS $F32 span
     end
-    resident QPv.wq $W/ple.value.q8 $I8
-    resident QPv.ws $W/ple.value.s $F32
-    resident QPv.wg $W/ple.value.g $F32
-    program QPq $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
-    link QM${PLE - 1}out.ho -> QPq.x
-    resident QPq.w $W/ple.nq.f32 $F32
-    program QPg $CHX/ple_gate_b.chx t=$PB n=$D r=$PR
-    link QPkn.y -> QPg.k
-    link QPq.y -> QPg.q
-    link QPv.y -> QPg.v
-    program QPn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
-    link QPg.gv -> QPn.x
-    resident QPn.w $W/ple.nc.f32 $F32
-    program QPc $CHX/conv_step_d3_r.chx r=$PB c=${4 * D}
-    link QPn.y -> QPc.x
-    share Pc.cs QPc.cs
-    resident QPc.cw $W/ple.conv.f32 $F32
-    carry QPc.ns -> QPc.cs
-    program QPl $CHX/add3.chx n=${4 * D * PB} bn=$BN
-    link QM${PLE - 1}out.ho -> QPl.a
-    link QPg.gv -> QPl.b
-    link QPc.y -> QPl.c
+    resident Q${PB}Pv.wq $W/ple.value.q8 $I8
+    resident Q${PB}Pv.ws $W/ple.value.s $F32
+    resident Q${PB}Pv.wg $W/ple.value.g $F32
+    program Q${PB}Pq $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link Q${PB}M${PLE - 1}out.ho -> Q${PB}Pq.x
+    resident Q${PB}Pq.w $W/ple.nq.f32 $F32
+    program Q${PB}Pg $CHX/ple_gate_b.chx t=$PB n=$D r=$PR
+    link Q${PB}Pkn.y -> Q${PB}Pg.k
+    link Q${PB}Pq.y -> Q${PB}Pg.q
+    link Q${PB}Pv.y -> Q${PB}Pg.v
+    program Q${PB}Pn $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
+    link Q${PB}Pg.gv -> Q${PB}Pn.x
+    resident Q${PB}Pn.w $W/ple.nc.f32 $F32
+    program Q${PB}Pc $CHX/conv_step_d3_r.chx r=$PB c=${4 * D}
+    link Q${PB}Pn.y -> Q${PB}Pc.x
+    share Pc.cs Q${PB}Pc.cs
+    resident Q${PB}Pc.cw $W/ple.conv.f32 $F32
+    carry Q${PB}Pc.ns -> Q${PB}Pc.cs
+    program Q${PB}Pl $CHX/add3.chx n=${4 * D * PB} bn=$BN
+    link Q${PB}M${PLE - 1}out.ho -> Q${PB}Pl.a
+    link Q${PB}Pg.gv -> Q${PB}Pl.b
+    link Q${PB}Pc.y -> Q${PB}Pl.c
 end
 
-block pattn(i)
-    use phyper(2 * i, "a$i")
-    use pstreams("QH${2 * i}n.x", i)
+block pattn(i, PB, PBM, PBX, PMX)
+    use phyper(2 * i, "a$i", PB, PBX, PMX)
+    use pstreams("Q${PB}H${2 * i}n.x", i, PB)
     if i % FI != FI - 1
-        program QA${i}qkv $CHX/$PMX.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBX
-        link QH${2 * i}m.y -> QA${i}qkv.x
-        resident QA${i}qkv.wq $W/a$i.la.qkv.q8 $I8
-        resident QA${i}qkv.ws $W/a$i.la.qkv.s $F32
-        resident QA${i}qkv.wg $W/a$i.la.qkv.g $F32
-        program QA${i}zz $CHX/$PMX.chx m=$PB n=${2 * NK * 128} k=$D bm=$PBX
-        link QH${2 * i}m.y -> QA${i}zz.x
-        resident QA${i}zz.wq $W/a$i.la.z.q8 $I8
-        resident QA${i}zz.ws $W/a$i.la.z.s $F32
-        resident QA${i}zz.wg $W/a$i.la.z.g $F32
-        program QA${i}pa $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}pa.x
-        resident QA${i}pa.w $W/a$i.la.a.f32 $F32
-        program QA${i}pb $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}pb.x
-        resident QA${i}pb.w $W/a$i.la.b.f32 $F32
-        program QA${i}cv $CHX/conv_step_r.chx r=$PB c=${4 * NK * 128}
-        link QA${i}qkv.y -> QA${i}cv.x
-        share A${i}cv.cs QA${i}cv.cs
-        resident QA${i}cv.cw $W/a$i.la.conv.f32 $F32
-        carry QA${i}cv.ns -> QA${i}cv.cs
-        program QA${i}sp $CHX/qkv_split2_b.chx r=$PB nk=$NK
-        link QA${i}cv.y -> QA${i}sp.c
-        program QA${i}gt $CHX/gates_rows.chx m=$PB h=${2 * NK}
-        link QA${i}pa.y -> QA${i}gt.a
-        link QA${i}pb.y -> QA${i}gt.b
-        resident QA${i}gt.aa $W/a$i.la.aexp.f32 $F32
-        resident QA${i}gt.dtb $W/a$i.la.dtb.f32 $F32
-        program QA${i}ds $CHX/delta_step1_r.chx r=$PB nk=${2 * NK}
-        share A${i}ds.s QA${i}ds.s
-        link QA${i}sp.qn -> QA${i}ds.q
-        link QA${i}sp.kn -> QA${i}ds.k
-        link QA${i}sp.v -> QA${i}ds.v
-        link QA${i}gt.g -> QA${i}ds.g
-        link QA${i}gt.bt -> QA${i}ds.bt
-        carry QA${i}ds.so -> QA${i}ds.s
-        program QA${i}gn $CHX/gated_norm_sig.chx h=${PB * 2 * NK} n=128 eps=0.000001
-        link QA${i}ds.y -> QA${i}gn.x
-        link QA${i}zz.y -> QA${i}gn.z
-        resident QA${i}gn.w $W/a$i.la.norm.f32 $F32
-        program QA${i}op $CHX/$PMX.chx m=$PB n=$D k=${2 * NK * 128} bm=$PBX
-        link QA${i}gn.y -> QA${i}op.x
-        resident QA${i}op.wq $W/a$i.la.out.q8 $I8
-        resident QA${i}op.ws $W/a$i.la.out.s $F32
-        resident QA${i}op.wg $W/a$i.la.out.g $F32
+        program Q${PB}A${i}qkv $CHX/$PMX.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBX
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}qkv.x
+        resident Q${PB}A${i}qkv.wq $W/a$i.la.qkv.q8 $I8
+        resident Q${PB}A${i}qkv.ws $W/a$i.la.qkv.s $F32
+        resident Q${PB}A${i}qkv.wg $W/a$i.la.qkv.g $F32
+        program Q${PB}A${i}zz $CHX/$PMX.chx m=$PB n=${2 * NK * 128} k=$D bm=$PBX
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}zz.x
+        resident Q${PB}A${i}zz.wq $W/a$i.la.z.q8 $I8
+        resident Q${PB}A${i}zz.ws $W/a$i.la.z.s $F32
+        resident Q${PB}A${i}zz.wg $W/a$i.la.z.g $F32
+        program Q${PB}A${i}pa $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}pa.x
+        resident Q${PB}A${i}pa.w $W/a$i.la.a.f32 $F32
+        program Q${PB}A${i}pb $CHX/matmul_rows_pass.chx m=$PB n=${2 * NK} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}pb.x
+        resident Q${PB}A${i}pb.w $W/a$i.la.b.f32 $F32
+        program Q${PB}A${i}cv $CHX/conv_step_r.chx r=$PB c=${4 * NK * 128}
+        link Q${PB}A${i}qkv.y -> Q${PB}A${i}cv.x
+        share A${i}cv.cs Q${PB}A${i}cv.cs
+        resident Q${PB}A${i}cv.cw $W/a$i.la.conv.f32 $F32
+        carry Q${PB}A${i}cv.ns -> Q${PB}A${i}cv.cs
+        program Q${PB}A${i}sp $CHX/qkv_split2_b.chx r=$PB nk=$NK
+        link Q${PB}A${i}cv.y -> Q${PB}A${i}sp.c
+        program Q${PB}A${i}gt $CHX/gates_rows.chx m=$PB h=${2 * NK}
+        link Q${PB}A${i}pa.y -> Q${PB}A${i}gt.a
+        link Q${PB}A${i}pb.y -> Q${PB}A${i}gt.b
+        resident Q${PB}A${i}gt.aa $W/a$i.la.aexp.f32 $F32
+        resident Q${PB}A${i}gt.dtb $W/a$i.la.dtb.f32 $F32
+        program Q${PB}A${i}ds $CHX/delta_step1_r.chx r=$PB nk=${2 * NK}
+        share A${i}ds.s Q${PB}A${i}ds.s
+        link Q${PB}A${i}sp.qn -> Q${PB}A${i}ds.q
+        link Q${PB}A${i}sp.kn -> Q${PB}A${i}ds.k
+        link Q${PB}A${i}sp.v -> Q${PB}A${i}ds.v
+        link Q${PB}A${i}gt.g -> Q${PB}A${i}ds.g
+        link Q${PB}A${i}gt.bt -> Q${PB}A${i}ds.bt
+        carry Q${PB}A${i}ds.so -> Q${PB}A${i}ds.s
+        program Q${PB}A${i}gn $CHX/gated_norm_sig.chx h=${PB * 2 * NK} n=128 eps=0.000001
+        link Q${PB}A${i}ds.y -> Q${PB}A${i}gn.x
+        link Q${PB}A${i}zz.y -> Q${PB}A${i}gn.z
+        resident Q${PB}A${i}gn.w $W/a$i.la.norm.f32 $F32
+        program Q${PB}A${i}op $CHX/$PMX.chx m=$PB n=$D k=${2 * NK * 128} bm=$PBX
+        link Q${PB}A${i}gn.y -> Q${PB}A${i}op.x
+        resident Q${PB}A${i}op.wq $W/a$i.la.out.q8 $I8
+        resident Q${PB}A${i}op.ws $W/a$i.la.out.s $F32
+        resident Q${PB}A${i}op.wg $W/a$i.la.out.g $F32
     else
-        program QA${i}qp $CHX/matmul_rows_pass.chx m=$PB n=${2 * NQ * QD} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}qp.x
-        resident QA${i}qp.w $W/a$i.fa.q.f32 $F32
-        program QA${i}qn $CHX/qnorm.chx r=${PB * NQ} n=$QD eps=0.000001
-        link QA${i}qp.y -> QA${i}qn.x
-        resident QA${i}qn.w $W/a$i.fa.qn.f32 $F32
-        program QA${i}rq $CHX/rope_rows.chx m=$PB r=$NQ h=${QD / 8} p=${QD - QD / 4}
-        link QA${i}qn.y -> QA${i}rq.x
-        table QA${i}rq.cs $X/cos.f32 $NS $F32 span
-        table QA${i}rq.sn $X/sin.f32 $NS $F32 span
-        program QA${i}kp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}kp.x
-        resident QA${i}kp.w $W/a$i.fa.k.f32 $F32
-        program QA${i}kn $CHX/rmsnorm_rows.chx r=${PB * NKV} n=$QD eps=0.000001
-        link QA${i}kp.y -> QA${i}kn.x
-        resident QA${i}kn.w $W/a$i.fa.kn.f32 $F32
-        program QA${i}rk $CHX/rope_rows.chx m=$PB r=$NKV h=${QD / 8} p=${QD - QD / 4}
-        link QA${i}kn.y -> QA${i}rk.x
-        table QA${i}rk.cs $X/cos.f32 $NS $F32 span
-        table QA${i}rk.sn $X/sin.f32 $NS $F32 span
-        store QA${i}rk.y K$i $T
-        program QA${i}vp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}vp.x
-        resident QA${i}vp.w $W/a$i.fa.v.f32 $F32
-        store QA${i}vp.y V$i $T
+        program Q${PB}A${i}qp $CHX/matmul_rows_pass.chx m=$PB n=${2 * NQ * QD} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}qp.x
+        resident Q${PB}A${i}qp.w $W/a$i.fa.q.f32 $F32
+        program Q${PB}A${i}qn $CHX/qnorm.chx r=${PB * NQ} n=$QD eps=0.000001
+        link Q${PB}A${i}qp.y -> Q${PB}A${i}qn.x
+        resident Q${PB}A${i}qn.w $W/a$i.fa.qn.f32 $F32
+        program Q${PB}A${i}rq $CHX/rope_rows.chx m=$PB r=$NQ h=${QD / 8} p=${QD - QD / 4}
+        link Q${PB}A${i}qn.y -> Q${PB}A${i}rq.x
+        table Q${PB}A${i}rq.cs $X/cos.f32 $NS $F32 span
+        table Q${PB}A${i}rq.sn $X/sin.f32 $NS $F32 span
+        program Q${PB}A${i}kp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}kp.x
+        resident Q${PB}A${i}kp.w $W/a$i.fa.k.f32 $F32
+        program Q${PB}A${i}kn $CHX/rmsnorm_rows.chx r=${PB * NKV} n=$QD eps=0.000001
+        link Q${PB}A${i}kp.y -> Q${PB}A${i}kn.x
+        resident Q${PB}A${i}kn.w $W/a$i.fa.kn.f32 $F32
+        program Q${PB}A${i}rk $CHX/rope_rows.chx m=$PB r=$NKV h=${QD / 8} p=${QD - QD / 4}
+        link Q${PB}A${i}kn.y -> Q${PB}A${i}rk.x
+        table Q${PB}A${i}rk.cs $X/cos.f32 $NS $F32 span
+        table Q${PB}A${i}rk.sn $X/sin.f32 $NS $F32 span
+        store Q${PB}A${i}rk.y K$i $T
+        program Q${PB}A${i}vp $CHX/matmul_rows_pass.chx m=$PB n=${NKV * QD} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}vp.x
+        resident Q${PB}A${i}vp.w $W/a$i.fa.v.f32 $F32
+        store Q${PB}A${i}vp.y V$i $T
         # the step's indexer for PB tokens: their raw keys stored first, so that the group keys are of the roll after them; a row chooses among the groups complete to it
-        program QA${i}iq $CHX/matmul_rows_pass.chx m=$PB n=${IXH * IXD} k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}iq.x
-        resident QA${i}iq.w $W/a$i.fa.ixq.f32 $F32
-        program QA${i}in $CHX/rmsnorm_rows.chx r=${PB * IXH} n=$IXD eps=0.000001
-        link QA${i}iq.y -> QA${i}in.x
-        resident QA${i}in.w $W/a$i.fa.iqn.f32 $F32
-        program QA${i}ir $CHX/rope_rows.chx m=$PB r=$IXH h=${QD / 8} p=${IXD - QD / 4}
-        link QA${i}in.y -> QA${i}ir.x
-        table QA${i}ir.cs $X/cos.f32 $NS $F32 span
-        table QA${i}ir.sn $X/sin.f32 $NS $F32 span
-        program QA${i}ik $CHX/matmul_rows_pass.chx m=$PB n=$IXD k=$D bm=$PBM
-        link QH${2 * i}m.y -> QA${i}ik.x
-        resident QA${i}ik.w $W/a$i.fa.ixk.f32 $F32
-        store QA${i}ik.y IK$i $T
-        program QA${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
-        window QA${i}gk.x IK$i
-        resident QA${i}gk.nw $W/a$i.fa.ikn.f32 $F32
-        program QA${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
-        link QA${i}gk.y -> QA${i}gr.x
-        resident QA${i}gr.cs $X/gcos.f32 $F32
-        resident QA${i}gr.sn $X/gsin.f32 $F32
-        program QA${i}is $CHX/index_score_bs.chx r=$PB nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
-        link QA${i}ir.y -> QA${i}is.q
-        link QA${i}gr.y -> QA${i}is.k
+        program Q${PB}A${i}iq $CHX/matmul_rows_pass.chx m=$PB n=${IXH * IXD} k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}iq.x
+        resident Q${PB}A${i}iq.w $W/a$i.fa.ixq.f32 $F32
+        program Q${PB}A${i}in $CHX/rmsnorm_rows.chx r=${PB * IXH} n=$IXD eps=0.000001
+        link Q${PB}A${i}iq.y -> Q${PB}A${i}in.x
+        resident Q${PB}A${i}in.w $W/a$i.fa.iqn.f32 $F32
+        program Q${PB}A${i}ir $CHX/rope_rows.chx m=$PB r=$IXH h=${QD / 8} p=${IXD - QD / 4}
+        link Q${PB}A${i}in.y -> Q${PB}A${i}ir.x
+        table Q${PB}A${i}ir.cs $X/cos.f32 $NS $F32 span
+        table Q${PB}A${i}ir.sn $X/sin.f32 $NS $F32 span
+        program Q${PB}A${i}ik $CHX/matmul_rows_pass.chx m=$PB n=$IXD k=$D bm=$PBM
+        link Q${PB}H${2 * i}m.y -> Q${PB}A${i}ik.x
+        resident Q${PB}A${i}ik.w $W/a$i.fa.ixk.f32 $F32
+        store Q${PB}A${i}ik.y IK$i $T
+        program Q${PB}A${i}gk $CHX/group_key4.chx t=$T c=$IXD o=0 d=$IXD eps=0.000001
+        window Q${PB}A${i}gk.x IK$i
+        resident Q${PB}A${i}gk.nw $W/a$i.fa.ikn.f32 $F32
+        program Q${PB}A${i}gr $CHX/rope_rows.chx m=${T / 4} r=1 h=${QD / 8} p=${IXD - QD / 4}
+        link Q${PB}A${i}gk.y -> Q${PB}A${i}gr.x
+        resident Q${PB}A${i}gr.cs $X/gcos.f32 $F32
+        resident Q${PB}A${i}gr.sn $X/gsin.f32 $F32
+        program Q${PB}A${i}is $CHX/index_score_bs.chx r=$PB nq=$IXH g=$IXH nkv=1 t=${T / 4} ts=$ITS d=$IXD scale=$ISC
+        link Q${PB}A${i}ir.y -> Q${PB}A${i}is.q
+        link Q${PB}A${i}gr.y -> Q${PB}A${i}is.k
         # the keys and values of each row's chosen positions read from the cache through its list (section 23), not gathered: the list goes on to the products
-        program QA${i}as $CHX/attention_scores_pxs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK ts=16 d=$QD scale=$SC
-        link QA${i}rq.y -> QA${i}as.q
-        window QA${i}as.k K$i
-        choose QA${i}as.ix by QA${i}is.s $ITOP 0 0 index group 4
-        program QA${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$IK cs=$TS
-        link QA${i}as.sc -> QA${i}st.sc
-        program QA${i}ap $CHX/attention_pvl_pxg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK cs=$TS dw=16 d=$QD
-        link QA${i}as.sc -> QA${i}ap.sc
-        link QA${i}st.m -> QA${i}ap.m
-        link QA${i}st.z -> QA${i}ap.z
-        window QA${i}ap.v V$i
-        link QA${i}as.lo -> QA${i}ap.ix
-        program QA${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
-        link QA${i}ap.o -> QA${i}ag.o
-        link QA${i}qp.y -> QA${i}ag.qg
-        program QA${i}op $CHX/$PMX.chx m=$PB n=$D k=${NQ * QD} bm=$PBX
-        link QA${i}ag.y -> QA${i}op.x
-        resident QA${i}op.wq $W/a$i.fa.o.q8 $I8
-        resident QA${i}op.ws $W/a$i.fa.o.s $F32
-        resident QA${i}op.wg $W/a$i.fa.o.g $F32
+        program Q${PB}A${i}as $CHX/attention_scores_pxs.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK ts=16 d=$QD scale=$SC
+        link Q${PB}A${i}rq.y -> Q${PB}A${i}as.q
+        window Q${PB}A${i}as.k K$i
+        choose Q${PB}A${i}as.ix by Q${PB}A${i}is.s $ITOP 0 0 index group 4
+        program Q${PB}A${i}st $CHX/attention_stats.chx nkv=${PB * NKV} g=${NQ / NKV} t=$IK cs=$TS
+        link Q${PB}A${i}as.sc -> Q${PB}A${i}st.sc
+        program Q${PB}A${i}ap $CHX/attention_pvl_pxg.chx r=$PB nkv=$NKV g=${NQ / NKV} t=$T n=$IK cs=$TS dw=16 d=$QD
+        link Q${PB}A${i}as.sc -> Q${PB}A${i}ap.sc
+        link Q${PB}A${i}st.m -> Q${PB}A${i}ap.m
+        link Q${PB}A${i}st.z -> Q${PB}A${i}ap.z
+        window Q${PB}A${i}ap.v V$i
+        link Q${PB}A${i}as.lo -> Q${PB}A${i}ap.ix
+        program Q${PB}A${i}ag $CHX/attn_gate_q.chx r=${PB * NQ} n=$QD
+        link Q${PB}A${i}ap.o -> Q${PB}A${i}ag.o
+        link Q${PB}A${i}qp.y -> Q${PB}A${i}ag.qg
+        program Q${PB}A${i}op $CHX/$PMX.chx m=$PB n=$D k=${NQ * QD} bm=$PBX
+        link Q${PB}A${i}ag.y -> Q${PB}A${i}op.x
+        resident Q${PB}A${i}op.wq $W/a$i.fa.o.q8 $I8
+        resident Q${PB}A${i}op.ws $W/a$i.fa.o.s $F32
+        resident Q${PB}A${i}op.wg $W/a$i.fa.o.g $F32
     end
-    program QA${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
-    use pstreams("QA${i}out.h", i)
-    link QA${i}op.y -> QA${i}out.y
-    link QH${2 * i}v.y -> QA${i}out.v
+    program Q${PB}A${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
+    use pstreams("Q${PB}A${i}out.h", i, PB)
+    link Q${PB}A${i}op.y -> Q${PB}A${i}out.y
+    link Q${PB}H${2 * i}v.y -> Q${PB}A${i}out.v
 end
 
-block pmlp(i)
-    use phyper(2 * i + 1, "m$i")
-    link QA${i}out.ho -> QH${2 * i + 1}n.x
-    program QM${i}rt $CHX/matmul_rows_pass.chx m=$PB n=$NE k=$D bm=$PBM
-    link QH${2 * i + 1}m.y -> QM${i}rt.x
-    resident QM${i}rt.w $W/m$i.route.f32 $F32
-    program QM${i}rk $CHX/moe_rank_b.chx r=$PB nq=${NE / 64}
-    link QM${i}rt.y -> QM${i}rk.yc
-    link QM${i}rt.y -> QM${i}rk.yr
-    resident QM${i}rk.ic $W/m$i.ar.f32 $F32
-    resident QM${i}rk.ir $W/m$i.ar.f32 $F32
-    program QM${i}pk $CHX/moe_soft_b.chx r=$PB n=$NE k=$K
-    link QM${i}rk.cnt -> QM${i}pk.cnt
-    link QM${i}rt.y -> QM${i}pk.lg
-    resident QM${i}pk.ar $W/m$i.ar.f32 $F32
-    resident QM${i}pk.sl $W/m$i.sl.f32 $F32
+block pmlp(i, PB, PBM, PBX, PMX, GROUP)
+    use phyper(2 * i + 1, "m$i", PB, PBX, PMX)
+    link Q${PB}A${i}out.ho -> Q${PB}H${2 * i + 1}n.x
+    program Q${PB}M${i}rt $CHX/matmul_rows_pass.chx m=$PB n=$NE k=$D bm=$PBM
+    link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}rt.x
+    resident Q${PB}M${i}rt.w $W/m$i.route.f32 $F32
+    program Q${PB}M${i}rk $CHX/moe_rank_b.chx r=$PB nq=${NE / 64}
+    link Q${PB}M${i}rt.y -> Q${PB}M${i}rk.yc
+    link Q${PB}M${i}rt.y -> Q${PB}M${i}rk.yr
+    resident Q${PB}M${i}rk.ic $W/m$i.ar.f32 $F32
+    resident Q${PB}M${i}rk.ir $W/m$i.ar.f32 $F32
+    program Q${PB}M${i}pk $CHX/moe_soft_b.chx r=$PB n=$NE k=$K
+    link Q${PB}M${i}rk.cnt -> Q${PB}M${i}pk.cnt
+    link Q${PB}M${i}rt.y -> Q${PB}M${i}pk.lg
+    resident Q${PB}M${i}pk.ar $W/m$i.ar.f32 $F32
+    resident Q${PB}M${i}pk.sl $W/m$i.sl.f32 $F32
     if GROUP
-        # the rows arranged by expert, the two products a chunk, and each token's 8 rows weighed and summed
-        program QM${i}gc $CHX/moe_group_chunks.chx r=$PB n=$NE
-        link QM${i}rk.cnt -> QM${i}gc.cnt
-        resident QM${i}gc.ar $W/m$i.ar.f32 $F32
-        program QM${i}gf $CHX/moe_group_first.chx n=$NE
-        link QM${i}gc.ch -> QM${i}gf.ch
-        resident QM${i}gf.ar $W/m$i.ar.f32 $F32
-        program QM${i}gx $CHX/moe_group_expert.chx c16=${GC / 16} n=$NE
-        link QM${i}gf.end -> QM${i}gx.end
-        resident QM${i}gx.ar $W/m$i.ar.f32 $F32
-        resident QM${i}gx.ac $W/m$i.ar.f32 $F32
-        program QM${i}gp $CHX/moe_group_place.chx r=$PB n=$NE
-        link QM${i}pk.idx -> QM${i}gp.sel
-        link QM${i}rk.cnt -> QM${i}gp.cnt
-        link QM${i}gf.fst -> QM${i}gp.fst
-        resident QM${i}gp.ar $W/m$i.ar.f32 $F32
-        program QM${i}gr $CHX/moe_group_rows.chx r=$PB c=$GC n=$D
-        link QM${i}gp.pl -> QM${i}gr.pl
-        link QH${2 * i + 1}m.y -> QM${i}gr.x
-        program QM${i}eg $CHX/expert_gu_grp.chx c=$GC n=$EH k=$D ne=$NE
-        link QM${i}gr.y -> QM${i}eg.x
-        resident QM${i}eg.q $W/m$i.ex.gu.q4 $I8
-        resident QM${i}eg.s $W/m$i.ex.gu.s $I8
-        resident QM${i}eg.g $W/m$i.ex.gu.g $F32
-        link QM${i}gx.ex -> QM${i}eg.ex
-        program QM${i}ed $CHX/expert_down_grp.chx c=$GC n=$D k=$EH ne=$NE
-        link QM${i}eg.y -> QM${i}ed.x
-        resident QM${i}ed.q $W/m$i.ex.down.q4 $I8
-        resident QM${i}ed.s $W/m$i.ex.down.s $I8
-        resident QM${i}ed.g $W/m$i.ex.down.g $F32
-        link QM${i}gx.ex -> QM${i}ed.ex
-        program QM${i}ec $CHX/moe_ungroup.chx r=$PB c=$GC n=$D bn=$BN
-        link QM${i}gp.pl -> QM${i}ec.pl
-        link QM${i}pk.wt -> QM${i}ec.wt
-        link QM${i}ed.y -> QM${i}ec.y
+        # the rows arranged by expert, the two products a chunk, and each token's 8 rows weighed and summed; GC chunks of 8, the most PB tokens' choices can fill, a multiple of 32
+        const GC = (PB + 7 * NE / 8 + 31) / 32 * 32
+        program Q${PB}M${i}gc $CHX/moe_group_chunks.chx r=$PB n=$NE
+        link Q${PB}M${i}rk.cnt -> Q${PB}M${i}gc.cnt
+        resident Q${PB}M${i}gc.ar $W/m$i.ar.f32 $F32
+        program Q${PB}M${i}gf $CHX/moe_group_first.chx n=$NE
+        link Q${PB}M${i}gc.ch -> Q${PB}M${i}gf.ch
+        resident Q${PB}M${i}gf.ar $W/m$i.ar.f32 $F32
+        program Q${PB}M${i}gx $CHX/moe_group_expert.chx c16=${GC / 16} n=$NE
+        link Q${PB}M${i}gf.end -> Q${PB}M${i}gx.end
+        resident Q${PB}M${i}gx.ar $W/m$i.ar.f32 $F32
+        resident Q${PB}M${i}gx.ac $W/m$i.ar.f32 $F32
+        program Q${PB}M${i}gp $CHX/moe_group_place.chx r=$PB n=$NE
+        link Q${PB}M${i}pk.idx -> Q${PB}M${i}gp.sel
+        link Q${PB}M${i}rk.cnt -> Q${PB}M${i}gp.cnt
+        link Q${PB}M${i}gf.fst -> Q${PB}M${i}gp.fst
+        resident Q${PB}M${i}gp.ar $W/m$i.ar.f32 $F32
+        program Q${PB}M${i}gr $CHX/moe_group_rows.chx r=$PB c=$GC n=$D
+        link Q${PB}M${i}gp.pl -> Q${PB}M${i}gr.pl
+        link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}gr.x
+        program Q${PB}M${i}eg $CHX/expert_gu_grp.chx c=$GC n=$EH k=$D ne=$NE
+        link Q${PB}M${i}gr.y -> Q${PB}M${i}eg.x
+        resident Q${PB}M${i}eg.q $W/m$i.ex.gu.q4 $I8
+        resident Q${PB}M${i}eg.s $W/m$i.ex.gu.s $I8
+        resident Q${PB}M${i}eg.g $W/m$i.ex.gu.g $F32
+        link Q${PB}M${i}gx.ex -> Q${PB}M${i}eg.ex
+        program Q${PB}M${i}ed $CHX/expert_down_grp.chx c=$GC n=$D k=$EH ne=$NE
+        link Q${PB}M${i}eg.y -> Q${PB}M${i}ed.x
+        resident Q${PB}M${i}ed.q $W/m$i.ex.down.q4 $I8
+        resident Q${PB}M${i}ed.s $W/m$i.ex.down.s $I8
+        resident Q${PB}M${i}ed.g $W/m$i.ex.down.g $F32
+        link Q${PB}M${i}gx.ex -> Q${PB}M${i}ed.ex
+        program Q${PB}M${i}ec $CHX/moe_ungroup.chx r=$PB c=$GC n=$D bn=$BN
+        link Q${PB}M${i}gp.pl -> Q${PB}M${i}ec.pl
+        link Q${PB}M${i}pk.wt -> Q${PB}M${i}ec.wt
+        link Q${PB}M${i}ed.y -> Q${PB}M${i}ec.y
     else
         # a token's K experts, two programs a token (section 17.2): its row of the router's choice picks them
         repeat b in 0 .. PB
-            program QM${i}eg$b $CHX/expert${K}_gu_fp4_b.chx r=$PB b=$b n=$EH k=$D ne=$NE
-            link QH${2 * i + 1}m.y -> QM${i}eg$b.x
-            resident QM${i}eg$b.q $W/m$i.ex.gu.q4 $I8
-            resident QM${i}eg$b.s $W/m$i.ex.gu.s $I8
-            resident QM${i}eg$b.g $W/m$i.ex.gu.g $F32
-            link QM${i}pk.idx -> QM${i}eg$b.sel
-            program QM${i}ed$b $CHX/expert${K}_down_fp4_b.chx r=$PB b=$b n=$D k=$EH ne=$NE
-            link QM${i}eg$b.y -> QM${i}ed$b.a
-            resident QM${i}ed$b.q $W/m$i.ex.down.q4 $I8
-            resident QM${i}ed$b.s $W/m$i.ex.down.s $I8
-            resident QM${i}ed$b.g $W/m$i.ex.down.g $F32
-            link QM${i}pk.wt -> QM${i}ed$b.wt
-            resident QM${i}ed$b.m $W/m$i.zero_d.f32 $F32
-            link QM${i}pk.idx -> QM${i}ed$b.sel
+            program Q${PB}M${i}eg$b $CHX/expert${K}_gu_fp4_b.chx r=$PB b=$b n=$EH k=$D ne=$NE
+            link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}eg$b.x
+            resident Q${PB}M${i}eg$b.q $W/m$i.ex.gu.q4 $I8
+            resident Q${PB}M${i}eg$b.s $W/m$i.ex.gu.s $I8
+            resident Q${PB}M${i}eg$b.g $W/m$i.ex.gu.g $F32
+            link Q${PB}M${i}pk.idx -> Q${PB}M${i}eg$b.sel
+            program Q${PB}M${i}ed$b $CHX/expert${K}_down_fp4_b.chx r=$PB b=$b n=$D k=$EH ne=$NE
+            link Q${PB}M${i}eg$b.y -> Q${PB}M${i}ed$b.a
+            resident Q${PB}M${i}ed$b.q $W/m$i.ex.down.q4 $I8
+            resident Q${PB}M${i}ed$b.s $W/m$i.ex.down.s $I8
+            resident Q${PB}M${i}ed$b.g $W/m$i.ex.down.g $F32
+            link Q${PB}M${i}pk.wt -> Q${PB}M${i}ed$b.wt
+            resident Q${PB}M${i}ed$b.m $W/m$i.zero_d.f32 $F32
+            link Q${PB}M${i}pk.idx -> Q${PB}M${i}ed$b.sel
         end
         # the tokens' rows as one matrix; past 16 tokens in two steps, 16 rows a block and then the blocks (section 22.2: Metal binds 31 buffers to a launch), PB a multiple of 16
         if PB > 16
             repeat h in 0 .. PB / 16
-                program QM${i}ec$h $CHX/rows_cat16.chx n=$D bn=$BN
+                program Q${PB}M${i}ec$h $CHX/rows_cat16.chx n=$D bn=$BN
             end
             repeat b in 0 .. PB
-                link QM${i}ed$b.mo -> QM${i}ec${b / 16}.y${b - b / 16 * 16}
+                link Q${PB}M${i}ed$b.mo -> Q${PB}M${i}ec${b / 16}.y${b - b / 16 * 16}
             end
-            program QM${i}ec $CHX/rows_cat${PB / 16}.chx n=${16 * D} bn=$BN
+            program Q${PB}M${i}ec $CHX/rows_cat${PB / 16}.chx n=${16 * D} bn=$BN
             repeat h in 0 .. PB / 16
-                link QM${i}ec$h.o -> QM${i}ec.y$h
+                link Q${PB}M${i}ec$h.o -> Q${PB}M${i}ec.y$h
             end
         else
-            program QM${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
+            program Q${PB}M${i}ec $CHX/rows_cat${PB}.chx n=$D bn=$BN
             repeat b in 0 .. PB
-                link QM${i}ed$b.mo -> QM${i}ec.y$b
+                link Q${PB}M${i}ed$b.mo -> Q${PB}M${i}ec.y$b
             end
         end
     end
-    program QM${i}sg $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
-    link QH${2 * i + 1}m.y -> QM${i}sg.x
-    resident QM${i}sg.wq $W/m$i.sh.gate.q8 $I8
-    resident QM${i}sg.ws $W/m$i.sh.gate.s $F32
-    resident QM${i}sg.wg $W/m$i.sh.gate.g $F32
-    program QM${i}su $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
-    link QH${2 * i + 1}m.y -> QM${i}su.x
-    resident QM${i}su.wq $W/m$i.sh.up.q8 $I8
-    resident QM${i}su.ws $W/m$i.sh.up.s $F32
-    resident QM${i}su.wg $W/m$i.sh.up.g $F32
-    program QM${i}sa $CHX/swiglu.chx n=${PB * EH}
-    link QM${i}sg.y -> QM${i}sa.g
-    link QM${i}su.y -> QM${i}sa.u
-    program QM${i}sd $CHX/$PMX.chx m=$PB n=$D k=$EH bm=$PBX
-    link QM${i}sa.y -> QM${i}sd.x
-    resident QM${i}sd.wq $W/m$i.sh.down.q8 $I8
-    resident QM${i}sd.ws $W/m$i.sh.down.s $F32
-    resident QM${i}sd.wg $W/m$i.sh.down.g $F32
-    program QM${i}sv $CHX/matvec_few_f16_b.chx r=$PB n=1 k=$D
-    link QH${2 * i + 1}m.y -> QM${i}sv.x
-    resident QM${i}sv.w $W/m$i.sh.gate1.f16 $F16
-    program QM${i}ms $CHX/axpy_gate_b.chx r=$PB n=$D bn=$BN
-    link QM${i}ec.o -> QM${i}ms.m
-    link QM${i}sd.y -> QM${i}ms.y
-    link QM${i}sv.y -> QM${i}ms.v
-    program QM${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
-    link QA${i}out.ho -> QM${i}out.h
-    link QM${i}ms.mo -> QM${i}out.y
-    link QH${2 * i + 1}v.y -> QM${i}out.v
+    program Q${PB}M${i}sg $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
+    link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}sg.x
+    resident Q${PB}M${i}sg.wq $W/m$i.sh.gate.q8 $I8
+    resident Q${PB}M${i}sg.ws $W/m$i.sh.gate.s $F32
+    resident Q${PB}M${i}sg.wg $W/m$i.sh.gate.g $F32
+    program Q${PB}M${i}su $CHX/$PMX.chx m=$PB n=$EH k=$D bm=$PBX
+    link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}su.x
+    resident Q${PB}M${i}su.wq $W/m$i.sh.up.q8 $I8
+    resident Q${PB}M${i}su.ws $W/m$i.sh.up.s $F32
+    resident Q${PB}M${i}su.wg $W/m$i.sh.up.g $F32
+    program Q${PB}M${i}sa $CHX/swiglu.chx n=${PB * EH}
+    link Q${PB}M${i}sg.y -> Q${PB}M${i}sa.g
+    link Q${PB}M${i}su.y -> Q${PB}M${i}sa.u
+    program Q${PB}M${i}sd $CHX/$PMX.chx m=$PB n=$D k=$EH bm=$PBX
+    link Q${PB}M${i}sa.y -> Q${PB}M${i}sd.x
+    resident Q${PB}M${i}sd.wq $W/m$i.sh.down.q8 $I8
+    resident Q${PB}M${i}sd.ws $W/m$i.sh.down.s $F32
+    resident Q${PB}M${i}sd.wg $W/m$i.sh.down.g $F32
+    program Q${PB}M${i}sv $CHX/matvec_few_f16_b.chx r=$PB n=1 k=$D
+    link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}sv.x
+    resident Q${PB}M${i}sv.w $W/m$i.sh.gate1.f16 $F16
+    program Q${PB}M${i}ms $CHX/axpy_gate_b.chx r=$PB n=$D bn=$BN
+    link Q${PB}M${i}ec.o -> Q${PB}M${i}ms.m
+    link Q${PB}M${i}sd.y -> Q${PB}M${i}ms.y
+    link Q${PB}M${i}sv.y -> Q${PB}M${i}ms.v
+    program Q${PB}M${i}out $CHX/hc_ret4_b.chx r=$PB n=$D bn=$BN
+    link Q${PB}A${i}out.ho -> Q${PB}M${i}out.h
+    link Q${PB}M${i}ms.mo -> Q${PB}M${i}out.y
+    link Q${PB}H${2 * i + 1}v.y -> Q${PB}M${i}out.v
+end
+
+# the phase of PB tokens named `name`
+block passes(name, PB, PBM, PBX, PMX, GROUP)
+    phase $name $PB
+    # GEN=1: the request's PB ids pick the embedding's rows in one launch (section 22.2: the kernel reads token b's id, so a pass of any size is one program and three
+    # buffers; the matrix is the step's table's buffer on the device), and its PB rows of PE n-gram numbers follow
+    if GEN
+        program Q${PB}cur $CHX/copy_rows.chx n=$PB d=1
+        input Q${PB}cur.x
+        program Q${PB}emb $CHX/emb_pick_rows.chx r=$PB nv=$V n=$D s=4
+        link Q${PB}cur.y -> Q${PB}emb.ids
+        resident Q${PB}emb.x $W/emb.f16 $F16
+        program Q${PB}pe $CHX/copy_rows.chx n=$PB d=$PE
+        input Q${PB}pe.x
+    end
+    repeat i in 0 .. NL
+        if i == PLE
+            use pple(PB, PBX, PMX)
+        end
+        use pattn(i, PB, PBM, PBX, PMX)
+        use pmlp(i, PB, PBM, PBX, PMX, GROUP)
+    end
 end
 
 # GEN=1 (section 13): the request's first number is the step's id, which picks its row of the embedding matrix, and the next PE are its n-gram rows
@@ -762,25 +789,10 @@ if SAVE
     save head.y $X/logits.f32 $F32
 end
 if PASS
-    phase pass $PB
-    # GEN=1: the request's PB ids pick the embedding's rows in one launch (section 22.2: the kernel reads token b's id, so a pass of any size is one program and three
-    # buffers; the matrix is the step's table's buffer on the device), and its PB rows of PE n-gram numbers follow
-    if GEN
-        program Qcur $CHX/copy_rows.chx n=$PB d=1
-        input Qcur.x
-        program Qemb $CHX/emb_pick_rows.chx r=$PB nv=$V n=$D s=4
-        link Qcur.y -> Qemb.ids
-        resident Qemb.x $W/emb.f16 $F16
-        program Qpe $CHX/copy_rows.chx n=$PB d=$PE
-        input Qpe.x
-    end
-    repeat i in 0 .. NL
-        if i == PLE
-            use pple()
-        end
-        use pattn(i)
-        use pmlp(i)
-    end
+    use passes("pass", PB, PBM, PBX, PMX, GROUP)
+end
+if TB
+    use passes("tail", TB, 4, 4, "matmul_mx8_pass", 0)
 end
 steps
 # GEN=1 answers the id the step chose, and with ANS=1 the V logits after it
@@ -801,11 +813,18 @@ else
         answer M${NL - 1}pk.idx
     end
 end
-# PASS=1: a pass answers the streams after the last layer (ANS=1) or the last layer's experts, PB tokens'
+# a pass answers the streams after the last layer (ANS=1) or the last layer's experts, its tokens'
 if PASS
     if ANS
-        answer QM${NL - 1}out.ho
+        answer Q${PB}M${NL - 1}out.ho
     else
-        answer QM${NL - 1}pk.idx
+        answer Q${PB}M${NL - 1}pk.idx
+    end
+end
+if TB
+    if ANS
+        answer Q${TB}M${NL - 1}out.ho
+    else
+        answer Q${TB}M${NL - 1}pk.idx
     end
 end
