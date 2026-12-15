@@ -1795,7 +1795,7 @@ A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
 * **Nine mutants, all shown:** a range read to the first token's place, a shard's last range not read, a scale read at its codes' offset, a group read from the shard before's file, every row decoded with the first row's shard scale, a count put in the wrong shard, every head decoded as the first, and the step's scale read at its codes (`tests/qwen4_serve.sh`); a short read counted whole (`tests/ranges.sh`).
 * **A difference in refusals, of a broken store only:** every row of a pass is found (`ple_where`) before any is read, and every one is read before any is decoded. A pass in which one row is past its shard and an earlier one reads short now gives the first refusal and not the second. The codes and texts are the ones there were.
 
-## 31. P9: the hyper-connections' product down in parts (design, 2026-12-15, written before the code; 31.1 and 31.2 measured on `main`)
+## 31. P9: the hyper-connections' product down in parts (design, 2026-12-15, written before the code; 31.1 and 31.2 measured on `main`; built 2026-12-15, 31.6)
 
 What it is for: the product down, 8,192 to 256, takes 62 ms of the GPU's 313 a pass (28.4), and cutting its columns into parts took it to about 10 in scratch kernels. 28.4 left one question before the kernel could change: why the logits moved more with it. 30.5 names it next.
 
@@ -1868,3 +1868,31 @@ How: the standalone Metal session driven as in 22.8 (`qwen4_gpu drive-pass`), wi
   * The first choice to differ from today's kernel, and the first to differ from the scalar one, must each be a tie: the 8th and 9th scores within 1e-5.
   * Before that, on 22.8's 700 ids, the streams after the last layer must agree with today's within 31.1's 7.3e-4.
 * **Done when** those hold and the long prompt is read at least 9 % faster than with `main`, in alternating runs, with the slowest run with the parts faster than the fastest without.
+
+### 31.6 P9 as built **[measured 2026-12-15, M4 Max]**
+
+The server, `main` and P9 alternately, twice each, `/api/generate`, raw, temperature 0, one new token, the load average 3.3 to 6.3:
+
+| | `main` | **P9** |
+|---|---|---|
+| 28 tokens | 2.00, 1.30 s | 1.32, 1.25 |
+| 2,571 tokens | 7.07, 7.33, 7.08, 7.02 | 6.21, 6.08, 6.18, 6.13 |
+| **24,489 tokens** | **68.6, 68.4, 68.0, 68.2** | **60.7, 59.8, 60.3, 59.8** |
+
+* **"Done when" holds:** the long prompt takes 11.9 % less time (60.2 s against 68.3, the means), and the slowest run of P9 is faster than the fastest of `main`. 2,571 tokens take 14 % less. That is 8.2 s over 191 passes, 43 ms a pass, against 28.4's reckoned 53.
+
+* **Where it is:**
+  * `tests/chx/matmul_mx8_parts.chx` and `tests/chx/silu_parts.chx`.
+  * In `models/qwen4_step.model`, `PSP`, given to `phyper` by `passes`; the phase `tail` gives it 1.
+  * `PSP=8` in `scripts/qwen4-serve`'s `READ`.
+* **The model with `PSP` 1 is `main`'s.** `cancho-gpu model-expand` writes the same bytes from both files, by default and at five settings: the toy's passes, with and without tails; a pass of 16; the server's settings; and `ANS=1` with tails.
+* **`tests/qwen4_dense.sh`**, on the interpreter (the gate) and on the Metal device:
+  * The parts and their activation answer what `matmul_mx8_pass` and `silu_scaled` do, within 1e-5 of the largest value, at 64 by 32 by 64 in 2 parts, 128 by 96 by 128 in 4, and 64 by 64 by 512 in 8.
+  * The five mutants of 31.5 are killed, each by more than half the largest value.
+* **Cases and goldens**: four in `tests/cases.txt`, two of them run.
+* **`scripts/metal-kernels.sh`**: the two small cases are within 3.6e-7 (the product, of a peak of 1.28) and 1.5e-8 (the activation, of 0.20) of the interpreter's answers.
+* **On the real model** (31.1's method, with the built kernels):
+  * On the 2,565 ids of `p40.txt`, the streams and the router's scores and choices of every pass are the scratch kernels' of 31.1, byte for byte: the fixed order of the sum is the one the scratch launch used.
+  * So, as 31.5 asks, the first choice to differ from today's kernel is the tie at token 88, layer 26 (9.5e-7). The first to differ from the scalar one is the tie at token 500, layer 5 (0 in one run).
+  * On 22.8's 700 ids, the streams agree with today's within 7.3e-4 to token 247.
+  * The first token answered after the 700 ids is the same, 11. After `p40.txt` it is `*`, where today's kernel answers `-` (31.1).

@@ -192,6 +192,8 @@ f16:dit_attn_fused nh=2 nq=128 t=128 d=128
 dit_pv_mma nh=2 nq=128 t=128 d=128
 gemm_mma_f m=64 n=256 k=96
 matmul_mx8_mma m=64 n=64 k=64 bm=32
+matmul_mx8_parts m=64 n=64 k=512 bm=32 sp=8
+silu_parts n=512 c=0.25 sp=4
 dit_wan_lnmod_f s=12 n=256
 vit_ln_f s=4 n=256
 vit_bias_gelu_f s=4 n=256 bn=128
