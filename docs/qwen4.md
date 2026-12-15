@@ -716,7 +716,7 @@ What it does not do: read through the shim (no table bytes cross the FFI), read 
 ### 21.5 Slices
 
 * **P7a.** `ple_where`, `spans`, `cgpu_advise` and the metal server's advice; 21.4's tests and measures; this section corrected with them.
-* **P7b, only if P7a's profile asks.** The opens: each shard's file held open across requests. The language holds a `File` as a linear value in a `match`, and the server keeps its state in integer pools, so 128 open files carried from request to request is a question for the language (a held file a handle can name) or for the shim (the reads made there and their bytes given back, as `cgpu_download` gives a buffer's). Either is a design of its own, with 21.1's numbers against it.
+* **P7b, only if P7a's profile asks.** The opens: each shard's file held open across requests. The language holds a `File` as a linear value in a `match`, and the server keeps its state in integer pools, so 128 open files carried from request to request is a question for the language (a held file a handle can name) or for the shim (the reads made there and their bytes given back, as `cgpu_download` gives a buffer's). Either is a design of its own, with 21.1's numbers against it. **[Designed otherwise in section 30, 2026-12-15: a pass's reads made a shard at a time, each file opened once a pass; nothing held across requests.]**
 * **Not planned:** reading a pass ahead (21.1: the GPU's time between does not help), threads in the server, and the table on the device or held in memory (11.5 GB more with the memory full).
 
 ### 21.6 P7a built and measured **[measured, 2026-12-10, M4 Max, load average 1.6 to 2.9]**
@@ -1684,7 +1684,7 @@ Three passes over a row and no sort; only the `C` groups are looked at, not the 
 | the rows decoded | 6 |
 
 * **The choice on the device (P6b, 19.3) loses most of its case:** it would save about 25 ms of 396 and the ten waits, not the 110 to 130 of 28.3. It is not next.
-* **Next for the host is P7b**, the files held open: about 32 ms.
+* **Next for the host is P7b**, the files held open: about 32 ms. **[Measured in 30.1: 31 to 33 ms; designed in section 30 as a pass's reads a shard at a time.]**
 * **Then the GPU's product down** (28.4): 53 ms of 313, once the moved logits are explained. It is now the largest single saving known.
 * **Both together would make a pass about 310 ms, 410 tokens a second.** Ollama's is 1,450 (26.1).
 
@@ -1717,3 +1717,60 @@ Three passes over a row and no sort; only the `C` groups are looked at, not the 
 * **Eighteen mutants.** Thirteen were shown by the tests as they stood. **Four were not, and the tests were at fault:** each treated a pass's rows as if all were the first (in the place of its scores, its position or its list), and `tests/choose.sh` had no choice of groups in a phase of more than one row. It has three now, and they show all four. One is equal to the code (`>` for `>=` where the two sides cannot be the same).
 * **The mock Metal device** writes what it is sent when `CANCHOGPU_METAL_MOCK_UPLOADS` names a file, and `tests/overlap.sh` holds the lists of eight repetitions in two requests. So the gate now shows a list put in the wrong row or made for the wrong position. It cannot show scores read from the wrong row, as every score of the mock is 0: `tests/choose.sh` on the Metal session does, by hand.
 * **On the Metal session, by hand:** `tests/choose.sh` (48 checks) and `tests/qwen4_step.sh` (101).
+
+## 30. P7b: a pass's n-gram rows read a file at a time (design, 2026-12-15, written before the code; 30.1 measured on `main`)
+
+What it is for: 29.6 put P7b, the n-gram table's files held open, next for the host at about 32 ms a pass, a figure reckoned from 28.3 before H1 and H2. Measured again first, on `main` after them: the opens are still 32 ms, and nearly all of it is got back without holding any file open, by reading a pass's rows a shard at a time. So P7b is that, and the question of 21.5 (a file held across requests, by the language or by the shim) is left with what it would save after this: about 1 ms a pass.
+
+### 30.1 Where the reads go now **[measured 2026-12-15: `main` at 46e54de, M4 Max, the 24,488-token prompt of 29.9 twice, 75.9 and 76.0 s; four samples of 15 s, at about a third and two thirds of each; the load average 20 to 27, from another program's training and Spotlight, not the GPU's]**
+
+A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
+
+| | 1, first | 1, second | 2, first | 2, second | ms a pass |
+|---|---|---|---|---|---|
+| waiting for the GPU | 80.9 % | 78.4 % | 81.2 % | 79.2 % | 311 to 322 |
+| **opening the table's files** (`cancho_open`, `fopen`, nearly all of it the kernel's `open`) | **7.9 %** | **8.4 %** | **8.0 %** | **8.2 %** | **31 to 33** |
+| telling the kernel of the reads (`cgpu_advise`, nearly all of it `fcntl`) | 2.5 % | 2.8 % | 2.5 % | 2.4 % | 10 to 11 |
+| reading (`pread`) | 1.3 % | 1.3 % | 0.9 % | 0.9 % | 4 to 5 |
+| closing | 0.4 % | 0.3 % | 0.4 % | 0.4 % | about 1.5 |
+
+* **A pass opens a file 4,096 times**: 128 tokens, 16 rows each, and two reads a row (its codes, then its scales), each through `fileio.read_at`, which opens and closes the shard's file (`qstore.fetch`). About 8 µs an open, as 21.1 measured.
+* **They are 128 files.** Every one of a pass's 4,096 reads is in one of the 128 shards, and the hash spreads them, so a pass reads each shard about 32 times.
+* **The rest of the reads is small:** the reads themselves 4 to 5 ms (the advice of section 21 works: they come from memory), the advice 10 to 11 ms.
+* **29.6's "47 to 56 ms" for the files and the advice is measured at 47 to 51.**
+
+### 30.2 The design
+
+**A pass's 4,096 reads are made a shard at a time: each shard's file opened once, every range of the pass in it read, and closed.** 128 opens a pass for 4,096: about 1 ms for 32 **[reckoned from 30.1's 8 µs an open]**. No file is held between passes, so nothing new is asked of the language or of the shim, and the reads stay `Fs`'s (21.3: the shim reads nothing for the program).
+
+* **`fileio.read_ranges(m, t, fs, path, list, from, n)`**, new in `src/fileio.cho`: `n` ranges of `list` from its `from`-th, three words each (the offset in the file, the place in `t`, the bytes wanted), read under one `open_read` and one `file_close`. It answers how many of them were read whole, or -1 if the path is not covered or does not open. A range short at the end of the file stops the count there, as `read_at` would answer less: the caller refuses as it does now. `read_at` is unchanged.
+* **The pass's raw bytes have a place of their own**: 128 tokens × 16 rows × (64 + 8) bytes, 147,456 bytes of `t`, counted with the request's room (`request_room`) when the server finds its phase `pass`. A row's codes go at `72 (token x 16 + row)`, its scales 64 bytes after.
+* **`qserve.next`, for a pass or a tail**, no longer calls `row_into` a token at a time. It takes the ranges from `spans` (section 21, which the advice already uses, in the order of the reads), groups them by shard in one pass over the list, and calls `read_ranges` once a shard. Then each token's 16 rows are decoded from the raw bytes into the request, in token order, as now.
+* **The decoding moves out of `qstore.ple_row`** into `qstore.ple_decode(m, t, pr, raw, scales, gv, hd, out)`, one row of one head, so the pass and `ple_row` (the step) share it and the f32s are made by the same code. A scale that is not a number refuses there, as now.
+* **The step:** `ple_row` reads a head's codes and scales (the same shard) with one `read_ranges` of two ranges: 16 opens a step for 32. About 0.1 ms of a step's 24 **[reckoned]**; it is there because the function is, not for the time.
+* **The refusals are the ones there are now**, by their codes and text: a short read is `qwen4-read`, "short read of" the table's name, the same name for every shard, so the order in which the shards are read does not show in what is refused. A row past a shard is still `ple_where`'s, found when `spans` is made, before any read.
+* **The advice is unchanged.** It already groups the same list by file.
+
+### 30.3 What it is not
+
+* **Not a file held open across passes or requests (21.5).** After 30.2 it would save about 1 ms of 397 a pass and 0.1 ms a step. The language holds a `File` as a linear value in a `match`; 128 of them carried through the server's loop of requests is a question for the language that nothing here asks any more. The shim keeps the 128 descriptors for its advice already, but reading through them would be a read outside the `Fs` the server was given.
+* **Not fewer advice calls.** The 10 ms of advice is 4,096 `fcntl`s, one a range, and a range is 64 or 8 bytes at a place the hash chose: there is nothing to join. It is what is left of the files after this, with the 4 to 5 ms of reads.
+
+### 30.4 Tests and measures
+
+* **`read_ranges`** (`tests/fileio_test.cho`, new, run by `cancho test`): ranges in any order and overlapping against `read_at` for each; a range that ends at the file's end, one past it (the count stops there), an empty list, a path not covered and a path that does not open.
+* **The requests:** `tests/qwen4_serve.sh` unchanged and passing. Its trace is the bytes the session is given, so it holds that a pass's rows are the ones it had, in the order it had them, on the toy's store.
+* **Mutants** to be shown: a range read into another token's place; a shard's group that skips its last range; a scale read at its codes' offset; a group read from the file of the shard before; `read_ranges` counting a short read as whole.
+* **The model:** the six requests of 29.2, the same bytes as `main`'s answers, and the server's `--trace` of the long prompt the same bytes on both; the profile of 30.1 again.
+
+**Done when** those hold, the gate passes, the opens are under 2 ms a pass in the profile, and the 24,488-token prompt takes 72 s or less three times, the load printed **[reckoned: 31 ms of 397 is 70.0 s from 75.9]**.
+
+### 30.5 After it
+
+| of a pass of about 366 ms **[reckoned: 30.1 less the opens]** | ms |
+|---|---|
+| the GPU | 311 to 322 |
+| the advice and the reads | 15 |
+| the rest of the host (the choice, the decoding, the encoding) | about 30 |
+
+* **Then the GPU's product down** (28.4, 29.6): 53 ms of the GPU's 313, the largest single saving known.
