@@ -562,8 +562,8 @@ pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: i
             s = s + 1;
         }
     }
-    // and four words for `ple_where`'s answer, which `ple_row` reads
-    let pr = mem.grab(m, 14);
+    // and five words for `ple_where`'s answer, which `ple_row` reads, and six for the two ranges it reads (docs/qwen4.md section 30)
+    let pr = mem.grab(m, 21);
     m[pr] = pre;
     m[pr + 1] = mult;
     m[pr + 2] = sizes;
@@ -578,7 +578,8 @@ pub fn ple_open[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: i
 }
 
 // Where head `hd` of the token `id0` reads (docs/qwen4.md section 21): `m[out]` its shard's blob, `m[out + 1]` the place of its 4 x words codes in the blob's data, `m[out + 2]` that
-// of its words / 2 scales, `m[out + 3]` the shard's f32 scale's bits. The first heads by the hash of the id and the one before (`id1`), the others by that of the last three.
+// of its words / 2 scales, `m[out + 3]` the shard's f32 scale's bits, `m[out + 4]` the
+// shard's number. The first heads by the hash of the id and the one before (`id1`), the others by that of the last three.
 // 0, or -1 with a refusal; nothing read and nothing allocated.
 pub fn ple_where[&m, &t](m: &!m [int], t: &!t [byte], pr: int, id0: int, id1: int, id2: int, hd: int, out: int) -> [] int {
     let heads = m[pr + 4];
@@ -608,12 +609,13 @@ pub fn ple_where[&m, &t](m: &!m [int], t: &!t [byte], pr: int, id0: int, id1: in
     m[out + 1] = mem.get(m, shards, 5 * sh + 1) + at * 4 * words_;
     m[out + 2] = mem.get(m, shards, 5 * sh + 3) + at * (words_ / 2);
     m[out + 3] = mem.get(m, shards, 5 * sh + 4);
+    m[out + 4] = sh;
     return 0;
 }
 
 // The n-gram rows of the token `id0`, decoded, as the PLE row's f32 at the third part of the store's scratch (docs/qwen4.md section 12): the first heads by the hash of the id
-// and the one before (`id1`), the others by that of the last three; the caller gives the end token for a place before the text's start. 0, or -1 with a refusal. Two reads a
-// row, and nothing allocated.
+// and the one before (`id1`), the others by that of the last three; the caller gives the end token for a place before the text's start. 0, or -1 with a refusal. A row's codes
+// and scales are read under one open (docs/qwen4.md section 30), and nothing is allocated.
 pub fn ple_row[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: int, pr: int, id0: int, id1: int, id2: int) -> [fs_read(""), file_read] int {
     let raw = m[store + 4];
     let scales = raw + in_cap();
@@ -621,28 +623,51 @@ pub fn ple_row[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), store: in
     let heads = m[pr + 4];
     let words_ = m[pr + 6];
     let w4 = pr + 10;
+    let rg = pr + 15;
     var hd = 0;
     while hd < 2 * heads {
         if ple_where(m, t, pr, id0, id1, id2, hd, w4) < 0 {
             return 0 - 1;
         }
-        if fetch(m, t, fs, m[w4], m[w4 + 1], raw, 4 * words_, m[pr + 7]) < 0 || fetch(m, t, fs, m[w4], m[w4 + 2], scales, words_ / 2, m[pr + 7]) < 0 {
+        let blob = m[w4];
+        m[rg] = m[blob + 1] + m[w4 + 1];
+        m[rg + 1] = raw;
+        m[rg + 2] = 4 * words_;
+        m[rg + 3] = m[blob + 1] + m[w4 + 2];
+        m[rg + 4] = scales;
+        m[rg + 5] = words_ / 2;
+        if fileio.read_ranges(m, t, fs, text.bytes(t, m[blob]), rg, 2) != 2 {
+            return short_read(m, t, pr);
+        }
+        if ple_decode(m, t, pr, raw, scales, m[w4 + 3], hd, out) < 0 {
             return 0 - 1;
         }
-        let gv = f32.from_bits32(m[w4 + 3]);
-        var b = 0;
-        while b < 4 * words_ {
-            let sc = int_of(t[scales + b / 8]);
-            if sc & 127 == 127 {
-                return err.fail(m, t, "qwen4-code", text.f1(m, t, "the n-gram table of `$` has a scale that is not a number", m[pr + 7]));
-            }
-            let code = int_of(t[raw + b]);
-            let w = f32.e4m3(sc) * gv;
-            put32(t, out + 4 * (hd * 8 * words_ + 2 * b), f32.bits32(f32.round(f32.e2m1(code & 15) * w)));
-            put32(t, out + 4 * (hd * 8 * words_ + 2 * b + 1), f32.bits32(f32.round(f32.e2m1(code >> 4) * w)));
-            b = b + 1;
-        }
         hd = hd + 1;
+    }
+    return 0;
+}
+
+// The refusal of a read of the n-gram table that came short: `fetch`'s, which names the table and not the shard.
+pub fn short_read[&m, &t](m: &!m [int], t: &!t [byte], pr: int) -> [] int {
+    return err.fail(m, t, "qwen4-read", text.f1(m, t, "short read of `$`", m[pr + 7]));
+}
+
+// Head `hd`'s row decoded from its 4 x words codes at `t[raw..]` and words / 2 scales at `t[scales..]`, with its shard's scale (`gv`, its bits): the f32 of the head's place in
+// a PLE row that begins at `out` (docs/qwen4.md sections 12 and 30). 0, or -1 with a refusal: a scale that is not a number.
+pub fn ple_decode[&m, &t](m: &!m [int], t: &!t [byte], pr: int, raw: int, scales: int, gv: int, hd: int, out: int) -> [] int {
+    let words_ = m[pr + 6];
+    let g = f32.from_bits32(gv);
+    var b = 0;
+    while b < 4 * words_ {
+        let sc = int_of(t[scales + b / 8]);
+        if sc & 127 == 127 {
+            return err.fail(m, t, "qwen4-code", text.f1(m, t, "the n-gram table of `$` has a scale that is not a number", m[pr + 7]));
+        }
+        let code = int_of(t[raw + b]);
+        let w = f32.e4m3(sc) * g;
+        put32(t, out + 4 * (hd * 8 * words_ + 2 * b), f32.bits32(f32.round(f32.e2m1(code & 15) * w)));
+        put32(t, out + 4 * (hd * 8 * words_ + 2 * b + 1), f32.bits32(f32.round(f32.e2m1(code >> 4) * w)));
+        b = b + 1;
     }
     return 0;
 }

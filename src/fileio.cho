@@ -119,3 +119,39 @@ pub fn read_at[&t, &f, &p](t: &!t [byte], fs: &f Fs(""), path: &p [byte], offset
     }
     return got;
 }
+
+// `n` ranges of `path` read under one open (docs/qwen4.md section 30), three words each from `m[at]`: the offset in the file, the place in `t`, the bytes wanted. How many of
+// them, from the first, were read whole: fewer than `n` where a range runs past the file's end, as `read_at` answers less there; or -1 when the path is not covered, does
+// not open or a read fails. The file is closed before it answers.
+pub fn read_ranges[&m, &t, &f, &p](m: &m [int], t: &!t [byte], fs: &f Fs(""), path: &p [byte], at: int, n: int) -> [fs_read(""), file_read] int {
+    var got = 0 - 1;
+    if !covers(fs, path) {
+        return got;
+    }
+    match open_read(fs, path) {
+        Opened::Failed(e) => {
+            return 0 - 1;
+        }
+        Opened::Ok(opened) => {
+            var h = opened;
+            borrow mut h as &!hr in {
+                got = 0;
+                var going = true;
+                while going && got < n {
+                    let r = at + 3 * got;
+                    let read = fill(t, hr, m[r], m[r + 1], m[r + 2]);
+                    if read < 0 {
+                        got = 0 - 1;
+                        going = false;
+                    } else if read < m[r + 2] {
+                        going = false;
+                    } else {
+                        got = got + 1;
+                    }
+                }
+            }
+            file_close(h);
+        }
+    }
+    return got;
+}

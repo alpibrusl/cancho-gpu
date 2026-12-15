@@ -44,7 +44,8 @@ import phase;
 // The configuration: 0 the port, 1 the model's name, 2 the key or -1, 3 the positions, 4 trace, 5 the store's directory, 6 the manifest, 7 the session file, 8 its definitions,
 // 9 loopback, 10 the requests so far, 11 the most new tokens of a request that names none, 12 the tokenizer, 13 the ids the session ran, 14 how many, 15 the store, 16 the PLE's
 // table, 17 the id before a text's start, 18 the ids that end an answer, 19 the vocabulary, 20 the values of a PLE row, 21 where a request is written, 22 to 24 the sampler's,
-// 25 the tokens of a pass (0: the session has no phase `pass`), 26 of a tail (0: no phase `tail`).
+// 25 the tokens of a pass (0: the session has no phase `pass`), 26 of a tail (0: no phase `tail`), 27 to 29 the phases (`c_phase`), 30 and 31 where a pass's n-gram rows are read
+// (`c_raw`, `c_order`).
 pub fn c_port() -> [] int {
     return 0;
 }
@@ -114,6 +115,15 @@ pub fn c_phase() -> [] int {
     return 29;
 }
 
+// A pass's n-gram rows as they are read, the bytes of its rows in token order (docs/qwen4.md section 30), and the words that put its reads in the order of the shards.
+fn c_raw() -> [] int {
+    return 30;
+}
+
+fn c_order() -> [] int {
+    return 31;
+}
+
 // The longest request the server makes: an id and a PLE row a token, four bytes a number. 16 MiB is a pass of 2,046 tokens of the real model's. It is held in its own part of the
 // text pool, which `passes` sets aside, and the trace's line after it.
 fn request_cap() -> [] int {
@@ -155,12 +165,21 @@ pub fn passes[&m, &t](m: &!m [int], t: &!t [byte], cfg: int, sess: int) -> [] in
             return err.fail(m, t, "qwen4-session", text.n2(m, t, "the session's phase `tail` is $ tokens: it is 2 or more, and fewer than the $ of its phase `pass`", tb, pb));
         }
     }
-    // a tail's request is shorter than a pass's, and is written in the same place
-    if len(t) - m[mem.text_slot()] < bytes {
+    // a tail's request is shorter than a pass's, and is written in the same place; so are its n-gram rows as they are read, and the words that order the reads
+    let pr = m[cfg + 16];
+    let slots = pb * 2 * m[pr + 4];
+    let raw = slots * (4 * m[pr + 6] + m[pr + 6] / 2);
+    let order = order_words(m, cfg, pb);
+    if len(t) - m[mem.text_slot()] < bytes + raw {
         return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the text pool cannot hold a pass's numbers"));
     }
+    if len(m) - m[mem.top_slot()] < order + 1024 {
+        return err.fail(m, t, "qwen4-memory", text.lit(m, t, "the pool cannot hold the order of a pass's reads"));
+    }
     m[cfg + 21] = m[mem.text_slot()];
-    m[mem.text_slot()] = m[cfg + 21] + bytes;
+    m[cfg + c_raw()] = m[cfg + 21] + bytes;
+    m[mem.text_slot()] = m[cfg + c_raw()] + raw;
+    m[cfg + c_order()] = mem.grab(m, order);
     m[cfg + c_pass()] = pb;
     m[cfg + c_tail()] = tb;
     m[cfg + c_pass_phase()] = k;
@@ -215,7 +234,7 @@ pub fn config[&m, &t, &a](m: &!m [int], t: &!t [byte], args: &a Args) -> [args] 
     if arg_count(args) < 4 {
         return 0 - 1;
     }
-    let cfg = mem.grab(m, 30);
+    let cfg = mem.grab(m, 32);
     m[cfg + c_pass()] = 0;
     m[cfg + c_tail()] = 0;
     m[cfg + c_chunks()] = 0;
@@ -835,21 +854,112 @@ pub fn job[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], cfg: int, r
     return j;
 }
 
-// The PLE row of the prompt's token p, its f32 bytes copied to `at`: where the request goes on, or -1 with a refusal. The n-grams start after an end token.
-fn row_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, ids: int, p: int, at: int) -> [fs_read(""), file_read] int {
+// The words `rows_into` orders a pass of `pb` tokens' reads in: a shard's number for each of its rows, the rows' two ranges in token order and again in the shards' order (three
+// words a range), and a count for each shard and one more.
+fn order_words[&m](m: &!m [int], cfg: int, pb: int) -> [] int {
+    let pr = m[cfg + 16];
+    let slots = pb * 2 * m[pr + 4];
+    return 13 * slots + mem.size(m, m[pr + 9]) / 5 + 1;
+}
+
+// The PLE rows of the prompt's tokens `k` to `k + pb`, their f32 bytes put at `at` in token order: where the request goes on, or -1 with a refusal (docs/qwen4.md section 30).
+// Where every row is is found first (`ple_where`), then the rows' bytes are read a shard at a time, each shard's file opened once, and then decoded. The n-grams start after an
+// end token, as between steps.
+fn rows_into[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, ids: int, k: int, pb: int, at: int) -> [fs_read(""), file_read] int {
+    let pr = m[cfg + 16];
+    let h2 = 2 * m[pr + 4];
+    let words_ = m[pr + 6];
+    let rb = 4 * words_ + words_ / 2;
+    let shards = m[pr + 9];
+    let nsh = mem.size(m, shards) / 5;
+    let w4 = pr + 10;
     let eos = m[cfg + 17];
-    var id1 = eos;
-    var id2 = eos;
-    if p >= 1 {
-        id1 = mem.get(m, ids, p - 1);
+    let raw = m[cfg + c_raw()];
+    let slots = pb * h2;
+    let shs = m[cfg + c_order()];
+    let rq = shs + slots;
+    let rs = rq + 6 * slots;
+    let cnt = rs + 6 * slots;
+    var i = 0;
+    while i <= nsh {
+        m[cnt + i] = 0;
+        i = i + 1;
     }
-    if p >= 2 && id1 != eos {
-        id2 = mem.get(m, ids, p - 2);
+    var b = 0;
+    while b < pb {
+        let p = k + b;
+        var id1 = eos;
+        var id2 = eos;
+        if p >= 1 {
+            id1 = mem.get(m, ids, p - 1);
+        }
+        if p >= 2 && id1 != eos {
+            id2 = mem.get(m, ids, p - 2);
+        }
+        var hd = 0;
+        while hd < h2 {
+            if qstore.ple_where(m, t, pr, mem.get(m, ids, p), id1, id2, hd, w4) < 0 {
+                return 0 - 1;
+            }
+            let s = b * h2 + hd;
+            let blob = m[w4];
+            let r = rq + 6 * s;
+            m[shs + s] = m[w4 + 4];
+            m[r] = m[blob + 1] + m[w4 + 1];
+            m[r + 1] = raw + s * rb;
+            m[r + 2] = 4 * words_;
+            m[r + 3] = m[blob + 1] + m[w4 + 2];
+            m[r + 4] = raw + s * rb + 4 * words_;
+            m[r + 5] = words_ / 2;
+            m[cnt + m[w4 + 4] + 1] = m[cnt + m[w4 + 4] + 1] + 1;
+            hd = hd + 1;
+        }
+        b = b + 1;
     }
-    if qstore.ple_row(m, t, fs, m[cfg + 15], m[cfg + 16], mem.get(m, ids, p), id1, id2) < 0 {
-        return 0 - 1;
+    // where each shard's ranges begin, then the ranges put there; after it a shard's count is where its ranges end
+    i = 0;
+    while i < nsh {
+        m[cnt + i + 1] = m[cnt + i + 1] + m[cnt + i];
+        i = i + 1;
     }
-    return row_copied(m, t, cfg, at);
+    var s = 0;
+    while s < slots {
+        let sh = m[shs + s];
+        let to = rs + 6 * m[cnt + sh];
+        m[cnt + sh] = m[cnt + sh] + 1;
+        var c = 0;
+        while c < 6 {
+            m[to + c] = m[rq + 6 * s + c];
+            c = c + 1;
+        }
+        s = s + 1;
+    }
+    var from = 0;
+    var sh = 0;
+    while sh < nsh {
+        let end = m[cnt + sh];
+        if end > from {
+            let blob = mem.get(m, shards, 5 * sh);
+            if fileio.read_ranges(m, t, fs, text.bytes(t, m[blob]), rs + 6 * from, 2 * (end - from)) != 2 * (end - from) {
+                return qstore.short_read(m, t, pr);
+            }
+        }
+        from = end;
+        sh = sh + 1;
+    }
+    var w = at;
+    s = 0;
+    while s < slots {
+        let gv = mem.get(m, shards, 5 * m[shs + s] + 4);
+        if qstore.ple_decode(m, t, pr, raw + s * rb, raw + s * rb + 4 * words_, gv, s % h2, w) < 0 {
+            return 0 - 1;
+        }
+        if s % h2 == h2 - 1 {
+            w = w + 4 * m[cfg + c_row()];
+        }
+        s = s + 1;
+    }
+    return w;
 }
 
 // The PLE row the store last decoded (`qstore.ple_row`), copied to `at`: where it ends.
@@ -1004,13 +1114,9 @@ pub fn next[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), cfg: int, j:
             at = at + 4;
             b = b + 1;
         }
-        b = 0;
-        while b < pb {
-            at = row_into(m, t, fs, cfg, m[j + 1], k + b, at);
-            if at < 0 {
-                return 0 - 2;
-            }
-            b = b + 1;
+        at = rows_into(m, t, fs, cfg, m[j + 1], k, pb, at);
+        if at < 0 {
+            return 0 - 2;
         }
         m[j + 4] = 3;
         return text.handle(data, at - data);
