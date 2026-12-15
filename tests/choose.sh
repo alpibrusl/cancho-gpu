@@ -118,6 +118,19 @@ rungroups 4 16 3 0 0 15 "groups of 4, 64 steps of 16 scores, the 3 largest compl
 rungroups 4 16 2 1 1 19 "the 2 largest, the first group and the last, room for 19"
 rungroups 2 16 5 0 0 11 "groups of 2, the 5 largest"
 rungroups 3 10 1 0 0 5 "groups of 3, the one largest: a list of a group and a tail of up to 2"
+# a pass (docs/qwen4.md sections 18.2 and 29.4): in a phase of stride S the scores are S rows and the lists S rows, each row its own repetition's. The same steps, S at a time: awk's lists
+# are the same, S of them an answer.
+rowsgroups() { # S, then what rungroups takes
+  s=$1; shift; n=$(($1 * $2)); gscores "$n" "$2" > "$T/sc.txt"; zeros $((s * $2)) > "$T/z.txt"; zeros $((s * $6)) > "$T/zr.txt"
+  printf 'program o %s/step_add.chx n=1\nresident o.w %s/one0.txt\nresident o.d %s/one0.txt\nphase rows %s\nprogram a %s/step_add.chx n=%s\nresident a.w %s/z.txt\ntable a.d %s/sc.txt %s span\nprogram b %s/step_add.chx n=%s\nresident b.w %s/zr.txt\nchoose b.d by a.wo %s %s %s index group %s\nsteps\nanswer o.wo\nanswer b.wo\n' "$CHX" "$T" "$T" "$s" "$CHX" $((s * $2)) "$T" "$T" "$n" "$CHX" $((s * $6)) "$T" "$3" "$4" "$5" "$1" > "$T/c.session"
+  i=0; while [ $i -lt $((n / s)) ]; do echo "rows 1"; i=$((i + 1)); done | "$B" "$T/c.session" 2> "$T/err.txt" | awk -v r="$6" '{ for (i = 1; i <= NF; i++) printf "%s%d%s", (i % r == 1 ? "" : " "), $i, (i % r ? "" : ";") }' > "$T/got.txt"
+  gwant "$1" "$3" "$4" "$5" "$6" "$T/sc.txt" > "$T/want.txt"
+  if cmp -s "$T/got.txt" "$T/want.txt" && [ -s "$T/got.txt" ]; then echo "ok   $7"; else echo "FAIL $7: $(head -c 300 "$T/err.txt") got $(cut -c1-300 "$T/got.txt") wanted $(cut -c1-300 "$T/want.txt")"; fail=1; fi
+}
+zeros 1 > "$T/one0.txt"
+rowsgroups 4 4 16 3 0 0 15 "a phase of 4 rows, groups of 4: each row's list is its own repetition's, from its own scores"
+rowsgroups 8 4 16 2 1 1 19 "a phase of 8 rows, longer than a group, with the first group and the last"
+rowsgroups 2 3 10 1 0 0 5 "a phase of 2 rows, groups of 3: a row completes a group the one before it had not"
 # the cases must choose: of the first case's steps, some where every complete group is taken and some where the scores decide; and a tie at the edge among the latter
 gscores 64 16 > "$T/sc.txt"
 ties=$(awk '{ j = NR - 1; cg = int((j + 1) / 4); if (cg <= 3) { a++; next } c = 0; for (i = 1; i <= cg; i++) v[i] = $i; for (i = 1; i <= cg; i++) for (k = i + 1; k <= cg; k++) if (v[k] > v[i]) { x = v[i]; v[i] = v[k]; v[k] = x } if (v[3] == v[4]) t++; else u++ } END { print a + 0, t + 0, u + 0 }' "$T/sc.txt")

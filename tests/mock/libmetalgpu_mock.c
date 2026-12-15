@@ -43,11 +43,28 @@ int64_t cgpu_alloc(int64_t bytes) {
     return n_blocks - 1;
 }
 
+// With CANCHOGPU_METAL_MOCK_UPLOADS set, each whole upload is a line of that file: its bytes as f32, as whole numbers (tests/overlap.sh reads the lists of a choice there).
+static void note_upload(const char *s, int64_t n) {
+    const char *path = getenv("CANCHOGPU_METAL_MOCK_UPLOADS");
+    FILE *f = path != NULL ? fopen(path, "a") : NULL;
+    if (f == NULL) {
+        return;
+    }
+    for (int64_t i = 0; i + 4 <= n; i += 4) {
+        float v;
+        memcpy(&v, s + i, 4);
+        fprintf(f, "%s%.0f", i > 0 ? " " : "", (double)v);
+    }
+    fprintf(f, "\n");
+    fclose(f);
+}
+
 int64_t cgpu_upload(int64_t buf, const char *s, int64_t n) {
     if (buf < 0 || buf >= n_blocks) {
         return -1;
     }
     memcpy(blocks[buf].p, s, (size_t)n);
+    note_upload(s, n);
     return n;
 }
 

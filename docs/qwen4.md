@@ -1632,7 +1632,7 @@ Apart from the server, over the scores and lists of one pass (10 choices of 128 
 
 The decoding alone, with the built-in conversions and nothing else changed, is 8 ms.
 
-* **The lists are the same.** 300,000 rows of 1 to 90 groups, with ties, zeros of both signs, infinities and numbers that are none (191,837 of them with a choice to make) gave the lists of `choose.index_groups`, byte for byte, **once the scores under -3.4e38 were left out. With them 1,772 differ, and it is today's code that is wrong:** `choose.seen` puts a number that is none at -3.4e38, so above minus infinity, where its comment says it is below every number. The indexer's scores are sums of `relu` and are never negative, so no answer has been touched by it.
+* **The lists are the same.** 300,000 rows of 1 to 90 groups, with ties, zeros of both signs, infinities and numbers that are none (191,837 of them with a choice to make) gave the lists of `choose.index_groups`, byte for byte, **once the scores under -3.4e38 were left out. With them 1,772 differ, and it is today's code that is wrong [until H2]:** `choose.seen` puts a number that is none at -3.4e38, so above minus infinity, where its comment says it is below every number. The indexer's scores are sums of `relu` and are never negative, so no answer has been touched by it.
 * **Five mutants of the new choice** (a NaN ranked by its bits, a negative score's sign dropped, a tie taken past 512, two wrong bounds of a bucket): the 300,000 rows showed all five, two of them by stopping the program.
 
 ### 29.3 H1: the rows handed over as bytes
@@ -1667,9 +1667,9 @@ Three passes over a row and no sort; only the `C` groups are looked at, not the 
 ### 29.5 How it is held
 
 * **The codec:** a new test program, each f32 whose lower 16 bits are one of 8 patterns (524,288 of them) both ways against `f32.from_bits32` and `f32.bits32`, which stay as the reference.
-* **The choice:** the 300,000 rows of 29.2, with `FIRST` and `LAST` too, against a plain statement of the rule in the test (sort, then take), not against the code it replaces; minus infinity beside a number that is none, as a case by name. The five mutants. `tests/choose.sh`, whose lists awk makes, unchanged.
+* **The choice:** the 300,000 rows of 29.2, with `FIRST` and `LAST` too, against a plain statement of the rule in the test (sort, then take), not against the code it replaces; minus infinity beside a number that is none, as a case by name. The five mutants. `tests/choose.sh`, whose lists awk makes, its checks unchanged. **[It had no choice of groups in a phase of more than one row, which is what a pass is: three were added, 29.9.]**
 * **The requests:** `tests/qwen4_serve.sh` unchanged and passing is the test that the trace is the same. New: each refusal of 29.3; and a mutant that swaps two rows of a pass, which the toy's answers must show.
-* **The device's side** is not run by the gate (`tests/overlap.sh` runs the Metal session against a mock that computes nothing). By hand: the toy and the step on the Metal session, and the model as below. Whether the mock can show at least the bytes uploaded is **[open]**, and is looked at in the build.
+* **The device's side** is not run by the gate (`tests/overlap.sh` runs the Metal session against a mock that computes nothing). By hand: the toy and the step on the Metal session, and the model as below. The mock can show the bytes uploaded: it now writes them to a file when asked, and `tests/overlap.sh` holds the lists a choice sends (29.9).
 * **The model:** the six requests of 29.2, the same bytes as main's answers; the needle of 18.7 at 24,172 tokens.
 
 **Done when** those hold, the gate passes, and the 24,488-token prompt takes 80 s or less, three times, the load printed.
@@ -1700,3 +1700,20 @@ Three passes over a row and no sort; only the `C` groups are looked at, not the 
 * **Nine mutants, all shown:** four in `src/given.cho` (an input read at the first's place, the length, the last phase, the kind), five in `qserve.next` (a pass's rows in the other order, a tail asked as a pass, an id one off, a row four bytes short, a step that keeps the pass's phase).
 * **On the Metal session, by hand:** `tests/phase.sh` (65 checks), `tests/choose.sh` (45) and `tests/names.sh`.
 * **Not held by the gate: `msession.send_bytes`**, the upload itself. `given.take` before it is held; the upload is held by the model's answers, by hand. `tests/qwen4_serve.sh` cannot be pointed at the Metal server, and could not before: the toy's carried states are text files, from which that session refuses to start again.
+
+### 29.9 H2 as built, and both together **[measured 2026-12-15, M4 Max, the load average 3.4 to 6.2: the gate was running]**
+
+| `/api/generate`, raw, temperature 0 | main | H1 | **H1 and H2** |
+|---|---|---|---|
+| 2,570 tokens, 1 new | 10.2, 9.9 s | 8.5, 8.4 | **7.8, 7.5** |
+| **24,488 tokens, 1 new** | **108.5 s** | 96.5 | **75.9, 75.2** |
+| 24,488 tokens, 33 new | 107.2 s | | **76.3** |
+| 27 tokens, 256 new | 6.16 s | 5.88 | **5.78** |
+
+* **The long prompt is read at 321 to 326 tokens a second**, three readings from nothing under 80 s as 29.5 asks. The six answers are main's, byte for byte.
+* **The needle of 18.7: 3 of 3**, a prompt of 24,552 tokens in 75 to 78 s each, the line at the start, a third and two thirds of the way in. (The long prompt is this repository's text and not the one of 18.7, which was not kept.)
+* **Where it is:** the selection is `choose.list_groups` (`src/choose.cho`), and what a session does with a `choose` record moved from `src/session.cho`, which had passed 2,000 lines with it, to `src/chosen.cho`. `choose.index_groups` is gone.
+* **`tests/choose_test.cho`** (new, run by `cancho test`): 300,000 rows with `FIRST` and `LAST`, from bytes and from numbers, against a plain take-the-largest; a list with room for one entry less, refused; a row of 8,192 ties; minus infinity beside a number that is none; the codec's 524,288 patterns both ways.
+* **Eighteen mutants.** Thirteen were shown by the tests as they stood. **Four were not, and the tests were at fault:** each treated a pass's rows as if all were the first (in the place of its scores, its position or its list), and `tests/choose.sh` had no choice of groups in a phase of more than one row. It has three now, and they show all four. One is equal to the code (`>` for `>=` where the two sides cannot be the same).
+* **The mock Metal device** writes what it is sent when `CANCHOGPU_METAL_MOCK_UPLOADS` names a file, and `tests/overlap.sh` holds the lists of eight repetitions in two requests. So the gate now shows a list put in the wrong row or made for the wrong position. It cannot show scores read from the wrong row, as every score of the mock is 0: `tests/choose.sh` on the Metal session does, by hand.
+* **On the Metal session, by hand:** `tests/choose.sh` (48 checks) and `tests/qwen4_step.sh` (101).

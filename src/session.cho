@@ -28,6 +28,7 @@ import kinds;
 import runcmd;
 import model;
 import choose;
+import chosen;
 import phase;
 import names;
 
@@ -71,7 +72,7 @@ pub fn s_tables() -> [] int {
 // Way 4 is a `choose` (docs/resident.md section 34): the parameter is a mask the session writes from an output's numbers. Word 2 is a scratch of as many numbers in the interpreter's
 // memory, word 3 how many largest are taken, words 10 and 11 the program and the output of the scores, 12 the entries taken at the start, 13 those at the end, 14 the mask's length.
 // Word 6 is 1 for `choose ... index` (docs/kolibri.md section 23): the parameter is then the list of the entries chosen, not their mask, and word 14 the scores' length; G for
-// `choose ... index group G` (docs/qwen4.md section 18.2), whose scores are of groups of G entries.
+// `choose ... index group G` (docs/qwen4.md section 18.2), whose scores are of groups of G entries, and whose word 2 is `choose.key_room` words of `m`.
 pub fn t_way() -> [] int {
     return 9;
 }
@@ -115,47 +116,6 @@ pub fn bound_block[&m, &t](m: &!m [int], t: &!t [byte], sess: int, tb: int) -> [
         return 0;
     }
     return last - m[tb + 12] + 1;
-}
-
-// The mask of the `choose` record `tb` for the session's repetition, written into its parameter's numbers from the scores' (both in the interpreter's memory). 0, or -1 with a
-// refusal: the mask has no entry for a repetition past its last.
-pub fn choose_mask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, tb: int) -> [] int {
-    let progs = m[sess + s_progs()];
-    let j = m[sess + s_count()];
-    let rows = m[tb + t_span()];
-    if j + rows - 1 >= m[tb + 14] * choose.per(m[tb + 6]) {
-        return err.fail(m, t, "session", text.n2(m, t, "a chosen mask has $ entries: repetition $ is past them", m[tb + 14] * choose.per(m[tb + 6]), j + rows - 1));
-    }
-    let g = mem.get(m, m[mem.get(m, progs, m[tb]) + 2], m[tb + 1]);
-    let sg = mem.get(m, m[mem.get(m, progs, m[tb + 10]) + 2], m[tb + 11]);
-    // a phase of stride S: S masks one after another, row b the mask of repetition j + b from row b of the scores
-    var b = 0;
-    while b < rows {
-        if m[tb + 6] >= 1 {
-            let room = m[g + 3] / rows;
-            var r = 0;
-            if m[tb + 6] > 1 {
-                r = choose.index_groups(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * room, m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13], room, m[tb + 6]);
-            } else {
-                r = choose.index(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * room, m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13], room);
-            }
-            if r < 0 {
-                return err.fail(m, t, "session", text.lit(m, t, "a chosen list has no room for the entries chosen"));
-            }
-        } else {
-            let done = choose.mask(fm, m[tb + 2], m[sg + 2] + b * m[tb + 14], m[g + 2] + b * m[tb + 14], m[tb + 14], j + b, m[tb + 3], m[tb + 12], m[tb + 13]);
-        }
-        b = b + 1;
-    }
-    return 0;
-}
-
-// Whether the `choose` record `tb` reads its scores at the session's repetition (a device session reads them back only then).
-pub fn choose_reads[&m](m: &!m [int], sess: int, tb: int) -> [] bool {
-    if m[tb + 6] > 1 {
-        return choose.reads_groups(m[sess + s_count()] + m[tb + t_span()] - 1, m[tb + 3], m[tb + 12], m[tb + 13], m[tb + 6]);
-    }
-    return choose.reads(m[sess + s_count()] + m[tb + t_span()] - 1, m[tb + 3], m[tb + 12], m[tb + 13]);
 }
 
 // The elements of one block of `tb`, whose parameter has `own` elements: a roll's block; of a spanned table, the parameter's over the stride; else the parameter's.
@@ -1146,7 +1106,12 @@ pub fn open[&m, &t, &x, &f](m: &!m [int], t: &!t [byte], fm: &!x [float], fs: &f
         if interp.materialise(m, t, fm, g) < 0 || interp.materialise(m, t, fm, sg) < 0 {
             return 0 - 1;
         }
-        let scratch = interp.falloc(m, fm, m[g + 3] + 2 * m[sg + 3]);
+        var scratch = 0;
+        if m[raw + 8] > 1 {
+            scratch = mem.grab(m, choose.key_room(m[sg + 3] / pst));
+        } else {
+            scratch = interp.falloc(m, fm, m[g + 3] + 2 * m[sg + 3]);
+        }
         if scratch < 0 {
             return err.fail(m, t, "session", text.lit(m, t, "the choice does not fit the interpreter's memory"));
         }
@@ -1721,7 +1686,7 @@ pub fn run_cpu[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: i
         while pk < mem.size(m, tables) {
             let tb = mem.get(m, tables, pk);
             if m[tb] == q && m[tb + t_way()] == 4 {
-                if choose_mask(m, t, fm, sess, tb) < 0 {
+                if chosen.mask(m, t, fm, progs, m[sess + s_count()], m[tb + t_span()], tb) < 0 {
                     return 0 - 1;
                 }
             }

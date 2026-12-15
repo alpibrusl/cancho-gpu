@@ -1,4 +1,4 @@
-edition 5;
+edition 9;
 module choose;
 
 // `choose` -- the mask of the session directive `choose P.PARAM by Q.OUT TOP FIRST LAST` (docs/resident.md section 34; docs/kolibri.md section 19.5), on numbers in the
@@ -134,42 +134,201 @@ pub fn index[&x](fm: &!x [float], scratch: int, sc: int, out: int, n: int, j: in
     return 0;
 }
 
-// `choose ... index group G` (docs/qwen4.md section 18.2): the scores are of `ng` groups of `g` entries, and the list of repetition `j` is the entries of the groups chosen among the
-// complete ones, (j + 1) / g of them, as `mask` chooses entries (`top`, `first`, `last` counted in groups), each group's `g` entries rising; then the tail, the entries
-// g * ((j + 1) / g) .. j of the group not yet complete; then -1 in what is left of `room`. fm[scratch ..] is 2 * `ng` numbers of room. -1 when the entries are more than `room`.
-pub fn index_groups[&x](fm: &!x [float], scratch: int, sc: int, out: int, ng: int, j: int, top: int, first: int, last: int, room: int, g: int) -> [] int {
-    let cg = (j + 1) / g;
-    if cg > 0 {
-        let done = mask(fm, scratch, sc, scratch + ng, ng, cg - 1, top, first, last);
+// `choose ... index group G` (docs/qwen4.md sections 18.2 and 29.4): the scores are of groups of `g` entries, and the list of repetition `j` is the entries of the groups chosen
+// among the complete ones, (j + 1) / g of them, as `mask` chooses entries (`top`, `first`, `last` counted in groups), each group's `g` entries rising; then the tail, the entries
+// g * ((j + 1) / g) .. j of the group not yet complete; then -1 in what is left of `room`.
+//
+// The choice is made on keys, whole numbers in the order of the scores, and the list is written as the f32 bytes a device takes: a device session has the scores as bytes
+// (`keys_of_bytes`) and sends the list's, the CPU one has numbers (`keys_of_numbers`) and reads the list back, and the choice between is the same one. What both work in is
+// `key_room` words of `m`, the keys first.
+
+// The words a choice among `ng` groups works in: the keys, the counts of their buckets, the keys of one bucket, and the counts that find the edge among those.
+pub fn key_room(ng: int) -> [] int {
+    return 2 * ng + buckets() + fine();
+}
+
+// The buckets of the keys' upper bits: one for what is under 0, then one for each 2^20 from 0 up to the largest key.
+fn buckets() -> [] int {
+    return 2050;
+}
+
+fn fine() -> [] int {
+    return 1024;
+}
+
+// The place of an f32 in the order of the numbers, from its bits: -0 and 0 are one, and what is no number is below every number, minus infinity too.
+pub fn key(bits: int) -> [] int {
+    let size = bits & 0x7fffffff;
+    if size > 0x7f800000 {
+        return no_number();
     }
-    var w = 0;
+    if bits > 0x7fffffff {
+        return 0 - size;
+    }
+    return size;
+}
+
+fn no_number() -> [] int {
+    return 0 - 0x7fffffff;
+}
+
+// The keys of `n` scores held as little-endian f32 at t[from ..], into m[keys ..].
+pub fn keys_of_bytes[&m, &t](m: &!m [int], t: &t [byte], keys: int, from: int, n: int) -> [] int {
     var c = 0;
-    while c < cg {
-        if fm[scratch + ng + c] == 0.0 {
-            if w + g > room {
-                return 0 - 1;
-            }
-            var e = 0;
-            while e < g {
-                fm[out + w] = float_of(g * c + e);
-                w = w + 1;
-                e = e + 1;
-            }
+    while c < n {
+        let at = from + 4 * c;
+        m[keys + c] = key(int_of(t[at]) | int_of(t[at + 1]) << 8 | int_of(t[at + 2]) << 16 | int_of(t[at + 3]) << 24);
+        c = c + 1;
+    }
+    return 0;
+}
+
+// The same of `n` scores held as numbers at fm[from ..].
+pub fn keys_of_numbers[&m, &x](m: &!m [int], fm: &x [float], keys: int, from: int, n: int) -> [] int {
+    var c = 0;
+    while c < n {
+        m[keys + c] = key(bits_of32(f32_of(fm[from + c])));
+        c = c + 1;
+    }
+    return 0;
+}
+
+// The `k`-th largest (from 1) of the `n` keys m[at ..], and how many of the k are equal to it. m[counts ..] is room for `buckets()` counts, then `n` keys, then `fine()` counts.
+fn edge[&m](m: &!m [int], at: int, n: int, k: int, counts: int) -> [] (int, int) {
+    var c = 0;
+    while c < buckets() {
+        m[counts + c] = 0;
+        c = c + 1;
+    }
+    c = 0;
+    while c < n {
+        let v = m[at + c];
+        var b = 0;
+        if v >= 0 {
+            b = (v >> 20) + 1;
+        }
+        m[counts + b] = m[counts + b] + 1;
+        c = c + 1;
+    }
+    // from the largest down, the bucket the k-th is in: `want` is its place there
+    var want = k;
+    var b = buckets() - 1;
+    while m[counts + b] < want {
+        want = want - m[counts + b];
+        b = b - 1;
+    }
+    var lo = no_number();
+    var hi = 0 - 1;
+    if b > 0 {
+        lo = b - 1 << 20;
+        hi = lo + 0xfffff;
+    }
+    let few = counts + buckets();
+    var w = 0;
+    c = 0;
+    while c < n {
+        let v = m[at + c];
+        if v >= lo && v <= hi {
+            m[few + w] = v;
+            w = w + 1;
         }
         c = c + 1;
     }
+    // the same in that bucket, its range cut in at most `fine()` parts, until one value is left
+    let parts = few + n;
+    while lo < hi {
+        var sh = 0;
+        while hi - lo >> sh >= fine() {
+            sh = sh + 1;
+        }
+        c = 0;
+        while c < fine() {
+            m[parts + c] = 0;
+            c = c + 1;
+        }
+        c = 0;
+        while c < w {
+            let v = m[few + c];
+            if v >= lo && v <= hi {
+                let p = parts + (v - lo >> sh);
+                m[p] = m[p] + 1;
+            }
+            c = c + 1;
+        }
+        var p = hi - lo >> sh;
+        while m[parts + p] < want {
+            want = want - m[parts + p];
+            p = p - 1;
+        }
+        lo = lo + (p << sh);
+        if lo + (1 << sh) - 1 < hi {
+            hi = lo + (1 << sh) - 1;
+        }
+    }
+    return (lo, want);
+}
+
+// A list's entry as the f32 bytes a device holds.
+fn put_entry[&t](t: &!t [byte], at: int, v: int) -> [] int {
+    let w = bits_of32(f32_of(float_of(v)));
+    t[at] = byte_of(w & 255);
+    t[at + 1] = byte_of(w >> 8 & 255);
+    t[at + 2] = byte_of(w >> 16 & 255);
+    t[at + 3] = byte_of(w >> 24 & 255);
+    return at + 4;
+}
+
+// The entries of the groups `from` .. `to` - 1, at t[at ..]: where the list goes on.
+fn put_groups[&t](t: &!t [byte], at: int, from: int, to: int, g: int) -> [] int {
+    var w = at;
+    var e = from * g;
+    while e < to * g {
+        w = put_entry(t, w, e);
+        e = e + 1;
+    }
+    return w;
+}
+
+// The list of repetition `j`, its `room` entries as bytes at t[out ..], from the keys of the complete groups at m[keys ..] (read only when `reads_groups`; `key_room` words from
+// there are the choice's). 0, or -1 when the entries chosen are more than `room`.
+pub fn list_groups[&m, &t](m: &!m [int], t: &!t [byte], keys: int, out: int, j: int, top: int, first: int, last: int, room: int, g: int) -> [] int {
+    let cg = (j + 1) / g;
+    var taken = cg;
+    if cg > top + first + last {
+        taken = top + first + last;
+    }
+    if taken * g + (j + 1) % g > room {
+        return 0 - 1;
+    }
+    var w = out;
+    if taken == cg {
+        w = put_groups(t, w, 0, cg, g);
+    } else {
+        // the groups that compete: first .. hi - 1, more than `top` of them; those above the edge, and of those at it the earliest that fill the rest
+        let hi = cg - last;
+        w = put_groups(t, w, 0, first, g);
+        let (least, ties) = edge(m, keys + first, hi - first, top, keys + cg);
+        var left = ties;
+        var c = first;
+        while c < hi {
+            let v = m[keys + c];
+            if v > least {
+                w = put_groups(t, w, c, c + 1, g);
+            } else if v == least && left > 0 {
+                w = put_groups(t, w, c, c + 1, g);
+                left = left - 1;
+            }
+            c = c + 1;
+        }
+        w = put_groups(t, w, hi, cg, g);
+    }
     var p = g * cg;
     while p <= j {
-        if w >= room {
-            return 0 - 1;
-        }
-        fm[out + w] = float_of(p);
-        w = w + 1;
+        w = put_entry(t, w, p);
         p = p + 1;
     }
-    while w < room {
-        fm[out + w] = 0.0 - 1.0;
-        w = w + 1;
+    while w < out + 4 * room {
+        w = put_entry(t, w, 0 - 1);
     }
     return 0;
 }
