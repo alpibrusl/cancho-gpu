@@ -19,8 +19,8 @@ W=${QWEN4_WEIGHTS:-$CACHE/qwen4-w/step}
 SERVER=${QWEN4_SERVER:-$HERE/build/cancho-gpu-qwen4}
 Q=$HERE/build/qwen4_gpu
 CTX=32768
-# the sizes a prompt is read in: 128 with the experts grouped and the products on the matrix unit (section 26), then 16
-READ="PB=128 PBM=4 PMX=matmul_mx8_mma PBX=64 GROUP=1 TB=16"
+# the sizes a prompt is read in: 128 with the experts grouped, the products on the matrix unit (section 26) and the product down in 8 parts (section 31), then 16
+READ="PB=128 PBM=4 PMX=matmul_mx8_mma PBX=64 PSP=8 GROUP=1 TB=16"
 usage() { echo "qwen4-serve: $1" >&2; echo "usage: scripts/qwen4-serve [--port N] [--api-key KEY] [--name MODEL] [--max-new N] [--ctx N] [--pass 16] [--loopback]" >&2; exit 2; }
 pass=""; port=11434
 while [ $# -gt 0 ]; do

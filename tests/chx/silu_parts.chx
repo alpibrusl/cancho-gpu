@@ -1,0 +1,20 @@
+// y = silu(c s) over a row of n, s the sum of the sp rows of x: silu_scaled.chx after a product in parts (matmul_mx8_parts.chx, docs/qwen4.md section 31), which adds the parts
+// itself, part 0 first and then each in turn, so that the parts take no launch of their own and their sum is in the same order on every run.
+algo silu_parts(n, c, sp)
+  in  x: f32[sp, n]
+  out y: f32[1, n]
+{
+  grid i over n / 256
+  let s = load x[0, i * 256 ; 1, 256]
+  let s = for q in 1 .. sp with s {
+    let a = load x[q, i * 256 ; 1, 256]
+    yield s + a
+  }
+  let t = s * c
+  let g = sigmoid &t
+  store t * g -> y[0, i * 256]
+}
+
+schedule silu_parts for apple-m-series { threads 256 }
+schedule silu_parts for nvidia-ada     { threads 256 }
+schedule silu_parts for amd-cdna3      { threads 256 }

@@ -1,0 +1,26 @@
+// y = x w^T for m rows with MXFP8 weights on the matrix unit, its columns in sp parts (docs/qwen4.md section 31): matmul_mx8_mma.chx with a third axis of the grid, h, that takes
+// the columns h k / sp to (h + 1) k / sp and writes its sums to rows h m to (h + 1) m of y. For a product of few outputs and many columns, the hyper-connections' down (8,192 to
+// 256), whose 16 threadgroups each went through all the columns one tile after another. The parts are added by silu_parts.chx, which follows it. Metal only, as matmul_mx8_mma.chx.
+algo matmul_mx8_parts(m, n, k, bm, sp)
+  in  x:  f32[m, k]
+  in  wq: i8[n, k]
+  in  ws: f32[n, k / 32]
+  in  wg: f32[n]
+  out y:  f32[sp * m, n]
+  tile bn, bk, bs
+{
+  grid i over n / bn, j over m / bm, h over sp
+  let acc = zeros f32[bm, bn] @frag
+  let acc = for p in 0 .. k / sp / bk with acc {
+    let at = load x[j * bm, h * (k / sp) + p * bk ; bm, bk] @shared
+    let q  = load wq[i * bn, h * (k / sp) + p * bk ; bn, bk]
+    let s  = load ws[i * bn, h * (k / sp / 32) + p * bs ; bn, bs]
+    let g  = load wg[i * bn ; bn]
+    let w  = dequant_mx8 q s g 32
+    let wt = stage f32 w
+    yield mma acc at wt
+  }
+  store acc -> y[h * m + j * bm, i * bn]
+}
+
+schedule matmul_mx8_parts for apple-m-series { threads 256 warps 4 2 bn 32 bk 32 bs 1 }

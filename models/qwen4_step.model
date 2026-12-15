@@ -63,6 +63,8 @@ const PBM = 4
 # section 26.4)
 const PBX = PBM
 text PMX = matmul_mx8_pass
+# PSP > 1: a pass's hyper-connections' product down with its columns in PSP parts, on the matrix unit, for a PB of a multiple of 64 on Metal: 8 (docs/qwen4.md section 31)
+const PSP = 1
 # GROUP=1: a pass's experts read once for the tokens that chose them, 8 rows a chunk (docs/qwen4.md section 26.6)
 const GROUP = 0
 # the tokens of the second phase, `tail` (section 27): 0, none; else fewer than PB, for what is left of a prompt when a pass no longer fits
@@ -363,7 +365,7 @@ end
 # A request is `pass 1 ID0 .. ID<PB-1> E...`: the PB ids and their PB rows of PE n-gram numbers (GEN=1), or `pass 1` with the run's tables. It answers the streams after the last
 # layer with ANS=1, else the last layer's experts.
 # The blocks take the pass's size and its settings as arguments, which stand for the file's constants of the same names in their bodies: TB > 0 (section 27) uses them again for the
-# phase `tail` of stride TB, its products the scalar ones and its experts a token at a time.
+# phase `tail` of stride TB, its products the scalar ones, its product down in one part and its experts a token at a time.
 block pstreams(dst, i, PB)
     if i == 0
         if GEN
@@ -380,15 +382,26 @@ block pstreams(dst, i, PB)
     end
 end
 
-block phyper(h, pre, PB, PBX, PMX)
+block phyper(h, pre, PB, PBX, PMX, PSP)
     program Q${PB}H${h}n $CHX/hc_norm_b.chx t=$PB r=4 n=$D eps=0.000001
     resident Q${PB}H${h}n.w $W/$pre.hc.norm.f32 $F32
-    program Q${PB}H${h}d $CHX/$PMX.chx m=$PB n=$MD k=${4 * D} bm=$PBX
+    # PSP > 1 (section 31): the product down with its columns in PSP parts, added by the activation after it
+    if PSP > 1
+        program Q${PB}H${h}d $CHX/matmul_mx8_parts.chx m=$PB n=$MD k=${4 * D} bm=$PBX sp=$PSP
+    end
+    if PSP < 2
+        program Q${PB}H${h}d $CHX/$PMX.chx m=$PB n=$MD k=${4 * D} bm=$PBX
+    end
     link Q${PB}H${h}n.y -> Q${PB}H${h}d.x
     resident Q${PB}H${h}d.wq $W/$pre.hc.down.q8 $I8
     resident Q${PB}H${h}d.ws $W/$pre.hc.down.s $F32
     resident Q${PB}H${h}d.wg $W/$pre.hc.down.g $F32
-    program Q${PB}H${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
+    if PSP > 1
+        program Q${PB}H${h}a $CHX/silu_parts.chx n=${PB * MD} c=0.25 sp=$PSP
+    end
+    if PSP < 2
+        program Q${PB}H${h}a $CHX/silu_scaled.chx n=${PB * MD} c=0.25
+    end
     link Q${PB}H${h}d.y -> Q${PB}H${h}a.x
     program Q${PB}H${h}u $CHX/$PMX.chx m=$PB n=${4 * D} k=$MD bm=$PBX
     link Q${PB}H${h}a.y -> Q${PB}H${h}u.x
@@ -446,8 +459,8 @@ block pple(PB, PBX, PMX)
     link Q${PB}Pc.y -> Q${PB}Pl.c
 end
 
-block pattn(i, PB, PBM, PBX, PMX)
-    use phyper(2 * i, "a$i", PB, PBX, PMX)
+block pattn(i, PB, PBM, PBX, PMX, PSP)
+    use phyper(2 * i, "a$i", PB, PBX, PMX, PSP)
     use pstreams("Q${PB}H${2 * i}n.x", i, PB)
     if i % FI != FI - 1
         program Q${PB}A${i}qkv $CHX/$PMX.chx m=$PB n=${4 * NK * 128} k=$D bm=$PBX
@@ -574,8 +587,8 @@ block pattn(i, PB, PBM, PBX, PMX)
     link Q${PB}H${2 * i}v.y -> Q${PB}A${i}out.v
 end
 
-block pmlp(i, PB, PBM, PBX, PMX, GROUP)
-    use phyper(2 * i + 1, "m$i", PB, PBX, PMX)
+block pmlp(i, PB, PBM, PBX, PMX, GROUP, PSP)
+    use phyper(2 * i + 1, "m$i", PB, PBX, PMX, PSP)
     link Q${PB}A${i}out.ho -> Q${PB}H${2 * i + 1}n.x
     program Q${PB}M${i}rt $CHX/matmul_rows_pass.chx m=$PB n=$NE k=$D bm=$PBM
     link Q${PB}H${2 * i + 1}m.y -> Q${PB}M${i}rt.x
@@ -696,7 +709,7 @@ block pmlp(i, PB, PBM, PBX, PMX, GROUP)
 end
 
 # the phase of PB tokens named `name`
-block passes(name, PB, PBM, PBX, PMX, GROUP)
+block passes(name, PB, PBM, PBX, PMX, GROUP, PSP)
     phase $name $PB
     # GEN=1: the request's PB ids pick the embedding's rows in one launch (section 22.2: the kernel reads token b's id, so a pass of any size is one program and three
     # buffers; the matrix is the step's table's buffer on the device), and its PB rows of PE n-gram numbers follow
@@ -713,8 +726,8 @@ block passes(name, PB, PBM, PBX, PMX, GROUP)
         if i == PLE
             use pple(PB, PBX, PMX)
         end
-        use pattn(i, PB, PBM, PBX, PMX)
-        use pmlp(i, PB, PBM, PBX, PMX, GROUP)
+        use pattn(i, PB, PBM, PBX, PMX, PSP)
+        use pmlp(i, PB, PBM, PBX, PMX, GROUP, PSP)
     end
 end
 
@@ -789,10 +802,10 @@ if SAVE
     save head.y $X/logits.f32 $F32
 end
 if PASS
-    use passes("pass", PB, PBM, PBX, PMX, GROUP)
+    use passes("pass", PB, PBM, PBX, PMX, GROUP, PSP)
 end
 if TB
-    use passes("tail", TB, 4, 4, "matmul_mx8_pass", 0)
+    use passes("tail", TB, 4, 4, "matmul_mx8_pass", 0, 1)
 end
 steps
 # GEN=1 answers the id the step chose, and with ANS=1 the V logits after it
