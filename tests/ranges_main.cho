@@ -1,0 +1,141 @@
+edition 9;
+
+// `ranges_main <file>` -- `fileio.read_ranges` (docs/qwen4.md section 30) on a file of 16 KiB of the test's own, run by tests/ranges.sh. A line a case: its name and what
+// `read_ranges` answered, and for the ranges read whole, whether each has the bytes `fileio.read_at` gives for it alone.
+
+import std.io;
+import fileio;
+
+fn say[&i](io: &!i Io, name: &static [byte], v: int) -> [io_write] int {
+    io.write_all(io, name);
+    io.write_all(io, " ");
+    if v < 0 {
+        io.write_all(io, "-1\n");
+    } else {
+        digits(io, v);
+        io.write_all(io, "\n");
+    }
+    return 0;
+}
+
+fn digits[&i](io: &!i Io, v: int) -> [io_write] int {
+    if v >= 10 {
+        digits(io, v / 10);
+    }
+    io.write_all(io, "0123456789"[v % 10..v % 10 + 1]);
+    return 0;
+}
+
+// Range `i` of the list at `m[0..]`: its offset and length; it is read to `20000 + 1000 i`.
+fn range[&m](m: &!m [int], i: int, offset: int, want: int) -> [] int {
+    m[3 * i] = offset;
+    m[3 * i + 1] = 20000 + 1000 * i;
+    m[3 * i + 2] = want;
+    return 0;
+}
+
+// Whether the ranges `first` to `first + n` at `m[0..]` hold what `read_at` reads for each alone (at 40000): 1 or 0.
+fn same[&m, &t, &f, &p](m: &!m [int], t: &!t [byte], fs: &f Fs(""), path: &p [byte], first: int, n: int) -> [fs_read(""), file_read] int {
+    var i = first;
+    var ok = 1;
+    while i < first + n {
+        if fileio.read_at(t, fs, path, m[3 * i], 40000, m[3 * i + 2]) != m[3 * i + 2] {
+            ok = 0;
+        }
+        var k = 0;
+        while k < m[3 * i + 2] {
+            if t[m[3 * i + 1] + k] != t[40000 + k] {
+                ok = 0;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+// Clears the places the ranges are read to, so that a range not read shows.
+fn clear[&t](t: &!t [byte]) -> [] int {
+    var k = 20000;
+    while k < 30000 {
+        t[k] = byte_of(0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn run[&i, &f, &m, &t, &p](io: &!i Io, fs: &f Fs(""), m: &!m [int], t: &!t [byte], path: &p [byte]) -> [io_write, fs_read(""), file_read] int {
+    // out of order, one inside another, one at the start
+    range(m, 0, 8192, 64);
+    range(m, 1, 3, 8);
+    range(m, 2, 100, 200);
+    range(m, 3, 150, 100);
+    range(m, 4, 0, 1);
+    clear(t);
+    say(io, "any-order", fileio.read_ranges(m, t, fs, path, 0, 5));
+    say(io, "any-order-same", same(m, t, fs, path, 0, 5));
+    // a list that begins further in
+    clear(t);
+    say(io, "from-third", fileio.read_ranges(m, t, fs, path, 6, 3));
+    say(io, "from-third-same", same(m, t, fs, path, 2, 3));
+    say(io, "from-third-skips", 1 - same(m, t, fs, path, 0, 2));
+    // to the file's last byte
+    range(m, 0, 16374, 10);
+    range(m, 1, 16383, 1);
+    clear(t);
+    say(io, "at-end", fileio.read_ranges(m, t, fs, path, 0, 2));
+    say(io, "at-end-same", same(m, t, fs, path, 0, 2));
+    // the second range past the end: the count stops there, and the third is not read
+    range(m, 0, 40, 4);
+    range(m, 1, 16380, 10);
+    range(m, 2, 50, 5);
+    clear(t);
+    say(io, "past-end", fileio.read_ranges(m, t, fs, path, 0, 3));
+    say(io, "past-end-third", int_of(t[22000]) + int_of(t[22001]) + int_of(t[22002]) + int_of(t[22003]) + int_of(t[22004]));
+    range(m, 0, 16384, 1);
+    say(io, "all-past", fileio.read_ranges(m, t, fs, path, 0, 1));
+    say(io, "empty", fileio.read_ranges(m, t, fs, path, 0, 0));
+    range(m, 0, 0, 1);
+    say(io, "not-covered", fileio.read_ranges(m, t, fs, "/tmp/../tmp/ranges", 0, 1));
+    say(io, "no-file", fileio.read_ranges(m, t, fs, "/nonexistent/ranges/file", 0, 1));
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(net);
+    release(clock);
+    release(ffi);
+    var status = 2;
+    borrow mut heap as &!h in {
+        var tb = box_slice(h, 65536, byte_of(0));
+        var mb = box_slice(h, 64, 0);
+        borrow mut tb as &!tr in {
+            borrow mut mb as &!mr in {
+                let t = contents(tr);
+                let m = contents(mr);
+                borrow mut io as &!i in {
+                    borrow fs as &f in {
+                        borrow args as &a in {
+                            if arg_count(a) == 2 {
+                                status = run(i, f, m, t, arg(a, 1));
+                            } else {
+                                io.error_all(i, "usage: ranges_main <file>\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unbox_slice(h, mb);
+        unbox_slice(h, tb);
+    }
+    release(heap);
+    release(io);
+    release(fs);
+    release(args);
+    return status;
+}

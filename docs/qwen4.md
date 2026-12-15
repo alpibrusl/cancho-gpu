@@ -1758,7 +1758,7 @@ A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
 
 ### 30.4 Tests and measures
 
-* **`read_ranges`** (`tests/fileio_test.cho`, new, run by `cancho test`): ranges in any order and overlapping against `read_at` for each; a range that ends at the file's end, one past it (the count stops there), an empty list, a path not covered and a path that does not open.
+* **`read_ranges`** ~~(`tests/fileio_test.cho`, new, run by `cancho test`)~~ **[Corrected when built (30.6): `cancho test` gives a test no `Fs`, so it is `tests/ranges_main.cho`, run by `tests/ranges.sh` in the gate, as `tests/advise.sh` is.]**: ranges in any order and overlapping against `read_at` for each; a range that ends at the file's end, one past it (the count stops there), an empty list, a path not covered and a path that does not open.
 * **The requests:** `tests/qwen4_serve.sh` unchanged and passing. Its trace is the bytes the session is given, so it holds that a pass's rows are the ones it had, in the order it had them, on the toy's store.
 * **Mutants** to be shown: a range read into another token's place; a shard's group that skips its last range; a scale read at its codes' offset; a group read from the file of the shard before; `read_ranges` counting a short read as whole.
 * **The model:** the six requests of 29.2, the same bytes as `main`'s answers, and the server's `--trace` of the long prompt the same bytes on both; the profile of 30.1 again.
@@ -1774,3 +1774,23 @@ A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
 | the rest of the host (the choice, the decoding, the encoding) | about 30 |
 
 * **Then the GPU's product down** (28.4, 29.6): 53 ms of the GPU's 313, the largest single saving known.
+
+### 30.6 P7b as built **[measured 2026-12-15, M4 Max]**
+
+| `/api/generate`, raw, temperature 0 | `main` (load 4.4 to 7.8) | **P7b** (two runs, load 5.1 to 8.6) |
+|---|---|---|
+| 27 tokens, 1 new | 2.36 s | 1.67, 2.75 |
+| 2,570 tokens, 1 new | 7.99, 8.03 | 7.45, 7.37, 7.78, 7.41 |
+| 2,570 tokens, 33 new | 8.82 | 7.97, 8.17 |
+| 27 tokens, 256 new | 6.38 | 6.14, 6.10 |
+| **24,488 tokens, 1 new** | **78.8, 78.7** | **72.5, 72.5, 72.2, 71.3** |
+| 24,488 tokens, 33 new | 79.8 | 73.6, 71.6 |
+
+* **The long prompt is about 6.5 s faster, 8 %**, more than the 5.9 s reckoned in 30.4; `main` was slower here than in 30.1 (78.7 against 75.9) at a higher load. Profiled at a load of 2 to 4, P7b read it in **68.5 and 67.8 s**. So the "done when" of 30.4 holds, three times of six (71.3, 68.5, 67.8); the other three were 72.2 to 72.5, at loads of 6.7 to 8.6.
+* **The opens are 1.2 to 1.3 ms a pass** (0.33 % of the main thread in each of four samples), from 31 to 33. The reads are 2 to 4 ms, the advice 2 to 11. The host is 9 to 14 % of a pass of 356 ms; it was 19 to 22 % in 30.1.
+* **The same bytes:** the eight answers of the requests above are `main`'s, in both runs; and the server's `--trace` of the 2,570-token prompt with 8 new tokens (38 requests, 99.7 MB) is `main`'s byte for byte.
+* **Where it is:** `fileio.read_ranges` (`src/fileio.cho`); `qstore.ple_decode` and `qstore.short_read`, and `ple_where` answering the shard's number as a fifth word; `qserve.rows_into`, which replaces `row_into`, with its bytes and its words set aside by `passes` (`c_raw`, `c_order`) and refused there when the pools cannot hold them.
+* **`tests/ranges.sh`** (new, in the gate): 13 cases of `read_ranges`, as 30.4 lists them, against `read_at` for each range alone.
+* **`tests/qwen4_serve.sh`, unchanged, passes** (188 checks). The toy's table is five shards, each its own file with its own scale, so it reads a pass a shard at a time and in an order that is not the tokens'.
+* **Nine mutants, all shown:** a range read to the first token's place, a shard's last range not read, a scale read at its codes' offset, a group read from the shard before's file, every row decoded with the first row's shard scale, a count put in the wrong shard, every head decoded as the first, and the step's scale read at its codes (`tests/qwen4_serve.sh`); a short read counted whole (`tests/ranges.sh`).
+* **A difference in refusals, of a broken store only:** every row of a pass is found (`ple_where`) before any is read, and every one is read before any is decoded. A pass in which one row is past its shard and an earlier one reads short now gives the first refusal and not the second. The codes and texts are the ones there were.
