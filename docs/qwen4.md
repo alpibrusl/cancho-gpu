@@ -1896,3 +1896,24 @@ The server, `main` and P9 alternately, twice each, `/api/generate`, raw, tempera
   * So, as 31.5 asks, the first choice to differ from today's kernel is the tie at token 88, layer 26 (9.5e-7). The first to differ from the scalar one is the tie at token 500, layer 5 (0 in one run).
   * On 22.8's 700 ids, the streams agree with today's within 7.3e-4 to token 247.
   * The first token answered after the 700 ids is the same, 11. After `p40.txt` it is `*`, where today's kernel answers `-` (31.1).
+
+## 32. Beside Ollama again, after P9 (measured 2026-12-16; no code changed)
+
+What it is for: 26.1 last set this server beside Ollama, before P8b1 to P9. This is the same suite again: `main` at 096e7c3 (`scripts/qwen4-serve`, the weights of `step2`), and Ollama 0.40.21 (`qwen4:35b-a3b-nvfp4`, 32,768 positions) before and after it.
+
+### 32.1 The run **[measured, 2026-12-16, M4 Max with 64 GiB]**
+
+Raw greedy prompts, each with a first line of its own so that nothing is cached, timed by the client, one server at a time: Ollama, this server, Ollama. Three runs of each prompt. The long prompt is 26.1's, made again the same way (a first line and the first 450 lines of `docs/kolibri.md` of the time); it is 24,509 tokens here and 24,511 to Ollama. Generating is an answer of 257 tokens less one of 1 to the same prompt, over 256. The load average was 7.8 to 9.2 throughout, from other projects' jobs on the CPU, for both servers alike.
+
+| | this server | Ollama (both rounds) | Ollama is |
+|---|---|---|---|
+| a prompt of 24,509 | 59.8, 60.0, 59.9 s: 409 tokens a second | 16.8 to 17.7 s: 1,455 | 3.6 times as fast |
+| a prompt of 2,590 | 6.20 to 6.22 s: 418 a second | 1.83 to 2.18 s: 1,415 | 3.4 |
+| a prompt of 50, one new token | 0.34 to 0.57 s | 0.21 to 0.24 s | about 2 |
+| generating | 21.6 to 21.8 ms a token: 46 a second | 11.8 to 13.7 ms: 73 to 85 | 1.7 |
+| the memory | 29 GB (the process's footprint) | 28.7 GB (`size_vram` of `/api/ps`) | |
+
+* Ollama's first long prompt after loading took 38.7 s; it is left out, as 26.1 left out its first. Its other runs agree with 26.1's to 1 % (16.8 to 16.9 s against 16.9).
+* Ollama generated at 88 to 105 tokens a second in 26.1's quieter round and 78 to 84 in its busier one; 73 to 85 here, under more load. That is the load, not shown to be anything else **[reckoned]**.
+* **Since 26.1** the long prompt went from 164.3 s to 59.9 (149 to 409 tokens a second): Ollama was 9.7 times as fast then and 3.6 now. Generating has not changed (44 to 46 a second): P7 to P9 were all about reading a prompt.
+* 28.5 reckoned that all of its steps together would leave Ollama about 3 times as fast at reading. The rest is the GPU's own time in a pass (28.5's last point).
