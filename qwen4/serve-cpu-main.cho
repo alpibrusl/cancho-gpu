@@ -12,7 +12,7 @@ edition 9;
 // reads between the tokens. The session file is one whose request is `1 ID E0 E1 ...` and whose first answer is the id the step chose: models/qwen4_step.model with GEN=1, its
 // definitions after the flags. `--ctx` is the positions its tables hold (2,048). With `CAND=1` among them the step gathers the sampler's candidates and a request's temperature, top_k, top_p and seed are taken (section 15); without, every step's arg max. The server's logic is qwen4/qserve.cho; this program is its engine, the CPU session's.
 // One request at a time; a connection carries one request. **It listens on every address of the host**: give it `--api-key` on a network, or `--loopback` (127.0.0.1 only, as
-// cancho-gpu-front's runner). `--trace` writes each line given to the session to standard error.
+// cancho-gpu-front's runner). `--trace` writes each request given to the session, as a line, to standard error.
 //
 // Built by scripts/build-qwen4-serve.sh.
 
@@ -24,6 +24,7 @@ import cli;
 import fileio;
 import chat;
 import session;
+import given;
 import kserve;
 import qserve;
 
@@ -45,14 +46,14 @@ fn usage[&i](io: &!i Io) -> [err_write] int {
     return 2;
 }
 
-// A line of the server's machine, answered: `restart` is this program's (the carried parameters as they were when the session was opened, `kept`, then `seek 0`), any other
-// the session's.
-fn ask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, kept: int, line: int) -> [] (int, float) {
-    if text.is(t, line, "restart") {
+// A request of the server's machine, answered: `again` is this program's (the carried parameters as they were when the session was opened, `kept`, then `seek 0`), any other
+// the session's, the numbers `data` for its phase `k` (docs/qwen4.md section 29.3).
+fn ask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, kept: int, again: bool, k: int, data: int) -> [] (int, float) {
+    if again {
         qserve.uncarry(m, fm, kept);
         return session.ask(m, t, fm, sess, text.lit(m, t, "seek 0"));
     }
-    return session.ask(m, t, fm, sess, line);
+    return given.ask(m, t, fm, sess, k, data);
 }
 
 // One connection: its request read, answered at once or by the model, and a line said of it.
@@ -77,23 +78,27 @@ fn handle[&m, &t, &x, &i, &k, &c, &f](m: &!m [int], t: &!t [byte], fm: &!x [floa
     let mark = m[mem.top_slot()];
     let tmark = m[mem.text_slot()];
     var failed = false;
-    var line = qserve.next(m, t, fs, cfg, what);
-    while line >= 0 && !failed {
+    var data = qserve.next(m, t, fs, cfg, what);
+    while data >= 0 && !failed {
         if m[cfg + qserve.c_trace()] == 1 {
             io.error_all(io, "ask ");
-            io.error_all(io, text.bytes(t, line));
+            var says = data;
+            if !qserve.restarts(m, what) {
+                says = qserve.said(m, t, cfg, data);
+            }
+            io.error_all(io, text.bytes(t, says));
             io.error_all(io, "\n");
         }
-        let (st, v) = ask(m, t, fm, sess, kept, line);
+        let (st, v) = ask(m, t, fm, sess, kept, qserve.restarts(m, what), m[cfg + qserve.c_phase()], data);
         if st < 0 || qserve.took(m, t, fm, cfg, what, sess, v) < 0 {
             failed = true;
         } else {
             mem.release_to(m, mark);
             m[mem.text_slot()] = tmark;
-            line = qserve.next(m, t, fs, cfg, what);
+            data = qserve.next(m, t, fs, cfg, what);
         }
     }
-    if failed || line < 0 - 1 {
+    if failed || data < 0 - 1 {
         // the session refused, answered what it cannot have, or the store could not be read: said in the body, since the head is gone, and the server stops, since the
         // session's state is not known any more
         let msg = kserve.last_error(m, t);
@@ -175,7 +180,7 @@ fn run[&m, &t, &x, &i, &f, &k, &l](m: &!m [int], t: &!t [byte], fm: &!x [float],
     if qserve.sampler(m, t, fm, fs, cfg, sess) < 0 {
         return cli.report(m, t, io);
     }
-    if qserve.passes(m, t, cfg, sess) < 0 {
+    if given.ready(m, t, sess) < 0 || qserve.passes(m, t, cfg, sess) < 0 {
         return cli.report(m, t, io);
     }
     io.error_all(io, text.bytes(t, qserve.sampler_line(m, t, cfg)));

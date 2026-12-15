@@ -1637,11 +1637,11 @@ The decoding alone, with the built-in conversions and nothing else changed, is 8
 
 ### 29.3 H1: the rows handed over as bytes
 
-**A request of numbers.** The session gains a second way to be asked, beside its line: a phase, a count of steps, and the inputs of that phase, in the session file's order, as little-endian f32 one after another in the byte pool.
+**A request of numbers.** The session gains a second way to be asked, beside its line: a phase and the inputs of that phase, in the session file's order, as little-endian f32 one after another in the byte pool.
 
-* **`msession.ask_bytes`** uploads each input's slice as it is: no decode, no encode. **`session.ask_bytes`** (the CPU server, which the gate runs) decodes them into the interpreter's numbers.
+* **`msession.ask_bytes`** uploads each input's slice as it is: no decode, no encode. **`given.ask`** (`src/given.cho`; the CPU server, which the gate runs) decodes them into the interpreter's numbers. [The design had it in `src/session.cho`, which has 15 lines left under its ceiling.]
 * **Refused, with the rule `session`:** a length that is not four times `input_count`; a phase the file does not have; an input that is not f32. The servers ask the last once, when the session is opened.
-* **`qserve.next`** writes the ids and the rows there, for a pass, a tail and a step alike, so there is one way and not two. `restart` and `seek` stay lines.
+* **`qserve.next`** writes the ids and the rows there, for a pass, a tail and a step alike, so there is one way and not two. `restart` and `seek` stay lines. One request is one step: no server asks for more.
 * **The line's room goes from 7.3 MB to 1.05** (128 tokens of 2,049 numbers).
 * **The trace.** `--trace` prints each line asked, and `tests/qwen4_serve.sh` reads the ids and the rows from it. It stays, byte for byte, and is written **from the bytes the session is given**, only when it is asked for: the tests then read what was sent, and not a text made beside it.
 * **The stdin session and Kolibri's server keep their lines.** A request of theirs is a few numbers.
@@ -1691,3 +1691,12 @@ Three passes over a row and no sort; only the `C` groups are looked at, not the 
 ### 29.7 Slices
 
 * **H1**, the rows as bytes. **H2**, the codec and the choice. Each with its tests, its mutants and the times of 29.2 again; a pull request each. Neither needs the other.
+
+### 29.8 H1 as built **[measured 2026-12-14, M4 Max, the load average 4.5 to 7: the gate was running]**
+
+* **The times:** 2,570 tokens in 8.5 and 8.4 s; 24,488 tokens in 96.5 s (one run); 27 tokens with 256 new in 5.9 s. The prototype's, and the answers are the same bytes as main's in the five requests compared.
+* **`tests/qwen4_serve.sh`, unchanged, passes** (188 checks): the trace is written from the bytes the session was given, and is `qwen4_gpu drive-pass`'s lines to the byte.
+* **`tests/given.sh`** (new, in the gate): a step's request, a phase's and the two in turn answer what the same numbers do as a line of `cancho-gpu-session`; seven refusals, by their text.
+* **Nine mutants, all shown:** four in `src/given.cho` (an input read at the first's place, the length, the last phase, the kind), five in `qserve.next` (a pass's rows in the other order, a tail asked as a pass, an id one off, a row four bytes short, a step that keeps the pass's phase).
+* **On the Metal session, by hand:** `tests/phase.sh` (65 checks), `tests/choose.sh` (45) and `tests/names.sh`.
+* **Not held by the gate: `msession.send_bytes`**, the upload itself. `given.take` before it is held; the upload is held by the model's answers, by hand. `tests/qwen4_serve.sh` cannot be pointed at the Metal server, and could not before: the toy's carried states are text files, from which that session refuses to start again.

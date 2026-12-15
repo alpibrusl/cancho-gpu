@@ -1,0 +1,74 @@
+edition 5;
+module given;
+
+// A request of numbers given as bytes (docs/qwen4.md section 29.3): a phase, and the inputs of that phase in the session file's order, each number a little-endian f32, one after
+// another in the text pool. A server that has its numbers as the device holds them asks this way, with no text between; the line of a session read from standard input
+// (`session.fill_inputs`) is the other way to ask. Both sessions check a request here; the CPU one runs it here too, the Metal one in `msession.ask_bytes`.
+
+import mem;
+import text;
+import err;
+import kinds;
+import devcodec;
+import session;
+
+// The input `rec`'s record `[dtype, shape, place, count]`.
+pub fn tensor[&m](m: &!m [int], sess: int, rec: int) -> [] int {
+    return mem.get(m, m[mem.get(m, m[sess + session.s_progs()], m[rec]) + 2], m[rec + 1]);
+}
+
+// Whether this session can be asked so: every input is f32. 0, or -1 with a refusal. A server asks it once, when the session is open.
+pub fn ready[&m, &t](m: &!m [int], t: &!t [byte], sess: int) -> [] int {
+    let inputs = m[sess + session.s_inputs()];
+    var i = 0;
+    while i < mem.size(m, inputs) {
+        if m[tensor(m, sess, mem.get(m, inputs, i))] != kinds.f32() {
+            return err.fail(m, t, "session", text.n1(m, t, "a request given as bytes is of f32, and input $ of the session is not", i + 1));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The request `data` (a handle into the text pool) for the phase `k` (0 for the programs of none): the session's phase is set. 0, or -1 with a refusal.
+pub fn take[&m, &t](m: &!m [int], t: &!t [byte], sess: int, k: int, data: int) -> [] int {
+    let phases = m[sess + session.s_phases()];
+    if k < 0 || k >= mem.size(m, phases) {
+        return err.fail(m, t, "session", text.n1(m, t, "a request given as bytes names the phase $, which the session does not have", k));
+    }
+    m[sess + session.s_phase()] = k;
+    let want = 4 * session.input_count(m, sess);
+    if text.size(data) != want {
+        return err.fail(m, t, "session", text.n2(m, t, "the request holds $ bytes; the session takes $", text.size(data), want));
+    }
+    return 0;
+}
+
+// The request's numbers into the inputs, on the CPU interpreter, after `take`.
+fn fill[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, data: int) -> [] int {
+    let inputs = m[sess + session.s_inputs()];
+    var at = text.start(data);
+    var i = 0;
+    while i < mem.size(m, inputs) {
+        let rec = mem.get(m, inputs, i);
+        if session.runs(m, sess, m[rec]) {
+            let g = tensor(m, sess, rec);
+            devcodec.decode(m, t, fm, g, at);
+            at = at + 4 * m[g + 3];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// One repetition of the phase `k` on the numbers `data`, on the CPU interpreter: `session.ask` without its line. `(0, the first answer)`, or `(-1, 0)` with a refusal.
+pub fn ask[&m, &t, &x](m: &!m [int], t: &!t [byte], fm: &!x [float], sess: int, k: int, data: int) -> [] (int, float) {
+    if take(m, t, sess, k, data) < 0 {
+        return (0 - 1, 0.0);
+    }
+    fill(m, t, fm, sess, data);
+    if session.run_steps(m, t, fm, sess, 1) < 0 {
+        return (0 - 1, 0.0);
+    }
+    return (0, session.first_answer(m, fm, sess));
+}

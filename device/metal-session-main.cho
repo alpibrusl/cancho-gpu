@@ -128,6 +128,9 @@ fn run[&m, &t, &x, &i, &f, &a, &g](m: &!m [int], t: &!t [byte], fm: &!x [float],
                         done = session.fill_inputs(m, t, fm, sess, rest);
                     }
                     if done >= 0 {
+                        done = msession.send_inputs(m, t, fm, ffi, sess, bufs);
+                    }
+                    if done >= 0 {
                         done = msession.on_device(m, t, fm, ffi, sess, funcs, bufs, ptabs, reps);
                     }
                     if done >= 0 {
