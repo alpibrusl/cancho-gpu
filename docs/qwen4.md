@@ -1574,7 +1574,7 @@ It is the same at 2,594 tokens (328 ms): nothing on the GPU grows with the promp
 * **Smaller threadgroups are not enough; shorter ones are.** The number of threadgroups alone does not explain it: 64 and 256 of them are slower than 32. Cutting the columns, so that a threadgroup goes through 1,024 and not 8,192, takes the product to about a sixth.
 * **That prompt then takes 8.8 to 9.0 s** (8 parts, at 32 and 64 rows, two runs each) against 9.8 to 9.9, both with the instrument on: about 10 %.
 * **It is the same product.** On the Metal device, 32 rows by 64 outputs by 8,192 columns, the parts' sum is within 2.3e-4 of the scalar kernel's answer, of a largest value of 432; today's kernel is within 8.6e-4. With one part's columns read from the wrong place the difference is 590.
-* **Not settled: the logits move more than before.** After 700 ids the largest difference from the steps' is 1.6e-3 (8 parts) and 1.4e-3 (4), where today's passes have 2.1e-5; the next id is the same. And the greedy answer to the prompt of `p40.txt` parts from today's at its first token, both being sensible text. 26.3 found that a change in rounding can turn a near tie between two experts, which would do this, but that is not shown here. A design has to show it before it changes the kernel.
+* **Not settled: the logits move more than before.** After 700 ids the largest difference from today's passes is 1.6e-3 (8 parts) and 1.4e-3 (4), where today's passes differ from the steps by 2.1e-5; the next id is the same. **[Corrected, 31.1: the 1.6e-3 and 1.4e-3 were against today's passes, not the steps.]** And the greedy answer to the prompt of `p40.txt` parts from today's at its first token, both being sensible text. 26.3 found that a change in rounding can turn a near tie between two experts, which would do this, but that is not shown here. A design has to show it before it changes the kernel. **[Settled, 31.1: it is a tie. The two runs agree within 7.3e-4 until token 248, where a router's 8th and 9th scores are one unit of f32 rounding apart and the 8th expert turns; the scalar products turn such ties too.]**
 
 ### 28.5 What follows **[reckoned from the tables]**
 
@@ -1589,7 +1589,7 @@ It is the same at 2,594 tokens (328 ms): nothing on the GPU grows with the promp
 
 * **First the host, and first what is only waste**: the text (50 ms) and the decoding of scores no group has (most of 63 to 73 ms early in a prompt, less later). Neither needs a new kernel. **[Designed, and measured on a prototype: section 29. The two are worth 172 ms a pass, with the choice itself made faster.]** Then the opens (P7b, about 32 ms).
 * **Then the choice on the device** (19.3). It is the only one of these that also lets a pass run as one submission. **[Corrected, 29.6: after section 29 it saves about 25 ms, and is not next.]**
-* **The product down** is a small change with a large share, once 28.4's last point is settled.
+* **The product down** is a small change with a large share, once 28.4's last point is settled. **[Settled and designed: section 31.]**
 * **All of it together leaves Ollama about 3 times faster.** The rest is the GPU's own 260 ms: the experts, the delta rule's tokens one after another, and the dense products.
 
 ## 29. The host's waste in a pass: the rows as bytes, and the choice made from the scores' bytes (design, 2026-12-14, written before the code; 29.2 measured on a prototype)
@@ -1773,7 +1773,7 @@ A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
 | the advice and the reads | 15 |
 | the rest of the host (the choice, the decoding, the encoding) | about 30 |
 
-* **Then the GPU's product down** (28.4, 29.6): 53 ms of the GPU's 313, the largest single saving known.
+* **Then the GPU's product down** (28.4, 29.6): 53 ms of the GPU's 313, the largest single saving known. **[Designed: section 31.]**
 
 ### 30.6 P7b as built **[measured 2026-12-15, M4 Max]**
 
@@ -1794,3 +1794,78 @@ A pass is 397 ms (191 passes in 75.9 s). Of the main thread's samples:
 * **`tests/qwen4_serve.sh`, unchanged, passes** (188 checks). The toy's table is five shards, each its own file with its own scale, so it reads a pass a shard at a time and in an order that is not the tokens'.
 * **Nine mutants, all shown:** a range read to the first token's place, a shard's last range not read, a scale read at its codes' offset, a group read from the shard before's file, every row decoded with the first row's shard scale, a count put in the wrong shard, every head decoded as the first, and the step's scale read at its codes (`tests/qwen4_serve.sh`); a short read counted whole (`tests/ranges.sh`).
 * **A difference in refusals, of a broken store only:** every row of a pass is found (`ple_where`) before any is read, and every one is read before any is decoded. A pass in which one row is past its shard and an earlier one reads short now gives the first refusal and not the second. The codes and texts are the ones there were.
+
+## 31. P9: the hyper-connections' product down in parts (design, 2026-12-15, written before the code; 31.1 and 31.2 measured on `main`)
+
+What it is for: the product down, 8,192 to 256, takes 62 ms of the GPU's 313 a pass (28.4), and cutting its columns into parts took it to about 10 in scratch kernels. 28.4 left one question before the kernel could change: why the logits moved more with it. 30.5 names it next.
+
+**The answer: a router's tie at the size of f32 rounding, turned the other way. The product is not wrong.** The same happens between today's kernel and the scalar one it replaced, and on the prompt where the answer changed, the parts take the scalar kernel's side of the first tie.
+
+### 31.1 Why the logits moved **[measured 2026-12-15: `main` at 155c038, M4 Max]**
+
+How: the standalone Metal session driven as in 22.8 (`qwen4_gpu drive-pass`), with the server's settings: passes of 128 and then tails of 16 (`PMX=matmul_mx8_mma PBX=64 GROUP=1 TB=16`). The parts are 28.4's scratch kernels in a copy of `main`'s model file, 8 parts of 32 or 64 rows. A pass answers the streams after the last layer for each of its tokens (ANS=1); a second scratch copy of each model file answers instead every layer's router scores and choices for each token of a pass. None of it is committed.
+
+* **The two runs agree until one choice turns, and that choice is a tie.** On 22.8's first 700 ids, the streams after the last layer differ by at most 7.3e-4 (of values up to 70) for tokens 1 to 247. At token 248 they differ by 0.39, and by up to 0.42 after.
+  * At token 248, layer 31, the 8th and 9th router scores are 4.77e-7 apart: one unit in the last place of an f32 near 4.5. The two runs' scores at that layer differ by up to 5.3e-6.
+  * So the 8th expert is another one, and every later layer and token follows. No choice differs before it, in 40 layers of 248 tokens. With other kernels, 22.8 saw a jump at its token 247 of the same ids; whether it is the same tie is not shown.
+* **The prompt whose first token changed** is `p40.txt` as the server reads it: 2,565 ids, taken from the server's `--trace`.
+  * `main` answers `-` (id 12), 0.050 above `*` (id 9). The parts answer `*`, 0.068 above `-`. Their logits differ by up to 0.72.
+  * The first choice that differs: token 88, layer 26. Its 8th and 9th scores are 9.5e-7 apart, and the runs' scores there differ by 5.7e-6.
+* **The control: today's kernel against the scalar one** (`PMX=matmul_mx8_pass PBX=4`, which 26.5 replaced), on the same 2,565 ids:
+  * It parts from today's kernel at the same tie, token 88 at layer 26.
+  * **The parts take the scalar kernel's side of it.** In the first pass, layer 13's router scores are 3.8e-6 from the scalar run's with the parts, and 1.2e-5 with today's kernel.
+  * The parts and the scalar kernel then part at token 500, layer 5, where the 8th and 9th scores are 4.8e-7 apart in one run and equal in the other.
+  * The scalar run answers `-`, 0.047 above `*`. Three orders of the same sums: three different tokens where a tie turns, and two different first answers. None of them is wrong.
+* **Ties of this size are common.** Of today's 102,400 choices in the 20 passes (2,560 tokens, 40 layers), the 8th and 9th scores are within 1e-6 of each other in 6, within 1e-5 in 24, within 1e-4 in 289. Runs that differ only in the order of their sums differ by 2e-6 to 1e-5 in those scores. So some choice turns every few hundred tokens: here at tokens 88, 248 and 500.
+* **64 rows a threadgroup or 32:** the same choices, all 102,400 of them.
+
+**So the logits are no test of this kernel, as 26.3 found for the f32 products.** What holds a product is its own comparison with the scalar one (26.4). On the model, what is checked is that the first choice to differ is a tie.
+
+### 31.2 Timed **[measured 2026-12-15, the server, `main` and the parts (8 parts of 64 rows) alternately, twice each]**
+
+`/api/generate`, raw, temperature 0, one new token, the load average 2.2 to 3.4. The parts are 28.4's two scratch kernels (the product, and the sum as a launch of its own):
+
+| | `main` | the parts |
+|---|---|---|
+| 28 tokens | 1.66, 1.35 s | 1.43, 1.29 |
+| 2,571 tokens | 7.10, 7.04, 7.06, 6.93 | 6.27, 6.15, 6.29, 6.23 |
+| **24,489 tokens** | **69.4, 69.0, 68.7, 68.3** | **61.2, 61.1, 61.1, 61.0** |
+
+* **The long prompt takes 11 % less time** (61.1 s against 68.9, the means): 7.8 s over 191 passes, 41 ms a pass. 28.4 reckoned 53, with its instrument on.
+* **The slowest run with the parts is faster than the fastest without**, at every length but the shortest.
+
+
+### 31.3 The design
+
+* **`tests/chx/matmul_mx8_parts.chx`** (`m`, `n`, `k`, `bm`, `sp`): `matmul_mx8_mma` with its columns cut into `sp` parts. A third axis of the grid, `h`, takes the columns `h k / sp` to `(h + 1) k / sp`, and its sums go to rows `h m` to `(h + 1) m` of `y`: `f32[sp m, n]`. The schedule is `matmul_mx8_mma`'s.
+  * Metal only, as `matmul_mx8_mma` is.
+  * A `k` that `sp` parts of tiles of 32 do not divide is refused by the checks there are: `k / sp / bk` gives rule `offset` ("8192 does not divide by ..."), as a grid that does not divide does now.
+* **`tests/chx/silu_parts.chx`** (`n`, `c`, `sp`): the activation that follows the product, taking the `sp` parts and adding them, part 0 first and then each in turn, before `silu(c s)`.
+  * It stands in for `silu_scaled` after the product, so the parts add no launch. 28.4's scratch sum was a launch of its own (0.006 ms, 80 a pass).
+  * The sum's order is fixed: the same on every run.
+* **`models/qwen4_step.model`**: a constant `PSP`, the parts, 1 by default. `phyper` takes it.
+  * With `PSP` 1 a model expands to the same session as before: the toy, a pass of 16, the tails, and every session not given it.
+  * With `PSP` > 1, a pass's `Q${PB}H${h}d` is `matmul_mx8_parts` with `sp=PSP` and `bm=PBX`, and its `Q${PB}H${h}a` is `silu_parts`.
+  * The phase `tail` gives `PSP` 1: its 16 rows go on using the scalar products.
+* **`scripts/qwen4-serve`**: `READ` adds `PSP=8`. `--pass 16` stays as it is.
+* **8 parts of 64 rows**, from 28.4's table: 9.7 ms a pass. 4 parts took 16.8 ms, and 32 rows 11.4.
+* **The product down alone.** It is the only MXFP8 product of a pass with 256 outputs and 8,192 columns: 16 threadgroups. The others have 2,048 outputs or more, so 64 threadgroups or more, or 256 columns.
+
+### 31.4 What it is not
+
+* **Not a change to the steps or the tails**: their products are the scalar ones, of 1 and 16 rows.
+* **Not for CUDA or HIP**, as `matmul_mx8_mma` is not.
+* **Not a guard against ties.** A prompt that ends near one may be answered otherwise than today, as with P8b1 and with 22.8's kernels. 31.1 is why that is not an error.
+* **Not the router's product** (`matmul_rows_pass`, f32, 256 outputs, part of 28.4's 5.6 ms). It may be cut the same way later; it is not measured here.
+
+### 31.5 Tests and measures
+
+* **`tests/qwen4_dense.sh`** grows, on the interpreter in the gate and on the Metal device by hand:
+  * `matmul_mx8_parts` and then `silu_parts` answer what `matmul_mx8_pass` and then `silu_scaled` do, within 1e-5 of the largest value. At its two sizes, with `sp` 2 at 64 columns and 4 at 128, and at a third, 64 rows by 64 by 512 with `sp` 8.
+  * Five mutants, on the interpreter: a part's columns read from part 0, a part's scales read from part 0, every part written over part 0, the last part left out of the sum, and part 0 added twice.
+* **Cases and goldens** for both kernels in `tests/cases.txt`, as `matmul_mx8_mma`'s two are; and their lines in `scripts/metal-kernels.sh`.
+* **The model with `PSP` 1 is unchanged**: `tests/qwen4_step.sh` and `tests/qwen4_serve.sh` run its sessions as they are.
+* **On the real model, by hand:** 31.1's comparison again, with the built kernels.
+  * The first choice to differ from today's kernel, and the first to differ from the scalar one, must each be a tie: the 8th and 9th scores within 1e-5.
+  * Before that, on 22.8's 700 ids, the streams after the last layer must agree with today's within 31.1's 7.3e-4.
+* **Done when** those hold and the long prompt is read at least 9 % faster than with `main`, in alternating runs, with the slowest run with the parts faster than the fastest without.
