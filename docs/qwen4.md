@@ -1834,7 +1834,6 @@ How: the standalone Metal session driven as in 22.8 (`qwen4_gpu drive-pass`), wi
 * **The long prompt takes 11 % less time** (61.1 s against 68.9, the means): 7.8 s over 191 passes, 41 ms a pass. 28.4 reckoned 53, with its instrument on.
 * **The slowest run with the parts is faster than the fastest without**, at every length but the shortest.
 
-
 ### 31.3 The design
 
 * **`tests/chx/matmul_mx8_parts.chx`** (`m`, `n`, `k`, `bm`, `sp`): `matmul_mx8_mma` with its columns cut into `sp` parts. A third axis of the grid, `h`, takes the columns `h k / sp` to `(h + 1) k / sp`, and its sums go to rows `h m` to `(h + 1) m` of `y`: `f32[sp m, n]`. The schedule is `matmul_mx8_mma`'s.
