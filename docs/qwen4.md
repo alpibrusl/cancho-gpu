@@ -807,6 +807,8 @@ That is **65 µs a launch hot and 76 µs cold**, about 124 GB/s cold, a quarter 
 | 256 | 2,048 | 256 | 8.0 |
 | 512 | 4,096 | 256 | 16 |
 
+**[Measured 2026-12-17, `docs/qwen4-experts.md` 34.2: the choices are not uniform. On the prompt of 24,512 a pass of 128 chooses 123 distinct experts a layer on average, not 252.]**
+
 So grouping pays at passes of about 256, and is worth little at 16 or 64. **The design is two things: passes of 256, and the experts grouped in them.**
 
 ### 22.2 Passes of 256
@@ -1943,8 +1945,8 @@ What it is for: 28's tables were taken before P7b, section 29 and P9, and 32 lef
 | | ms a pass | on the matrix unit |
 |---|---|---|
 | **the experts and the shared MLP** | **about 90** | |
-| the grouped gate and up (`expert_gu_grp`, NVFP4) | 46.4 | no |
-| the grouped down (`expert_down_grp`) | 21.9 | no |
+| the grouped gate and up (`expert_gu_grp`, NVFP4) | 46.4 | yes, in registers (`frag 4`) **[corrected 2026-12-17: "no" was wrong; `docs/qwen4-experts.md` 34.1]** |
+| the grouped down (`expert_down_grp`) | 21.9 | yes, in registers (`frag 4`) |
 | the shared MLP, the activation, the router and the arranging | 22 | the shared products, yes |
 | **the gated-delta layers** (30) | **about 80** | |
 | the state, `delta_step1_r`, one token after another | 34.5 | no |
@@ -1964,7 +1966,7 @@ What it is for: 28's tables were taken before P7b, section 29 and P9, and 32 lef
 
 ### 33.5 What follows **[reckoned from the tables; each is a design of its own]**
 
-* **The experts on the matrix unit.** 68 ms a pass, and the grouping already puts 8 rows of one expert together, the matrix unit's tile. P8b1 took the dense products from 3.54 to 1.24 ms (26.3). Half of the 68 is a plausible saving, not a measured one.
+* **The experts on the matrix unit.** 68 ms a pass, and the grouping already puts 8 rows of one expert together, the matrix unit's tile. P8b1 took the dense products from 3.54 to 1.24 ms (26.3). Half of the 68 is a plausible saving, not a measured one. **[Corrected 2026-12-17: they are on the matrix unit already. What their 68 ms goes to is chunks past the last expert, 43 % of the grid, which cost what real ones do: about 30 ms a pass, measured and designed in `docs/qwen4-experts.md`, section 34.]**
 * **The delta rule a chunk at a time.** 34.5 ms, a token after another. The chunked form of the gated delta rule turns most of it into products of the pass's rows. The largest design here.
 * **The full layers' product in, on the matrix unit.** 17 ms, f32 weights read by a scalar kernel. The gated-delta layers' product of the same shape on the matrix unit takes about 0.6 ms against 1.7: about 11 ms a pass, and 1 ms a step with the weights as half the bytes. **[open]** BF16 is not f16: whether the three matrices' values fit f16 is to be checked before it is designed.
 * **The choice on the device (P6b):** about 20 ms on long prompts.
