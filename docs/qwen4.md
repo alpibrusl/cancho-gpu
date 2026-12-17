@@ -1917,3 +1917,56 @@ Raw greedy prompts, each with a first line of its own so that nothing is cached,
 * Ollama generated at 88 to 105 tokens a second in 26.1's quieter round and 78 to 84 in its busier one; 73 to 85 here, under more load. That is the load, not shown to be anything else **[reckoned]**.
 * **Since 26.1** the long prompt went from 164.3 s to 59.9 (149 to 409 tokens a second): Ollama was 9.7 times as fast then and 3.6 now. Generating has not changed (44 to 46 a second): P7 to P9 were all about reading a prompt.
 * 28.5 reckoned that all of its steps together would leave Ollama about 3 times as fast at reading. The rest is the GPU's own time in a pass (28.5's last point).
+
+## 33. Where a pass and a step go now (measured 2026-12-16, after P9; no code changed)
+
+What it is for: 28's tables were taken before P7b, section 29 and P9, and 32 left Ollama 3.6 times as fast at reading a prompt and 1.7 at generating. This is 28.1's method again on `main` (096e7c3), with the generating step added, to say what is next.
+
+### 33.1 How it was measured
+
+28.1's scratch shim, applied as it was to today's `shim/canchogpu-metal.mm` and linked with `main`'s server: `CANCHOGPU_PROFILE=1` writes each wait's clocks and the GPU time of its buffer; `=3` ends a command buffer at each barrier and times each set of launches. Not committed. Section 32's prompts: 2,593, 24,512 and an answer of 257 tokens to 52. The load average was 1.1 to 3.4. Unprofiled, the long prompt took 60.6 to 60.9 s and the answer 5.8 to 6.2 s, as in 32; with `=3` 61.8 s.
+
+### 33.2 A pass **[measured: the prompt of 24,513, 190 passes]**
+
+| passes | wall | the GPU | the host before the first launch | the host at the choices |
+|---|---|---|---|---|
+| 2 to 33 | 298 ms | 270 | 17 | 6 |
+| 66 to 97 | 317 | 271 | 21 | 20 |
+| 162 to 191 | 328 | 272 | 20 | 31 |
+| **all** | **315** | **271** | **20** | **20** |
+
+* **The host is 40 ms of 315**, against 28.2's 170 to 260: sections 29 and 30 took most of it. What is left grows with the position, at the choices, from 6 to 31 ms: the choice on the device (P6b, 19.3) is worth about 20 ms on the long prompt, as 29.6 reckoned 25.
+* **The GPU is 271 ms**, against 28.4's 313 less P9's 53 reckoned **[260 reckoned, 271 measured]**.
+
+### 33.3 The GPU in a pass **[measured, `=3`: 274 ms, about 1 % over the plain buffers]**
+
+| | ms a pass | on the matrix unit |
+|---|---|---|
+| **the experts and the shared MLP** | **about 90** | |
+| the grouped gate and up (`expert_gu_grp`, NVFP4) | 46.4 | no |
+| the grouped down (`expert_down_grp`) | 21.9 | no |
+| the shared MLP, the activation, the router and the arranging | 22 | the shared products, yes |
+| **the gated-delta layers** (30) | **about 80** | |
+| the state, `delta_step1_r`, one token after another | 34.5 | no |
+| the products in (29.5) and out (17.0, with the full layers' out) | 46 | yes |
+| **the full-attention layers** (10) | **about 58** | |
+| the f32 product in (`matmul_rows_pass`, 8,192 outputs: the BF16 query, key and value held as f32) | 17.0 | no |
+| the attention's values and scores over the indexer's choice (`attention_pvl_pxg`, `attention_scores_pxs`) | 29.1 | no |
+| the indexer's scores | 6.5 | no |
+| **the hyper-connections** (80) | **39** | |
+| the mixing, `hc_mix4_b` with its f16 products | 18.8 | no |
+| the product down in parts (P9) and up | 16.3 | yes |
+
+### 33.4 A step **[measured: 234 steps of the answer, `=1` and `=3`]**
+
+* **22.7 ms a step: the GPU 18.8, twelve waits 2.3 (0.2 ms each past the GPU's own time), encoding 0.9.** Ollama takes 11.8 to 13.7 for everything (32).
+* **The GPU's 18.8** is products of one row, each bound by the bytes it reads: the experts 3.2 ms, the hyper-connections' products 2.2 and mixing 1.0, the gated-delta products 1.8, the full layers' f32 product in 1.4, the head 1.1, the rest small kernels each under 0.7.
+
+### 33.5 What follows **[reckoned from the tables; each is a design of its own]**
+
+* **The experts on the matrix unit.** 68 ms a pass, and the grouping already puts 8 rows of one expert together, the matrix unit's tile. P8b1 took the dense products from 3.54 to 1.24 ms (26.3). Half of the 68 is a plausible saving, not a measured one.
+* **The delta rule a chunk at a time.** 34.5 ms, a token after another. The chunked form of the gated delta rule turns most of it into products of the pass's rows. The largest design here.
+* **The full layers' product in, on the matrix unit.** 17 ms, f32 weights read by a scalar kernel. The gated-delta layers' product of the same shape on the matrix unit takes about 0.6 ms against 1.7: about 11 ms a pass, and 1 ms a step with the weights as half the bytes. **[open]** BF16 is not f16: whether the three matrices' values fit f16 is to be checked before it is designed.
+* **The choice on the device (P6b):** about 20 ms on long prompts.
+* **All four would make a pass about 225 ms, 570 tokens a second** **[reckoned]**. Ollama reads 1,455 (32): what remains is the attention over the indexer's choice, the mixing, and how close each kernel is to its floor.
+* **For a step:** one command buffer and not twelve (2 ms), the product in above (1 ms); then the drafts of the model's MTP head (P5, 16), which are how Qwen3.8 came to Ollama's tokens a second.
