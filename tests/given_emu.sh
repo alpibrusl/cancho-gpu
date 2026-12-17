@@ -9,6 +9,8 @@
 #  4. expert8_gu_fp4.chx, expert8_down_fp4.chx (docs/qwen4.md section 16, P1): Qwen4's eight experts picked out of twelve NVFP4 experts, every one other codes, scales and row scales.
 #  5. matvec_mx8_rows.chx (docs/qwen4.md section 16, P2) and matmul_mx8_pass.chx (section 17, P4a): MXFP8, every E4M3 code that is a number twice, block scales from 2^-5 to 2^-17, against the interpreter and awk's own decode.
 #  6. moe_group_rows.chx (docs/qwen4.md section 26.6): rows stored at places the kernel reads, which must be distinct; two tokens at one place are a race the emulator names.
+#  7. expert_gu_grp.chx, expert_down_grp.chx (docs/qwen4-experts.md section 34, P10): chunks whose expert is past the end (`else skip`) write nothing, their rows left zeros, and a
+#     mutant without `else skip` writes there.
 # CUDA's emulator, then HIP's. Needs scripts/build-emu.sh and scripts/build-device.sh.
 set -u
 cd "$(dirname "$0")/.."
@@ -136,6 +138,20 @@ for be in cuda hip; do
   awk 'BEGIN { for (i = 0; i < 32; i++) printf "%d ", (i == 31 ? 5 : (i * 23 + 5) % 64); print "" }' > "$T/pl.txt"
   dev $be tests/chx/moe_group_rows.chx r=4 c=8 n=32 --in pl "$T/pl.txt" --in x "$T/gx.txt" --out y
   if grep -q 'emu-race' "$T/out.txt"; then echo "ok   $be: and one place given to two tokens is found as a race"; else echo "FAIL $be: two tokens at one place were not found: $(head -c 300 "$T/out.txt")"; fail=1; fi
+  # --- 7. the grouped experts with chunks 1 and 3 past the end (6 of 6, 7.5 of 6; 12 of 12, 20 of 12): those rows are left as they were, zeros
+  nums 2048 7 23 16 > "$T/cx.txt"; echo "5 6 2 7.5" > "$T/exg.txt"; echo "11 12 2 20" > "$T/exd.txt"
+  GG="--in x $T/cx.txt --in q $T/fq.txt --in s $T/fs.txt --in g $T/fg.txt"
+  sed 's/ else skip$//' tests/chx/expert_gu_grp.chx > "$T/gu_noskip.chx"; sed 's/ else skip$//' tests/chx/expert_down_grp.chx > "$T/down_noskip.chx"
+  for k in gu down; do
+    if [ $k = gu ]; then a="n=32 k=64 ne=6 --in ex $T/exg.txt"; else a="n=32 k=64 ne=12 --in ex $T/exd.txt"; fi
+    # shellcheck disable=SC2086
+    dev $be tests/chx/expert_${k}_grp.chx c=4 $a $GG --out y
+    agrees "$be: expert_${k}_grp with chunks past the end is the interpreter's" 0.00001
+    if tail -1 "$T/out.txt" | awk '{ z = 0; w = 0; for (i = 1; i <= NF; i++) { j = int((i - 1) / 256); if (j % 2 == 1 && $i != 0) z++; if (j % 2 == 0 && $i != 0) w++ } exit !(NF == 1024 && z == 0 && w > 0) }'; then echo "ok   $be: and its chunks past the end are left zeros"; else echo "FAIL $be: expert_${k}_grp wrote a chunk past the end: $(tail -1 "$T/out.txt" | cut -c1-200)"; fail=1; fi
+    # shellcheck disable=SC2086
+    dev $be "$T/${k}_noskip.chx" c=4 $a $GG --out y
+    if tail -1 "$T/out.txt" | awk '{ z = 0; for (i = 257; i <= 512; i++) if ($i != 0) z++; exit !(NF == 1024 && z > 0) }'; then echo "ok   $be: and without \`else skip\` (a mutant) expert_${k}_grp writes there"; else echo "FAIL $be: the mutant of expert_${k}_grp without \`else skip\` was not killed"; fail=1; fi
+  done
 done
 if [ $fail -ne 0 ]; then echo "FAIL given_emu"; exit 1; fi
 echo "given_emu: ok"

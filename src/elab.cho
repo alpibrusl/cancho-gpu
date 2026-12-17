@@ -978,7 +978,7 @@ pub fn build[&m, &t](m: &!m [int], t: &!t [byte], algo: int, vals: int, chunk: i
             if prm < 0 {
                 return bad(m, t, "scope", text.f2(m, t, "`pick $`: `$` is not a parameter", m[s + 1], m[s + 3]));
             }
-            mem.push(m, idx, mem.rec2(m, m[s + 1], ir.pick(m, t, b, n, prm, el)));
+            mem.push(m, idx, mem.rec2(m, m[s + 1], ir.pick(m, t, b, n, prm, el, m[s + 5] == 1)));
         } else {
             let cx = cx_new(m, vals, idx, spaces);
             let r = lower_block(m, t, st, env, cx, mem.of1(m, s));

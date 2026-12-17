@@ -47,6 +47,7 @@ extern "C" __global__ void expert_gu_grp_352_512_2048_256_32(
     const uint tid = threadIdx.x;
     const uint gid = blockIdx.x, gid2 = blockIdx.y;
     __shared__ float scratch[256];
+    if (float(p4_ex[(uint)(0 + 1 * gid2)]) >= 256.0f) return;
     const uint pk0 = (uint)fmin(fmax(float(p4_ex[(uint)(0 + 1 * gid2)]), 0.0f), 255.0f);
     __syncthreads();
     {

@@ -834,12 +834,16 @@ fn first_four[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], at: int,
 // Run `prog` over the tensors `globals` (from `inputs`), in place.
 // Answers 0, or -1.
 // An instance's picked indices: each the number its parameter holds at the instance's element, as a whole number held to its extent (under 0 or no number is 0).
+// Answers 1 when a pick with `else skip` read its extent or more, and the instance runs nothing (docs/qwen4-experts.md section 34.5), else 0.
 fn picks[&m, &f](m: &!m [int], fm: &!f [float], it: int, prog: int, globals: int) -> [] int {
     let ps = ir.p_picks(m, prog);
     var pk = 0;
     while pk < mem.size(m, ps) {
         let pr = mem.get(m, ps, pk);
         let v = fm[m[mem.get(m, globals, m[pr + 2]) + 2] + eval(m, it, m[pr + 3])];
+        if m[pr + 4] == 1 && v >= float_of(m[pr + 1]) {
+            return 1;
+        }
         var at = 0;
         if v >= float_of(m[pr + 1] - 1) {
             at = m[pr + 1] - 1;
@@ -874,14 +878,14 @@ pub fn execute[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], prog: i
                 if pid >= 0 {
                     put(m, it, pid, 2, g);
                 }
-                picks(m, fm, it, prog, globals);
+                let skipped = picks(m, fm, it, prog, globals) == 1;
                 // Every instance's tiles are dead once it ends: give the
                 // memory back, so a large grid runs in the space of one.
                 let mark = m[mem.float_slot()];
                 // The records of its tiles too (an instance binds every name anew): without this a grid of many
                 // instances of a long body ran the pool out, which is a trap (delta_step16 at one row a tile).
                 let imark = m[mem.top_slot()];
-                if block(m, t, fm, it, ir.p_body(m, prog)) < 0 {
+                if !skipped && block(m, t, fm, it, ir.p_body(m, prog)) < 0 {
                     return 0 - 1;
                 }
                 m[mem.float_slot()] = mark;

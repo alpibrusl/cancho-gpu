@@ -10,7 +10,7 @@ algo expert_gu_grp(c, n, k, ne)
   tile bn
 {
   grid i over n / bn, j over c
-  pick e under ne from ex[j]
+  pick e under ne from ex[j] else skip
   let xt = load x[j * 8, 0 ; 8, k]
   let a = load q[e * 2 * n + i * bn, 0 ; bn, k / 2]
   let b = load s[e * 2 * n + i * bn, 0 ; bn, k / 16]

@@ -1,0 +1,14 @@
+// RULE syntax
+// ARGS n=4
+// after `pick ... else` only `skip` may follow (docs/qwen4-experts.md section 34.5)
+algo k(n)
+  in  w:   f32[8 * n, 4]
+  in  sel: f32[2]
+  out y:   f32[n, 4]
+{
+  grid j over 2
+  pick e under 8 from sel[j] else zero
+  let a = load w[e * n, 0 ; n, 4]
+  store a -> y
+}
+schedule k for nvidia-ada { threads 32 }

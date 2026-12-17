@@ -2,7 +2,8 @@
 # tests/qwen4_group.sh [session binary] -- a pass's experts grouped (docs/qwen4.md section 26.6): on the CPU session (the gate) or, given its binary, on the Metal session (by hand), the
 # eight kernels after a router's logits for 32 tokens and 64 experts. The places and the chunks' experts are awk's own arrangement of the choices, exactly; each token's row is what
 # expert8_gu_fp4_b.chx and expert8_down_fp4_b.chx answer for that token, to 1e-5 of the largest value. Two sets of choices: spread over the experts; and one where experts are taken by
-# 8, 9, 16, 24 and all 32 tokens, the edges of a chunk. Then mutants, each of which must run and answer something else.
+# 8, 9, 16, 24 and all 32 tokens, the edges of a chunk. The chunks past the end leave their rows untouched (docs/qwen4-experts.md section 34). Then mutants, each of which must run
+# and answer something else.
 set -u
 cd "$(dirname "$0")/.."
 B="${1:-build/cancho-gpu-session}"
@@ -53,6 +54,36 @@ verdict() { # the choices' name: ok, or the first thing that differs
 for c in spread edges; do
   session $c "$CHX"; r=$(verdict $c)
   if [ "$r" = ok ]; then echo "ok   $c: the choices' places, the chunks' experts and each token's row"; else echo "FAIL $c: $r $(head -c 300 "$T/err.txt")"; fail=1; fi
+done
+# the chunks past the end (docs/qwen4-experts.md section 34, P10): moe_group_expert names them NE, and the grouped products, `else skip`, leave their rows as they were, zeros on
+# this session. Their own rows given, every one not zero (in the pass above a chunk past the end has rows of zeros, whose products are zeros anyway), so a chunk that ran shows.
+awk -v n=$((GC * 8 * D)) 'BEGIN { for (i = 0; i < n; i++) printf "%s ", 0.25 + (i * 7 % 13) / 16; print "" }' > "$T/xg.txt"
+awk -v n=$((GC * 8 * EH)) 'BEGIN { for (i = 0; i < n; i++) printf "%s ", 0.25 + (i * 5 % 11) / 16; print "" }' > "$T/xd.txt"
+skipped() { # the kernels' directory: ok, or the first thing that differs
+  awk -v n=$NE '{ for (e = 0; e < n; e++) l[e] = -3 - (e * 7 % n) / 64; for (i = 1; i <= 8; i++) l[$i] = 2 - i / 8; for (e = 0; e < n; e++) printf "%s ", l[e] } END { print "" }' "$T/edges.sel" > "$T/lg.txt"
+  { echo "program rk $1/moe_rank_b.chx r=$R nq=1"; echo "resident rk.yc $T/lg.txt"; echo "resident rk.yr $T/lg.txt"; echo "resident rk.ic $T/ar.txt"; echo "resident rk.ir $T/ar.txt"
+    echo "program gc $1/moe_group_chunks.chx r=$R n=$NE"; echo "link rk.cnt -> gc.cnt"; echo "resident gc.ar $T/ar.txt"
+    echo "program gf $1/moe_group_first.chx n=$NE"; echo "link gc.ch -> gf.ch"; echo "resident gf.ar $T/ar.txt"
+    echo "program gx $1/moe_group_expert.chx c16=$((GC / 16)) n=$NE"; echo "link gf.end -> gx.end"; echo "resident gx.ar $T/ar.txt"; echo "resident gx.ac $T/ar.txt"
+    echo "program eg $1/expert_gu_grp.chx c=$GC n=$EH k=$D ne=$NE"; echo "resident eg.x $T/xg.txt"; echo "resident eg.q $T/gq.txt"; echo "resident eg.s $T/gs.txt"; echo "resident eg.g $T/gg.txt"; echo "link gx.ex -> eg.ex"
+    echo "program ed $1/expert_down_grp.chx c=$GC n=$D k=$EH ne=$NE"; echo "resident ed.x $T/xd.txt"; echo "resident ed.q $T/dq.txt"; echo "resident ed.s $T/ds.txt"; echo "resident ed.g $T/dg.txt"; echo "link gx.ex -> ed.ex"
+    echo "steps"; echo "answer gx.ex"; echo "answer eg.y"; echo "answer ed.y"; } > "$T/k.session"
+  echo 1 | "$B" "$T/k.session" 2> "$T/err.txt" | tr -s ' \n' '\n\n' | grep -v '^$' | awk -v NE=$NE -v D=$D -v EH=$EH -v GC=$GC '{ a[m++] = $1 }
+    END { if (m != GC + GC * 8 * EH + GC * 8 * D) { print "no answer: " m " values"; exit }
+      for (j = 0; j < GC; j++) { past = a[j] + 0 >= NE; if (past) np++
+        for (w = 0; w < 2; w++) { if (w == 0) { o = GC + j * 8 * EH; n = 8 * EH; k = "gate-and-up" } else { o = GC + GC * 8 * EH + j * 8 * D; n = 8 * D; k = "down" }
+          z = 0; for (i = 0; i < n; i++) if (a[o + i] + 0 != 0) z++
+          if (past && z > 0) { print "chunk " j " is past the end and its " k " rows hold " z " numbers"; exit }
+          if (!past && z == 0) { print "chunk " j " is expert " a[j] " and its " k " rows are zeros"; exit } } }
+      if (np == 0 || np == GC) { print "no answer: " np " of " GC " chunks past the end"; exit }
+      print "ok" }'
+}
+r=$(skipped "$CHX")
+if [ "$r" = ok ]; then echo "ok   the chunks past the end leave their rows zeros, the others do not"; else echo "FAIL the chunks past the end: $r $(head -c 300 "$T/err.txt")"; fail=1; fi
+for k in gu down; do
+  rm -rf "$T/chx"; mkdir "$T/chx"; cp tests/chx/moe_*.chx tests/chx/expert_*_grp.chx "$T/chx/"; sed 's/ else skip$//' "tests/chx/expert_${k}_grp.chx" > "$T/chx/expert_${k}_grp.chx"
+  r=$(skipped "$T/chx")
+  case "$r" in *"past the end and its"*) echo "ok   the mutant is killed: expert_${k}_grp without \`else skip\` ($r)" ;; *) echo "FAIL the mutant survives or did not run: expert_${k}_grp without \`else skip\`: $r"; fail=1 ;; esac
 done
 mutant() { # name, the kernel, the text, what replaces it
   rm -rf "$T/chx"; mkdir "$T/chx"; cp tests/chx/moe_*.chx tests/chx/expert_*_grp.chx "$T/chx/"; sed "s|$3|$4|" "tests/chx/$2.chx" > "$T/chx/$2.chx"
