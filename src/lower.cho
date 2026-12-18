@@ -1131,6 +1131,12 @@ pub fn lower[&m, &t](m: &!m [int], t: &!t [byte], prog: int, tg: int, d: int, th
         if el < 0 {
             return 0 - 1;
         }
+        // `else skip`: every thread of the instance reads the same number, and the instance is one threadgroup or block with the body (and its barriers) still ahead,
+        // so it returns whole, writing nothing (docs/qwen4-experts.md section 34.5)
+        if m[pr + 4] == 1 {
+            let sl = mem.of4(m, n(m, t, m[pr + 2]), ir.param_name(m, prm), el, n(m, t, m[pr + 1]));
+            gen.line(m, t, g, text.fmt(m, t, "if (float(p$_$[$]) >= $.0f) return;", sl));
+        }
         let l = mem.of5(m, pname, n(m, t, m[pr + 2]), ir.param_name(m, prm), el, n(m, t, m[pr + 1] - 1));
         gen.line(m, t, g, text.fmt(m, t, "const uint $ = (uint)fmin(fmax(float(p$_$[$]), 0.0f), $.0f);", l));
         gen.set_loc(m, g, m[pr], gen.mk_loc(m, gen.l_index(), pname, 0, 0));

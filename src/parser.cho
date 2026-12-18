@@ -614,7 +614,16 @@ fn block[&m, &t](m: &!m [int], t: &!t [byte], p: int) -> [] int {
             if el < 0 || want_punct(m, t, p, "]") < 0 {
                 return 0 - 1;
             }
-            mem.push(m, body, node(m, kinds.s_pick(), name, ext, prm, el, 0));
+            // `else skip`: an instance whose number is its extent or more runs nothing (docs/qwen4-experts.md section 34.5)
+            var skip = 0;
+            if eat_kw(m, t, p, "else") {
+                if !eat_kw(m, t, p, "skip") {
+                    let at = here(m, t, p);
+                    return err.fail(m, t, "syntax", text.f2(m, t, "$: after `pick $ ... else` only `skip` may follow", at, name));
+                }
+                skip = 1;
+            }
+            mem.push(m, body, node(m, kinds.s_pick(), name, ext, prm, el, skip));
         } else if eat_kw(m, t, p, "yield") {
             let ys = mem.list(m);
             var going = true;

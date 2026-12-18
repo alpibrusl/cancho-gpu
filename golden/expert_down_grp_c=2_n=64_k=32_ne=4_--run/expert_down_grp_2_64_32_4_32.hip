@@ -47,6 +47,7 @@ extern "C" __global__ void expert_down_grp_2_64_32_4_32(
     const uint tid = threadIdx.x;
     const uint gid = blockIdx.x, gid2 = blockIdx.y;
     __shared__ float scratch[256];
+    if (float(p4_ex[(uint)(0 + 1 * gid2)]) >= 4.0f) return;
     const uint pk0 = (uint)fmin(fmax(float(p4_ex[(uint)(0 + 1 * gid2)]), 0.0f), 3.0f);
     __syncthreads();
     {

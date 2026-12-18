@@ -1,4 +1,4 @@
-# Qwen4's experts in a pass: a chunk with no expert does nothing (design, 2026-12-17, written before the code; 34.1 to 34.4 measured on a prototype)
+# Qwen4's experts in a pass: a chunk with no expert does nothing (design, 2026-12-17, written before the code; 34.1 to 34.4 measured on a prototype; built, 34.9)
 
 This continues `docs/qwen4.md`, which is at its 2,000-line ceiling; its numbering goes on here, from section 34. The marks are that document's: **[read]**, **[measured]** (one Apple M4 Max with 64 GB), **[reckoned]**, **[open]**.
 
@@ -87,6 +87,23 @@ pick e under ne from ex[j] else skip
 ### 34.8 Tests and measures
 
 * **The language:** a case of each kernel with `else skip` and chunks past the end, its golden and the interpreter's `--run` summary; `tests/given_emu.sh` runs it on both emulators against the interpreter; refusals for `else` followed by anything but `skip` (`syntax`).
-* **`tests/qwen4_group.sh`:** the chunks past the end leave the gate-and-up's and the down product's rows untouched: on the CPU session, where they start as zeros, they are zeros. A mutant without `else skip` writes expert 255's product there and must be killed. The places, the chunks' experts and each token's row hold as now.
+* **`tests/qwen4_group.sh`:** the chunks past the end leave the gate-and-up's and the down product's rows untouched: on the CPU session, where they start as zeros, they are zeros. A mutant without `else skip` writes expert 255's product there and must be killed. [Corrected 2026-12-17, when built: in the pass of this test a chunk past the end has rows of zeros, `moe_group_rows` writing none there, and the products of rows of zeros are zeros, so that mutant would survive. The check is a session of its own instead: the chunk table from `moe_group_*` as in the pass, and the two products' own rows given, none zero (34.9).] The places, the chunks' experts and each token's row hold as now.
 * **The real model:** the greedy answer of 257 tokens and the logits after 700 ids at passes of 128 are what `main` gives, bit for bit: no product that is read changes.
 * **Done when** those hold and the prompt of 24,512 is read at least 7 % faster than on `main`, in alternating runs.
+
+### 34.9 Built **[measured, 2026-12-17]**
+
+* **The language:** `src/parser.cho` takes `else skip` after a pick's element, and refuses anything else after `else` (rule `syntax`, `tests/reject/syntax-pick-else.chx`). A pick's record in `src/ir.cho` carries the flag. `src/interp.cho` runs nothing for an instance whose number is its extent or more. `src/lower.cho` writes `if (float(...) >= N.0f) return;` before the pick's constant, ahead of the body and its first barrier, for Metal, CUDA and HIP alike. The goldens change by that one line in each of the twelve files of the four expert cases, and nowhere else (851 of 855 cases agreed before they were recorded again).
+* **`tests/given_emu.sh`, part 7:** both kernels, with chunks 1 and 3 of 4 past the end (6 and 7.5 of 6 experts, 12 and 20 of 12), on CUDA's and HIP's emulators. Each is the interpreter's to 1e-5 of the peak, its chunks past the end are zeros and the others are not. A copy without `else skip` writes there, so the mutant is killed.
+* **`tests/qwen4_group.sh`:** 34.8's check as corrected. Of the 96 chunks of the edges case, those past the end leave both products' rows zeros and the rest do not. Each kernel without `else skip` is killed (chunk 67's 256 and 512 numbers). Its other checks and mutants hold as before. All of it passes on the CPU session (the gate) and on the Metal session (by hand).
+* **The real model:** the logits after 700 ids of section 32's prompt of 2,565, at the server's settings (passes of 128 and then tails of 16), are `main`'s bytes: 5,322,475 bytes of them, and the new id 220 in both.
+* **The server**, `main` (its code is 096e7c3's) and P10 in turn, three times each, the load average 0.2 to 1.2:
+
+| | `main` | P10 |
+|---|---|---|
+| the prompt of 24,508 to 24,511, six runs | 60.41 to 60.71 s, mean 60.52, **405 tokens a second** | 54.80 to 55.40 s, mean 55.12, **445** |
+| the prompt of 2,589 to 2,592, six runs | 6.18 to 6.39 s, mean 6.32 | 5.70 to 5.88 s, mean 5.83 |
+| an answer of 257 to 23, three runs | 6.10 s each | 5.71, 6.10, 6.11 s |
+
+* **The long prompt takes 8.9 % less time**, the slowest run of P10 is faster than the fastest of `main`, and the mid prompt takes 7.7 % less. This is 34.4's prototype to within the noise, and it meets 34.8's 7 %. Generating does not change, as 34.4 said.
+* **All six 257-token answers are the same bytes** (`e6b256e8b21609548b1dbd464d27f5bf`), the same as 34.4's.

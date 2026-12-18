@@ -34,6 +34,7 @@ kernel void expert_gu_grp_2_32_64_4_32(
 {
     const uint gid = tgpos.x, gid2 = tgpos.y;
     threadgroup float scratch[256];
+    if (float(p4_ex[(uint)(0 + 1 * gid2)]) >= 4.0f) return;
     const uint pk0 = (uint)fmin(fmax(float(p4_ex[(uint)(0 + 1 * gid2)]), 0.0f), 3.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
