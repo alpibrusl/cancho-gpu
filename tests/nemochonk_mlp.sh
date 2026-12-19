@@ -66,7 +66,8 @@ want() {
   function relu2(X, n,   i, t) { for (i = 0; i < n; i++) { t = 16 * th(X[i] / 16); X[i] = t > 0 ? t * t : 0 } }
   function th(x,   e) { if (x > 20) return 1; if (x < -20) return -1; e = exp(2 * x); return (e - 1) / (e + 1) }
   function rms(X, n, Wn, Y,   i, s) { s = 0; for (i = 0; i < n; i++) s += X[i] * X[i]; s = 1 / sqrt(s / n + 1e-5); for (i = 0; i < n; i++) Y[i] = X[i] * s * Wn[i] }
-  function rd(H, rn, nn, Y,   R, Wn, S, i) { dec(rn, R); dec(nn, Wn); for (i = 0; i < D; i++) S[i] = R[0] * H[i] + R[1] * H[D + i] + R[2] * H[2 * D + i]; rms(S, D, Wn, Y) }
+  function rd(H, rn, nn, Y,   i) { # through globals, cleared: gawk took the local arrays of a second call, handed on to dec, for scalars
+    delete RDR; delete RDW; delete RDS; dec(rn, RDR); dec(nn, RDW); for (i = 0; i < D; i++) RDS[i] = RDR[0] * H[i] + RDR[1] * H[D + i] + RDR[2] * H[2 * D + i]; rms(RDS, D, RDW, Y) }
   BEGIN {
     split("0 1 2 3 4 6 8 12 0 -1 -2 -3 -4 -6 -8 -12", KV, " ")
     while ((getline line < (T "/toy.bytes")) > 0) B[NB++] = line + 0
