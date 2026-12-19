@@ -160,6 +160,12 @@ matvec_q4_rows n=2560 k=512
 dq_q2k n=4096 k=768 bn=8 bk=256
 matvec_q2k_rows n=4096 k=768
 matvec_q2k_rows n=768 k=4096
+nc_read n=3072 eps=0.00001
+nc_write n=3072 bn=256
+relu2c n=4096
+sig_add n=512
+moe_wnorm k=10 sc=3.16
+matvec_mx4_rows n=768 k=4096
 moe_rank nq=6
 moe_pick n=384 k=6
 axpy_slot n=2560 bn=256 k=6 j=5

@@ -1,0 +1,32 @@
+// NemoChonk's read of its three streams (docs/nemochonk.md section 11): rmsnorm(r0 h0 + r1 h1 + r2 h2) * w, llama.cpp's `read` (the streams' weighted sum, then an RMS norm of eps over the
+// row and its weights). One row, n wide, a threadgroup.
+algo nc_read(n, eps)
+  in  h: f32[3, n]
+  in  r: f32[1, 3]
+  in  w: f32[1, n]
+  out y: f32[1, n]
+{
+  let h0 = load h[0, 0 ; 1, n]
+  let h1 = load h[1, 0 ; 1, n]
+  let h2 = load h[2, 0 ; 1, n]
+  let r0 = load r[0, 0 ; 1, 1]
+  let r1 = load r[0, 1 ; 1, 1]
+  let r2 = load r[0, 2 ; 1, 1]
+  let a  = h0 * r0
+  let b  = h1 * r1
+  let c  = h2 * r2
+  let ab = a + b
+  let x  = ab + c
+  let sq = &x * &x
+  let ss = rowsum sq
+  let ms = ss * (1 / n)
+  let t  = ms + eps
+  let rs = rsqrt t
+  let xn = x * rs
+  let w  = load w
+  store xn * w -> y
+}
+
+schedule nc_read for apple-m-series { threads 256 }
+schedule nc_read for nvidia-ada     { threads 256 }
+schedule nc_read for amd-cdna3      { threads 256 }

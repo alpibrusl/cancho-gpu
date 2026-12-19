@@ -1,0 +1,16 @@
+// The scores a NemoChonk router's choice ranks (docs/nemochonk.md section 11): sigmoid(l) + b, the bias added in the sigmoid's space (`router_bias_space` score). The weights are the sigmoids
+// alone (moe_pick.chx reads the logits again).
+algo sig_add(n)
+  in  l: f32[1, n]
+  in  b: f32[1, n]
+  out y: f32[1, n]
+{
+  let l = load l
+  let s = sigmoid l
+  let b = load b
+  store s + b -> y
+}
+
+schedule sig_add for apple-m-series { threads 256 }
+schedule sig_add for nvidia-ada     { threads 256 }
+schedule sig_add for amd-cdna3      { threads 256 }

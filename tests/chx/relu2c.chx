@@ -1,0 +1,17 @@
+// NemoChonk's activation (docs/nemochonk.md section 11): relu(16 tanh(v / 16)) squared, llama.cpp's `build_relu_clamp` at its limit 16 and then `ggml_sqr`.
+algo relu2c(n)
+  in  x: f32[1, n]
+  out y: f32[1, n]
+{
+  let x = load x
+  let a = x * 0.0625
+  let t = tanh a
+  let c = t * 16.0
+  let r1 = relu &c
+  let r2 = relu c
+  store r1 * r2 -> y
+}
+
+schedule relu2c for apple-m-series { threads 256 }
+schedule relu2c for nvidia-ada     { threads 256 }
+schedule relu2c for amd-cdna3      { threads 256 }

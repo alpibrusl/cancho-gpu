@@ -7,7 +7,7 @@ edition 5;
 //     nemochonk_gpu tensor  <gguf> <name> <base>
 //     nemochonk_gpu weights <gguf> <dir>
 //
-// `sizes` prints the model file's definitions on one line (NL D NH HD NKV GH GK GV IH IK ITOP NE NK LAT FE FF NS V EPS), then `kinds <40 letters>` (a layer is g: GDP and no MLP, f: GDP
+// `sizes` prints the model file's definitions on one line (NL D NH HD NKV GH GK GV IH IK ITOP NE NK LAT FE FF NS V EPS SC), then `kinds <40 letters>` (a layer is g: GDP and no MLP, f: GDP
 // and a dense MLP, e: GDP and experts, a: attention and experts, read from which tensors it has) and `ends <eos> <bos>`.
 // `tensor` writes the tensor `name` in its form under `base`; `weights` writes every tensor but the embedding under `dir`, named as section 9's table says. The forms, each exact:
 //
@@ -548,12 +548,13 @@ fn ones[&m, &t, &f](m: &!m [int], t: &!t [byte], fs: &f Fs(""), file: int, dir: 
     return 0;
 }
 
-// The sizes: `[NL D NH HD NKV GH GK GV IH IK ITOP NE NK LAT FE FF NS V EPS (bits) R (3, the updates a token)]` and, at 20, the kinds' text; or -1 with a refusal.
+// The sizes: `[NL D NH HD NKV GH GK GV IH IK ITOP NE NK LAT FE FF NS V EPS (bits) R (3, the updates a token)]`, at 20 the kinds' text and at 21 the experts' weights' scale (bits); or -1
+// with a refusal.
 fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
     if !meta_is(m, t, g, "general.architecture", "nemochonk") {
         return err.fail(m, t, "nc-meta", text.lit(m, t, "the file's architecture is not `nemochonk`"));
     }
-    let z = mem.rec(m, 21);
+    let z = mem.rec(m, 22);
     m[z] = meta_int(m, t, g, "nemochonk.block_count");
     m[z + 1] = meta_int(m, t, g, "nemochonk.embedding_length");
     m[z + 2] = meta_int(m, t, g, "nemochonk.attention.head_count");
@@ -571,6 +572,7 @@ fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
     m[z + 17] = meta_int(m, t, g, "nemochonk.vocab_size");
     m[z + 18] = meta_bits(m, t, g, "nemochonk.attention.layer_norm_rms_epsilon");
     m[z + 19] = 3;
+    m[z + 21] = meta_bits(m, t, g, "nemochonk.expert_weights_scale");
     let vl = meta_int(m, t, g, "nemochonk.attention.value_length");
     let gate = meta_int(m, t, g, "nemochonk.expert_gating_func");
     let tsr = meta_int(m, t, g, "nemochonk.ssm.time_step_rank");
@@ -579,6 +581,10 @@ fn sizes_of[&m, &t](m: &!m [int], t: &!t [byte], g: int) -> [] int {
     }
     if m[z + 6] != 128 || m[z + 5] < 1 || inner != 64 * m[z + 5] || tsr != m[z + 5] || m[z + 16] != 3 || gate != 2 || vl != m[z + 3] {
         return err.fail(m, t, "nc-meta", text.lit(m, t, "the file's sizes are not the ones these kernels take (a state of 128, value heads of 64, three streams, sigmoid routing, keys and values of one size)"));
+    }
+    let wn = gguf.find_kv(m, t, g, "nemochonk.expert_weights_norm");
+    if wn < 0 || m[wn + 2] != 7 || int_of(t[m[wn + 3]]) != 1 {
+        return err.fail(m, t, "nc-meta", text.lit(m, t, "the experts' weights are not normalised (`expert_weights_norm` is not true), which moe_wnorm.chx does"));
     }
     if !meta_is(m, t, g, "nemochonk.router_bias_space", "score") {
         return err.fail(m, t, "nc-meta", text.lit(m, t, "the router's bias is not added to the scores (`router_bias_space` is not `score`)"));
@@ -672,6 +678,8 @@ fn sizes[&m, &t, &i, &f, &a](m: &!m [int], t: &!t [byte], io: &!i Io, fs: &f Fs(
     say_num(m, t, io, "V", m[z + 17]);
     io.write_all(io, "EPS=");
     io.write_all(io, text.bytes(t, f32.debug(m, t, f32.from_bits32(m[z + 18]))));
+    io.write_all(io, " SC=");
+    io.write_all(io, text.bytes(t, f32.debug(m, t, f32.from_bits32(m[z + 21]))));
     io.write_all(io, "\nkinds ");
     let kinds = m[z + 20];
     var i = 0;

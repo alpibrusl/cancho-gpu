@@ -1015,3 +1015,19 @@ tests/chx/matvec_q2k_rows.chx n=4096 k=768
 tests/chx/matvec_q2k_rows.chx n=768 k=4096
 tests/chx/dq_q2k.chx n=8 k=512 bn=4 bk=256 --run
 tests/chx/matvec_q2k_rows.chx n=16 k=256 --run
+# N3 (docs/nemochonk.md section 11): NemoChonk's MLP half. nc_read and nc_write, the read of its three streams and the write to them, at its width; relu2c, its clamped relu
+# squared, at its experts' and its dense MLP's widths; sig_add, the router's scores; moe_wnorm, the ten weights normalised and scaled; matvec_mx4_rows, an expert's MXFP4 down; and
+# small. Held to awk's double arithmetic by tests/nemochonk_mlp.sh.
+tests/chx/nc_read.chx n=3072 eps=0.00001
+tests/chx/nc_write.chx n=3072 bn=256
+tests/chx/relu2c.chx n=4096
+tests/chx/relu2c.chx n=12288
+tests/chx/sig_add.chx n=512
+tests/chx/moe_wnorm.chx k=10 sc=3.16
+tests/chx/matvec_mx4_rows.chx n=768 k=4096
+tests/chx/nc_read.chx n=64 eps=0.00001 --run
+tests/chx/nc_write.chx n=64 bn=32 --run
+tests/chx/relu2c.chx n=64 --run
+tests/chx/sig_add.chx n=64 --run
+tests/chx/moe_wnorm.chx k=10 sc=3.16 --run
+tests/chx/matvec_mx4_rows.chx n=32 k=64 --run
