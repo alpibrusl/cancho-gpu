@@ -223,7 +223,10 @@ pub fn block_values(ty: int) -> [] int {
     if ty == 8 {
         return 32;
     }
-    if ty == 12 || ty == 14 {
+    if ty == 39 {
+        return 32;
+    }
+    if ty == 10 || ty == 12 || ty == 14 {
         return 256;
     }
     if ty == 142 || ty == 143 {
@@ -250,6 +253,12 @@ pub fn block_bytes(ty: int) -> [] int {
     }
     if ty == 143 {
         return 28;
+    }
+    if ty == 39 {
+        return 17;
+    }
+    if ty == 10 {
+        return 84;
     }
     return 0;
 }
