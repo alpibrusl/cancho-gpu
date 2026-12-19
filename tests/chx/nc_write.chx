@@ -1,0 +1,24 @@
+// NemoChonk's write to its three streams (docs/nemochonk.md section 11): h'_s = sum_t M[s][t] h_t + u_s y, llama.cpp's `write` (the mix of the streams by the 3 by 3 M, as N1 wrote the
+// file's BF16 in f32, row s the stored row, and the block's output y into each stream by its weight u_s). bn columns a threadgroup.
+algo nc_write(n, bn)
+  in  h:  f32[3, n]
+  in  m:  f32[3, 3]
+  in  u:  f32[3, 1]
+  in  y:  f32[1, n]
+  out ho: f32[3, n]
+{
+  grid c over n / bn
+  let hh = load h[0, c * bn ; 3, bn]
+  let mm = load m
+  let t  = matmul mm hh
+  let uu = load u
+  let z  = zeros f32[3, bn]
+  let ub = z + uu
+  let yy = load y[0, c * bn ; 1, bn]
+  let uy = ub * yy
+  store t + uy -> ho[0, c * bn]
+}
+
+schedule nc_write for apple-m-series { threads 128 }
+schedule nc_write for nvidia-ada     { threads 128 }
+schedule nc_write for amd-cdna3      { threads 128 }

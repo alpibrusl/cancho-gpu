@@ -1,0 +1,147 @@
+# NemoChonk-Nano-95B-A7B, the MLP half of one layer (docs/nemochonk.md section 11, stage N3): from the three streams before the layer's mixer (hb.f32) and after its write (hm.f32), 3 D
+# values each, to the three after the layer (out.ho). The routed half reads the streams before the mixer (its own read, `mr` and the norm `pre`), the dense MLP and the shared expert read
+# them after (`fr`, `ffn`): the router's NE logits, their sigmoids plus the bias choose K experts (the bias only chooses), whose weights are the sigmoids normalised and scaled by SC; the
+# latent's K experts read from tables of NE blocks (docs/resident.md: `table ... by`), Q2_K up and MXFP4 down, summed with their weights and normed; the shared expert; the latent up; and
+# the write to the streams. MOE=0 is a dense layer's (kinds f): up, the clamped relu squared, down.
+#
+#     cancho-gpu-metal-session models/nemochonk_mlp.model CHX=<tests/chx> W=<N1's files> IN=<the token's> L=<layer>
+#
+# W holds what `nemochonk_gpu weights` writes (docs/nemochonk.md section 9), read by the layer's names; IN the token's two inputs hb.f32 and hm.f32 and the tables ar.f32 (0 .. NE - 1),
+# sl.f32 (0 .. K - 1) and zero_lat.f32 (LAT zeros). ANS=1 answers the K indices and weights before the streams; SAVE=1 writes x_out.f32 (the row the MLP reads), y_out.f32 (what it
+# writes), and for experts z_out.f32, route_out.f32, idx_out.f32, wt_out.f32 and lat_out.f32 (the experts' weighted sum, before its norm) into IN, on a request `checkpoint`. D, LAT, FE, FF, NE, K, BN make a small layer: tests/nemochonk_mlp.sh, in the gate.
+text CHX = tests/chx
+text W = .
+text IN = .
+const L = 3
+const MOE = 1
+const D = 3072
+const LAT = 768
+const FE = 4096
+const FF = 12288
+const NE = 512
+const K = 10
+const BN = 256
+const SAVE = 0
+const ANS = 0
+text SC = 3.16
+text EPS = 0.00001
+text F32 = f32
+text I8 = i8
+
+# a Q8_0 product named n of r rows of c from N1's files `pre`, its rows' scales ones
+block q8(n, src, pre, r, c)
+    program $n $CHX/matvec_i8_rows.chx n=$r k=$c gs=32
+    link $src -> $n.x
+    resident $n.wq $W/$pre.q $I8
+    resident $n.ws $W/$pre.s $F32
+    resident $n.wg $W/ones_$r.f32 $F32
+end
+
+# the rows the MLP reads: x after the mixer
+program xr $CHX/nc_read.chx n=$D eps=$EPS
+resident xr.h $IN/hm.f32 $F32
+resident xr.r $W/h$L.fr.f32 $F32
+resident xr.w $W/n$L.ffn.f32 $F32
+
+if MOE
+    # the routed half reads the streams before the mixer
+    program zr $CHX/nc_read.chx n=$D eps=$EPS
+    resident zr.h $IN/hb.f32 $F32
+    resident zr.r $W/h$L.mr.f32 $F32
+    resident zr.w $W/n$L.pre.f32 $F32
+
+    # the router: sigmoid plus the bias ranks, the K indices and their sigmoids, normalised and scaled
+    program rt $CHX/matvec_rows.chx n=$NE k=$D
+    link zr.y -> rt.x
+    resident rt.w $W/m$L.router.f32 $F32
+    program sc $CHX/sig_add.chx n=$NE
+    link rt.y -> sc.l
+    resident sc.b $W/m$L.bias.f32 $F32
+    program rk $CHX/moe_rank.chx nq=${NE / 64}
+    link sc.y -> rk.yc
+    link sc.y -> rk.yr
+    resident rk.ic $IN/ar.f32 $F32
+    resident rk.ir $IN/ar.f32 $F32
+    program pk $CHX/moe_pick.chx n=$NE k=$K
+    link rk.cnt -> pk.cnt
+    link rt.y -> pk.lg
+    resident pk.ar $IN/ar.f32 $F32
+    resident pk.sl $IN/sl.f32 $F32
+    program wn $CHX/moe_wnorm.chx k=$K sc=$SC
+    link pk.wt -> wn.w
+
+    # the latent and the K experts in it, summed with their weights
+    use q8("ld", "zr.y", "m$L.lat_down", LAT, D)
+    repeat j in 0 .. K
+        program E${j}_u $CHX/matvec_q2k_rows.chx n=$FE k=$LAT
+        link ld.y -> E${j}_u.x
+        table E${j}_u.wq $W/x$L.up.q2 $NE $I8 by pk.idx $j
+        table E${j}_u.ws $W/x$L.up.sm $NE $I8 by pk.idx $j
+        table E${j}_u.wd $W/x$L.up.dd $NE $F32 by pk.idx $j
+        program E${j}_a $CHX/relu2c.chx n=$FE
+        link E${j}_u.y -> E${j}_a.x
+        program E${j}_d $CHX/matvec_mx4_rows.chx n=$LAT k=$FE
+        link E${j}_a.y -> E${j}_d.x
+        table E${j}_d.wq $W/x$L.down.q4 $NE $I8 by pk.idx $j
+        table E${j}_d.ws $W/x$L.down.s $NE $I8 by pk.idx $j
+        table E${j}_d.wg $W/x$L.down.g $NE $F32 by pk.idx $j
+        program m$j $CHX/axpy_slot.chx n=$LAT bn=$BN k=$K j=$j
+        if j == 0
+            resident m0.m $IN/zero_lat.f32 $F32
+        else
+            link m${j - 1}.mo -> m$j.m
+        end
+        link E${j}_d.y -> m$j.y
+        link wn.wo -> m$j.wt
+    end
+    program rn $CHX/rmsnorm_rows.chx r=1 n=$LAT eps=$EPS
+    link m${K - 1}.mo -> rn.x
+    resident rn.w $W/n$L.routed.f32 $F32
+    use q8("lu", "rn.y", "m$L.lat_up", D, LAT)
+
+    # the shared expert, on the row after the mixer
+    use q8("su", "xr.y", "m$L.sh_up", FE, D)
+    program sa $CHX/relu2c.chx n=$FE
+    link su.y -> sa.x
+    use q8("sd", "sa.y", "m$L.sh_down", D, FE)
+    program my $CHX/step_add.chx n=$D
+    link sd.y -> my.w
+    link lu.y -> my.d
+else
+    # a dense layer: up, the clamped relu squared, down
+    use q8("du", "xr.y", "m$L.up", FF, D)
+    program da $CHX/relu2c.chx n=$FF
+    link du.y -> da.x
+    use q8("my", "da.y", "m$L.down", D, FF)
+end
+
+# the write to the streams
+program out $CHX/nc_write.chx n=$D bn=$BN
+resident out.h $IN/hm.f32 $F32
+resident out.m $W/h$L.fm.f32 $F32
+resident out.u $W/h$L.fw.f32 $F32
+if MOE
+    link my.wo -> out.y
+else
+    link my.y -> out.y
+end
+if SAVE
+    save xr.y $IN/x_out.f32 $F32
+    if MOE
+        save my.wo $IN/y_out.f32 $F32
+        save zr.y $IN/z_out.f32 $F32
+        save rt.y $IN/route_out.f32 $F32
+        save pk.idx $IN/idx_out.f32 $F32
+        save wn.wo $IN/wt_out.f32 $F32
+        save m${K - 1}.mo $IN/lat_out.f32 $F32
+    else
+        save my.y $IN/y_out.f32 $F32
+    end
+end
+if ANS
+    if MOE
+        answer pk.idx
+        answer wn.wo
+    end
+end
+answer out.ho

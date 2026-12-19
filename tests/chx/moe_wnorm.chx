@@ -1,0 +1,21 @@
+// The chosen experts' weights normalised and scaled (docs/nemochonk.md section 11): w / max(sum w, 6.103515625e-5) * sc, llama.cpp's `build_moe_ffn` with `expert_weights_norm` (the sum
+// clamped below at f16's least normal) and `expert_weights_scale` sc.
+algo moe_wnorm(k, sc)
+  in  w:  f32[1, k]
+  out wo: f32[1, k]
+{
+  let w  = load w
+  let s  = rowsum &w
+  let z  = zeros f32[1]
+  let e  = z + 0.00006103515625
+  let d  = e - &s
+  let up = step &d
+  let lf = up * d
+  let m  = s + lf
+  let q  = w / m
+  store q * sc -> wo
+}
+
+schedule moe_wnorm for apple-m-series { threads 64 }
+schedule moe_wnorm for nvidia-ada     { threads 64 }
+schedule moe_wnorm for amd-cdna3      { threads 64 }
