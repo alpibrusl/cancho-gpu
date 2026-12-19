@@ -342,20 +342,40 @@ pub fn copy_inputs[&m, &x](m: &!m [int], fm: &!x [float], prog: int, from: int, 
     return 0;
 }
 
+// Give back the integer memory above `words` (zeroed again, as `mem.grab`
+// promises) and the byte pool above `bytes`. Not `mem.release_to`, which
+// also makes a new error list that would never be given back.
+fn give_back[&m](m: &!m [int], words: int, bytes: int) -> [] int {
+    var w = words;
+    let top = m[mem.top_slot()];
+    while w < top {
+        m[w] = 0;
+        w = w + 1;
+    }
+    m[mem.top_slot()] = words;
+    m[mem.text_slot()] = bytes;
+    return 0;
+}
+
 // Print each `--out` whole: one line, the elements as the shortest text that
-// reads back, written one at a time so the size has no limit.
+// reads back, written one at a time. Each element's text and digits are
+// given back once it is written, so the size is not capped by the integer
+// memory or the byte pool (docs/run.md section 8).
 pub fn print_outs[&m, &t, &x, &i](m: &!m [int], t: &!t [byte], fm: &!x [float], io: &!i Io, prog: int, globals: int, outs: int) -> [io_write] int {
     var k = 0;
     while k < mem.size(m, outs) {
         let idx = find(m, t, prog, mem.get(m, outs, k));
         let g = mem.get(m, globals, idx);
         let (at, n) = (m[g + 2], m[g + 3]);
+        let words = m[mem.top_slot()];
+        let bytes = m[mem.text_slot()];
         var j = 0;
         while j < n {
             if j > 0 {
                 io.write_all(io, " ");
             }
             io.write_all(io, text.bytes(t, f32.debug(m, t, fm[at + j])));
+            give_back(m, words, bytes);
             j = j + 1;
         }
         io.write_all(io, "\n");
