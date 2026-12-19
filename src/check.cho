@@ -569,6 +569,19 @@ fn op_ty[&m, &t](m: &!m [int], t: &!t [byte], c: int, o: int) -> [] int {
         if ir.dtype(m, tq) != kinds.i8() || ir.dtype(m, ts) != kinds.f16() && ir.dtype(m, ts) != kinds.f32() {
             return diag(m, t, c, "type", text.lit(m, t, "q4 values must be I8 and their scales F16 or F32"));
         }
+    } else if k == kinds.op_dequant_q2k() {
+        // Q2_K: codes and a byte of scale and minimum a 16, as the file holds them; d and dmin as f32 (docs/nemochonk.md section 10)
+        if ir.dtype(m, tq) != kinds.i8() || ir.dtype(m, ts) != kinds.i8() || ir.dtype(m, tg) != kinds.f32() {
+            return diag(m, t, c, "type", text.lit(m, t, "q2k codes and their scale bytes must be I8, and d and dmin F32"));
+        }
+        let qs2 = ir.shape(m, tq);
+        let r2 = mem.get(m, qs2, 0);
+        let cols2 = 4 * mem.get(m, qs2, 1);
+        if mem.size(m, qs2) != 2 || m[o + 4] != 16 || cols2 % 256 != 0 || !mem.same(m, ir.shape(m, ts), mem.of2(m, r2, cols2 / 16)) || !mem.same(m, ir.shape(m, tg), mem.of2(m, r2, cols2 / 128)) {
+            let msg = text.f4(m, t, "q2k of $ codes with scale bytes $ and d, dmin $ in groups of $", sd(m, t, qs2), sd(m, t, ir.shape(m, ts)), sd(m, t, ir.shape(m, tg)), text.num(m, t, m[o + 4]));
+            return diag(m, t, c, "shape", msg);
+        }
+        return reg(m, kinds.f32(), mem.of2(m, r2, cols2));
     } else if kinds.bytes_dq(k) {
         if ir.dtype(m, tq) != kinds.i8() || ir.dtype(m, ts) != kinds.f32() {
             return diag(m, t, c, "type", text.lit(m, t, "byte codes must be I8 and their scales F32"));

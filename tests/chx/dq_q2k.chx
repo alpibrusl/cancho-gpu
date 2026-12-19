@@ -1,0 +1,22 @@
+// A window of ggml Q2_K weights -> an f32 matrix (docs/nemochonk.md N2, section 10): one of NemoChonk's experts' `up` dequantised into a scratch buffer that an f32 product reads.
+//
+// `wq` holds the 2-bit codes four a byte in the matrix's own order, value c in bits 2 (c % 4) (the file has a block's codes in another order: the host repacks them), `ws` the file's byte of each
+// 16 (the scale in the low nibble, the minimum in the high one), `wd` each 256's d and dmin as two f32. A value is (d * sc) * q - dmin * m, ggml's to the bit. bn rows and bk columns a
+// threadgroup, bk a multiple of 256.
+algo dq_q2k(n, k, bn, bk)
+  in  wq: i8[n, k / 4]
+  in  ws: i8[n, k / 16]
+  in  wd: f32[n, k / 128]
+  out w:  f32[n, k]
+{
+  grid i over n / bn, j over k / bk
+  let q = load wq[i * bn, j * (bk / 4) ; bn, bk / 4]
+  let s = load ws[i * bn, j * (bk / 16) ; bn, bk / 16]
+  let d = load wd[i * bn, j * (bk / 128) ; bn, bk / 128]
+  let x = dequant_q2k q s d 16
+  store x -> w[i * bn, j * bk]
+}
+
+schedule dq_q2k for apple-m-series { threads 128 }
+schedule dq_q2k for nvidia-ada     { threads 128 }
+schedule dq_q2k for amd-cdna3      { threads 128 }

@@ -1,0 +1,18 @@
+// RULE shape
+// ARGS n=8 k=256
+// Q2_K is in groups of 16 and blocks of 256 (docs/nemochonk.md section 10): a group of 32 is another format, and `dequant_q2k` refuses it.
+algo q2k_group(n, k)
+  in  wq: i8[n, k / 4]
+  in  ws: i8[n, k / 32]
+  in  wd: f32[n, k / 128]
+  out w:  f32[n, k]
+{
+  let q = load wq
+  let s = load ws
+  let d = load wd
+  let x = dequant_q2k q s d 32
+  store x -> w
+}
+
+schedule q2k_group for apple-m-series { threads 128 }
+schedule q2k_group for nvidia-ada     { threads 128 }
