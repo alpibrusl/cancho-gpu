@@ -1,0 +1,22 @@
+// y = x w^T for one row with ggml Q2_K weights, the output rows spread over threadgroups (docs/nemochonk.md N2, section 10): matvec_q4_rows.chx with dequant_q2k. The dequantisation is lazy
+// and the product takes its expression element by element: the plain form, which N3 measures.
+algo matvec_q2k_rows(n, k)
+  in  x:  f32[1, k]
+  in  wq: i8[n, k / 4]
+  in  ws: i8[n, k / 16]
+  in  wd: f32[n, k / 128]
+  out y:  f32[1, n]
+  tile bn
+{
+  grid i over n / bn
+  let xt = load x
+  let q  = load wq[i * bn, 0 ; bn, k / 4]
+  let s  = load ws[i * bn, 0 ; bn, k / 16]
+  let d  = load wd[i * bn, 0 ; bn, k / 128]
+  let w  = dequant_q2k q s d 16
+  store matmul_nt xt w -> y[0, i * bn]
+}
+
+schedule matvec_q2k_rows for apple-m-series { threads 256 bn 8 }
+schedule matvec_q2k_rows for nvidia-ada     { threads 256 bn 8 }
+schedule matvec_q2k_rows for amd-cdna3      { threads 256 bn 8 }

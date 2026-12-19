@@ -23,6 +23,7 @@ tests/golden.sh
 tests/reject.sh
 tests/run.sh
 tests/q4.sh
+tests/q2k.sh
 CANCHO="$CANCHO" tests/device.sh
 CANCHO="$CANCHO" tests/device-io.sh
 CANCHO="$CANCHO" tests/overlap.sh

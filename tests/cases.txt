@@ -1008,3 +1008,10 @@ tests/chx/expert_down_grp.chx c=352 n=2048 k=512 ne=256
 tests/chx/expert_down_grp.chx c=2 n=64 k=32 ne=4 --run
 tests/chx/moe_ungroup.chx r=128 c=352 n=2048 bn=256
 tests/chx/moe_ungroup.chx r=4 c=8 n=32 bn=32 --run
+# N2 (docs/nemochonk.md section 10): ggml Q2_K weights. dq_q2k: one of NemoChonk's experts' up (4,096 x 768) to an f32 scratch; matvec_q2k_rows: the product with the dequantisation lazy in it,
+# the expert's up and a matrix of its transposed shape; and small. Held exactly by tests/q2k.sh.
+tests/chx/dq_q2k.chx n=4096 k=768 bn=8 bk=256
+tests/chx/matvec_q2k_rows.chx n=4096 k=768
+tests/chx/matvec_q2k_rows.chx n=768 k=4096
+tests/chx/dq_q2k.chx n=8 k=512 bn=4 bk=256 --run
+tests/chx/matvec_q2k_rows.chx n=16 k=256 --run

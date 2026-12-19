@@ -563,11 +563,23 @@ fn op[&m, &t, &f](m: &!m [int], t: &!t [byte], fm: &!f [float], it: int, o: int)
     if kinds.bytes_dq(k) {
         c = mem.get(m, sq, 1);
     }
+    if k == kinds.op_dequant_q2k() {
+        c = 4 * mem.get(m, sq, 1);
+    }
     let out = reg_tile(m, t, fm, kinds.f32(), mem.of2(m, r, c));
     if out < 0 {
         return 0 - 1;
     }
     var i = 0;
+    // Q2_K (docs/nemochonk.md section 10): (d sc) q - dmin m in f32, in ggml's order; each product exact, the subtraction rounded once
+    while k == kinds.op_dequant_q2k() && i < r * c {
+        let (row, cl) = (i / c, i % c);
+        let code = (truncate(fm[m[q + 1] + row * (c / 4) + cl / 4]) & 255) >> 2 * (cl % 4) & 3;
+        let sb = truncate(fm[m[sc + 1] + row * (c / 16) + cl / 16]) & 255;
+        let dd = m[gs + 1] + row * (c / 128) + cl / 256 * 2;
+        fm[m[out + 1] + i] = f32.sub(f32.mul(f32.mul(fm[dd], float_of(sb & 15)), float_of(code)), f32.mul(fm[dd + 1], float_of(sb >> 4)));
+        i = i + 1;
+    }
     // byte codes: the code as it is, times the group's f32 scale, then the row's
     while k == kinds.op_dequant_i8() && i < r * c {
         let (row, cl) = (i / c, i % c);

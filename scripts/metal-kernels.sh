@@ -157,6 +157,9 @@ seen_or c=3072 bc=256
 dq_q4 n=512 k=2560 bn=8 bk=64
 matvec_q4_rows n=512 k=2560
 matvec_q4_rows n=2560 k=512
+dq_q2k n=4096 k=768 bn=8 bk=256
+matvec_q2k_rows n=4096 k=768
+matvec_q2k_rows n=768 k=4096
 moe_rank nq=6
 moe_pick n=384 k=6
 axpy_slot n=2560 bn=256 k=6 j=5

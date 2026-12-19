@@ -186,6 +186,12 @@ pub fn e_dequant_mx8() -> [] int {
     return 33;
 }
 
+// `dequant_q2k q sm dd 16`: ggml's Q2_K as tiles, `(d * sc) * q - dmin * m`: four 2-bit codes a byte, a byte a 16 (`sc` low, `m` high), `d` and `dmin` as two f32 a 256
+// (docs/nemochonk.md section 10). The group is 16, the format's.
+pub fn e_dequant_q2k() -> [] int {
+    return 35;
+}
+
 pub fn e_add_window() -> [] int {
     return 4;
 }
@@ -351,6 +357,10 @@ pub fn op_dequant_q4() -> [] int {
 
 pub fn op_dequant_i8() -> [] int {
     return 17;
+}
+
+pub fn op_dequant_q2k() -> [] int {
+    return 19;
 }
 
 pub fn op_dequant_mx8() -> [] int {

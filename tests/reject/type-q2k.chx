@@ -1,0 +1,18 @@
+// RULE type
+// ARGS n=8 k=256
+// Q2_K's d and dmin are f32 (docs/nemochonk.md section 10): the file's f16, which the host widens so that d * sc is exact; an f16 tile of them is refused.
+algo q2k_half(n, k)
+  in  wq: i8[n, k / 4]
+  in  ws: i8[n, k / 16]
+  in  wd: f16[n, k / 128]
+  out w:  f32[n, k]
+{
+  let q = load wq
+  let s = load ws
+  let d = load wd
+  let x = dequant_q2k q s d 16
+  store x -> w
+}
+
+schedule q2k_half for apple-m-series { threads 128 }
+schedule q2k_half for nvidia-ada     { threads 128 }
