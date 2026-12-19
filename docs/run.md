@@ -58,7 +58,10 @@ cancho-gpu run <file.chx> [name=value ...] [--target T] [--in NAME FILE ...] [--
   separated by single spaces, each as `{:?}` of its f32 (`f32.debug`, the
   shortest text that reads back, held to the Rust's printer by `design.md` §4)
   and a newline; elements are written one at a time, so the output has no size
-  limit but the machine's. Several `--out` print one line each, in the order given.
+  limit but the machine's. (Corrected, §8: as first built it had one: each element's text
+  was left in the byte pool and the integer memory, and an output of about 2.6 million
+  elements trapped half-way through a number. The memory is now given back after each
+  element.) Several `--out` print one line each, in the order given.
   Writable parameters start at zero, as today.
 * **Text, not binary.** The one consumer, `opt`, speaks text, and the printer
   and the parser already exist and are checked. A binary path (`sample` already
@@ -312,3 +315,65 @@ Run in a Linux container (no GPU, no Mac), with the compiler at the pin
   and nothing more.
 * The Metal shim was not compiled here (macOS only), so `build-metal-device.sh`
   with the new sources is untested; the same sources link against the mock.
+
+## 8. An output larger than the memory (a bug, and its fix)
+
+> Written before the code. Claims are **[measured]**, **[read]** or **[reckoned]**.
+
+### 8.1 What happened
+
+* `run tests/chx/dq_q2k.chx n=4096 k=768 bn=8 bk=256 --target apple-m-series ... --out w`
+  (3,145,728 values, about 37 MB of text) stopped after 34,131,968 bytes, in the middle
+  of a number, while verifying NemoChonk's N2 (the workaround there was slices of 1,024
+  rows) **[measured, by that session]**. It was reported as exit status 0; here the same
+  failure exits **132**, the language's trap, so the 0 was most likely a pipeline's
+  status **[reckoned]**.
+* Reproduced: `bwd_dx r=4096 n=1 k=1024` (4,194,304 values) prints 2,605,109 of them,
+  24,047,616 bytes, and exits 132 **[measured]**. Both byte counts are multiples of 4 KiB:
+  what reached the terminal is what the output buffer had flushed before the trap
+  **[reckoned]**.
+* The cause **[read]**: `print_outs` (`src/runcmd.cho`) writes the elements one at a time,
+  but `f32.debug` builds each element's text in the byte pool (256 MiB, `bytes_cap`) and
+  its digits as a list in the integer memory (100,000,000 words, `words`), and both are
+  bump allocators that never give anything back (`mem.cho`, `text.cho`). So the output's
+  size was capped by those two pools, less whatever the compile and the inputs had taken,
+  and the first allocation past the end trapped at its bounds check. The cap is not a
+  fixed number: it depends on the digits of the values and on the size of the inputs. The
+  device programs (`device/main.cho`, `device/metal-main.cho`) print through the same
+  `print_outs` and had the same cap.
+
+### 8.2 The fix (a choice)
+
+Print the whole output, not refuse it. Before each element `print_outs` notes the tops of
+the integer memory and the byte pool; after the element is written it gives back what lies
+above them (the words zeroed again, as `mem.grab` promises zeroed memory). Nothing
+allocated for one element is referred to after it is written, and nothing allocated before
+the mark refers to what is given back, so this is safe **[read]**. `mem.release_to` is not
+used because it also makes a new error list, a few words each call that would never be
+given back. The memory one element takes is then bounded, and the output is bounded by
+the float memory that holds it, as for any other tensor. A refusal (rule `interp`, before
+anything is printed) was the other choice; it would have had to predict the text's size from
+the values, and it would have made a correct run of a large kernel impossible for no reason.
+
+### 8.3 Gate (written before the code; it must be able to fail)
+
+`tests/run_big.sh`, in `scripts/gate.sh`: `bwd_dx r=4096 n=1 k=1024` with inputs whose
+products have several digits, so the output is more than 4 million values and more than the
+pools could hold before. It requires exit status 0, nothing on standard error, exactly
+4,194,304 values on one line ending in a newline, and that the first, a middle and the last
+value are the known products (each exact in f32). Without the fix the run must trap, so the
+gate is red.
+
+### 8.4 Measured
+
+* **The gate is red without the fix:** `tests/run_big.sh` against a binary built from the
+  sources before it: exit 132 after 2,420,272 values, no newline, the last value missing
+  **[measured]**.
+* **And green with it:** exit 0, nothing on standard error, 4,194,304 values on one line, the
+  three probes `1.875`, `6290.375` and `22795.125` **[measured: `tests/run_big.sh`, about 24 s
+  on an M4 Max]**. The reproduction of 8.1 now prints all 4,194,304 values, 39,244,727 bytes.
+* **Nothing else moved:** `scripts/gate.sh` with the pinned compiler (`431f762`) ends `gate: ok`
+  with `python3` as Homebrew's 3.14.5 **[measured]**. Not this change: with Python 3.15 (no
+  jinja2) `tests/chat_w1.py` fails, and with 3.12.13 `tests/weightspace.py` fails one check
+  (`importlib.import_module('_socket')` is not refused by `examples/weightspace/sandbox.py`).
+

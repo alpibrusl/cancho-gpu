@@ -22,6 +22,7 @@ tests/files.sh
 tests/golden.sh
 tests/reject.sh
 tests/run.sh
+tests/run_big.sh
 tests/q4.sh
 tests/q2k.sh
 CANCHO="$CANCHO" tests/device.sh
